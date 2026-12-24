@@ -3,7 +3,7 @@
 use crate::{
     library::Library,
     render::{self, AssetInfo, Command, Event, Renderer},
-    shader::{self, CompileError},
+    shader::{self, CompileError, MAX_PARAMS, Param},
 };
 use anyhow::{Context as _, Result};
 use gpui::{
@@ -15,6 +15,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     input::{Editor, EditorState, InputEvent, Position, TabSize},
     resizable::{h_resizable, resizable_panel},
+    slider::{Slider, SliderEvent, SliderState},
 };
 use objc2::{MainThreadMarker, MainThreadOnly as _, rc::Retained};
 use objc2_app_kit::NSView;
@@ -71,6 +72,9 @@ pub struct Lab {
     /// The id of the newest compile request, whose result is the one to show.
     compile_id: u64,
     error: Option<CompileError>,
+    /// The parameters of the shader on screen, each with the slider that sets it.
+    params: Vec<(Param, Entity<SliderState>)>,
+    _param_subscriptions: Vec<Subscription>,
     asset_info: Option<AssetInfo>,
     asset_error: Option<String>,
     frame_rate: u32,
@@ -119,10 +123,10 @@ impl Lab {
         });
         let subscriptions = vec![cx.subscribe_in(&editor, window, Self::on_editor_event)];
 
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv_async().await {
                 if this
-                    .update(cx, |this, cx| this.on_render_event(event, cx))
+                    .update_in(cx, |this, window, cx| this.on_render_event(event, window, cx))
                     .is_err()
                 {
                     break;
@@ -169,6 +173,8 @@ impl Lab {
             preview_size: Rc::new(Cell::new((0, 0))),
             compile_id: 0,
             error: None,
+            params: Vec::new(),
+            _param_subscriptions: Vec::new(),
             asset_info: None,
             asset_error: None,
             frame_rate: 0,
@@ -234,16 +240,22 @@ impl Lab {
 
     fn on_editor_event(
         &mut self,
-        editor: &Entity<EditorState>,
+        _: &Entity<EditorState>,
         event: &InputEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(event, InputEvent::Change) || self.shader.is_none() {
+        if matches!(event, InputEvent::Change) {
+            self.source_changed(cx);
+        }
+    }
+
+    /// Shows the editor's text at once, and writes it to the file when edits pause.
+    fn source_changed(&mut self, cx: &mut Context<Self>) {
+        if self.shader.is_none() {
             return;
         }
-        // Every edit shows at once, and reaches the file when typing pauses.
-        self.compile(editor.read(cx).value().to_string(), false);
+        self.compile(self.editor.read(cx).value().to_string(), false);
         self.unsaved = true;
         self.save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
@@ -251,13 +263,19 @@ impl Lab {
         }));
     }
 
-    fn on_render_event(&mut self, event: Event, cx: &mut Context<Self>) {
+    fn on_render_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             Event::Shader { id, result } => {
                 if id != self.compile_id {
                     return;
                 }
-                self.error = result.err();
+                match result {
+                    Ok(params) => {
+                        self.error = None;
+                        self.set_params(params, window, cx);
+                    }
+                    Err(error) => self.error = Some(error),
+                }
                 let error = self.error.clone();
                 self.editor.update(cx, |editor, cx| {
                     let text = editor.text().clone();
@@ -288,6 +306,103 @@ impl Lab {
             Event::FrameRate(frame_rate) => self.frame_rate = frame_rate,
         }
         cx.notify();
+    }
+
+    /// Shows a slider for each parameter, keeping the sliders of parameters that are still
+    /// there so that one being dragged is not replaced under the pointer.
+    fn set_params(&mut self, params: Vec<Param>, window: &mut Window, cx: &mut Context<Self>) {
+        let same_sliders = self.params.len() == params.len()
+            && self.params.iter().zip(&params).all(|((old, _), new)| {
+                (&old.name, old.min, old.max) == (&new.name, new.min, new.max)
+            });
+        if same_sliders {
+            for ((old, slider), new) in self.params.iter_mut().zip(params) {
+                if old.value != new.value {
+                    slider.update(cx, |slider, cx| slider.set_value(new.value, window, cx));
+                }
+                *old = new;
+            }
+            return;
+        }
+
+        self._param_subscriptions.clear();
+        self.params = params
+            .into_iter()
+            .enumerate()
+            .map(|(index, param)| {
+                let slider = cx.new(|_| {
+                    SliderState::new()
+                        .min(param.min)
+                        .max(param.max)
+                        .step(param.step())
+                        .default_value(param.value)
+                });
+                self._param_subscriptions.push(cx.subscribe_in(
+                    &slider,
+                    window,
+                    move |this, _, event: &SliderEvent, window, cx| match event {
+                        SliderEvent::Change(value) => this.set_param(index, value.end(), cx),
+                        SliderEvent::Release(value) => {
+                            this.set_param(index, value.end(), cx);
+                            this.write_param(index, window, cx);
+                        }
+                    },
+                ));
+                (param, slider)
+            })
+            .collect();
+    }
+
+    /// Shows a parameter's new value in the preview, without touching the shader's text.
+    fn set_param(&mut self, index: usize, value: f32, cx: &mut Context<Self>) {
+        let Some((param, _)) = self.params.get_mut(index) else {
+            return;
+        };
+        param.value = value;
+        let mut values = [0.0; MAX_PARAMS];
+        for (value, (param, _)) in values.iter_mut().zip(&self.params) {
+            *value = param.value;
+        }
+        self.renderer.send(Command::Params(values));
+        cx.notify();
+    }
+
+    /// Makes a parameter's value its default in the shader's text, which is what saves it.
+    fn write_param(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((param, _)) = self.params.get(index) else {
+            return;
+        };
+        let source = self.editor.read(cx).value().to_string();
+        // The text may have been edited since the sliders were made.
+        let Some(declared) = shader::parse_params(&source)
+            .ok()
+            .and_then(|params| params.into_iter().find(|declared| declared.name == param.name))
+        else {
+            return;
+        };
+        let text = param.format(param.value);
+        if source[declared.value_range.clone()] == text {
+            return;
+        }
+
+        let range = declared.value_range;
+        self.editor.update(cx, |editor, cx| {
+            // The edit goes through the selection, which is then put back where it was.
+            let selection = editor.selected_range();
+            let scroll = editor.scroll_offset();
+            let moved = |offset: usize| {
+                if offset >= range.end {
+                    offset + text.len() - range.len()
+                } else {
+                    offset.min(range.start)
+                }
+            };
+            editor.set_selected_range(range.clone(), cx);
+            editor.replace(text.clone(), window, cx);
+            editor.set_selected_range(moved(selection.start)..moved(selection.end), cx);
+            editor.set_scroll_offset(scroll, cx);
+        });
+        self.source_changed(cx);
     }
 
     /// Picks up what changed in `shaders/` and `assets/`, such as a shader an agent rewrote.
@@ -591,6 +706,49 @@ impl Lab {
                                         .lines()
                                         .map(|line| div().child(preformatted(line))),
                                 ),
+                        )
+                    })
+                    .when(!self.params.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .id("params")
+                                .max_h(px(220.))
+                                .overflow_y_scroll()
+                                .flex_none()
+                                .px_3()
+                                .py_2()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .text_xs()
+                                .children(self.params.iter().map(|(param, slider)| {
+                                    div()
+                                        .h(px(22.))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .w(px(120.))
+                                                .flex_none()
+                                                .truncate()
+                                                .text_color(theme.muted_foreground)
+                                                .child(param.name.clone()),
+                                        )
+                                        .child(div().flex_1().child(Slider::new(slider)))
+                                        .child(
+                                            div()
+                                                .w(px(64.))
+                                                .flex_none()
+                                                .flex()
+                                                .justify_end()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .child(param.format(param.value)),
+                                        )
+                                })),
                         )
                     })
                     .child(

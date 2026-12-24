@@ -16,6 +16,26 @@ fn shade(uv: vec2f) -> vec4f {
 `uv` runs from `(0, 0)` at the top left of the asset to `(1, 1)` at the bottom right. Helper
 functions, constants and structs can go anywhere in the file.
 
+## Parameters
+
+A comment of this form declares a number that the app shows as a slider:
+
+```wgsl
+// @param strength 0.012 0 0.1
+//        name     default min max
+
+fn shade(uv: vec2f) -> vec4f {
+    return src(uv + vec2f(params.strength, 0.0));
+}
+```
+
+The shader reads it as `params.strength`, an `f32`. Dragging the slider changes the picture
+without recompiling, and letting go writes the new value into the comment as the default, so
+the file always holds what is on screen. A shader can declare up to 16 parameters. For a whole
+number, wrap it: `i32(round(params.radius))`.
+
+Prefer a parameter over a `const` for anything worth tuning by eye.
+
 ## What a shader can use
 
 Everything below comes from [`src/prelude.wgsl`](../src/prelude.wgsl), which is appended to
@@ -30,10 +50,11 @@ every shader. Don't declare bindings, uniforms, or `@vertex` / `@fragment` entry
 | `u.time: f32` | Seconds since the shader was selected. Stops while paused. |
 | `u.delta: f32` | Seconds since the previous frame. |
 | `u.frame: u32` | Frames drawn since the shader was selected. |
+| `params.<name>: f32` | A parameter declared with `// @param`, see above. |
 | `luma(c: vec3f) -> f32` | Brightness of a color. |
 | `to_linear(c)`, `to_srgb(c)` | Gamma conversion, see below. |
 
-Names starting with `sl_` or `Sl`, and the names in the table, are taken.
+Names starting with `sl_` or `Sl`, the names in the table, and `params` are taken.
 
 ## Things to know
 

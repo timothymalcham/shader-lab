@@ -2,7 +2,7 @@
 //! straight into the Metal layer of a native view, and only when something changed.
 
 use crate::{
-    shader::{self, CompileError},
+    shader::{self, CompileError, MAX_PARAMS, Param},
     video::{Frame, Video},
 };
 use anyhow::{Context as _, Result};
@@ -42,6 +42,8 @@ pub enum Command {
         /// Whether this is a different shader rather than an edit, which restarts its clock.
         restart: bool,
     },
+    /// The values of the shader's parameters, in the order it declares them.
+    Params([f32; MAX_PARAMS]),
     /// `None` shows the built-in test card.
     Asset(Option<PathBuf>),
     Paused(bool),
@@ -53,7 +55,8 @@ pub enum Command {
 pub enum Event {
     Shader {
         id: u64,
-        result: Result<(), CompileError>,
+        /// The parameters the shader declares, at their defaults.
+        result: Result<Vec<Param>, CompileError>,
     },
     Asset(Result<AssetInfo, String>),
     /// Frames drawn per second, sent when it changes. Zero while nothing is animating.
@@ -151,6 +154,7 @@ struct State {
     pipeline_layout: wgpu::PipelineLayout,
     sampler: wgpu::Sampler,
     uniform_buffer: wgpu::Buffer,
+    params_buffer: wgpu::Buffer,
     passthrough: wgpu::RenderPipeline,
     /// The selected shader, once one has compiled.
     pipeline: Option<wgpu::RenderPipeline>,
@@ -243,6 +247,16 @@ impl State {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -258,6 +272,12 @@ impl State {
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: size_of::<[f32; MAX_PARAMS]>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -277,6 +297,7 @@ impl State {
             &device,
             &bind_group_layout,
             &uniform_buffer,
+            &params_buffer,
             &texture,
             &sampler,
         );
@@ -298,6 +319,7 @@ impl State {
             pipeline_layout,
             sampler,
             uniform_buffer,
+            params_buffer,
             passthrough,
             pipeline: None,
             animated: false,
@@ -421,13 +443,13 @@ impl State {
                 id,
                 restart,
             } => {
-                let result = shader::compile(&source).and_then(|compiled| {
+                let result = shader::compile(&source).and_then(|mut compiled| {
                     let animated = compiled.animated;
                     let pipeline = create_pipeline(
                         &self.device,
                         &self.pipeline_layout,
                         self.config.format,
-                        compiled.module,
+                        std::mem::take(&mut compiled.module),
                     )
                     .map_err(|message| CompileError {
                         message,
@@ -436,7 +458,13 @@ impl State {
                     })?;
                     self.pipeline = Some(pipeline);
                     self.animated = animated;
-                    Ok(())
+                    let mut values = [0.0; MAX_PARAMS];
+                    for (value, param) in values.iter_mut().zip(&compiled.params) {
+                        *value = param.value;
+                    }
+                    self.queue
+                        .write_buffer(&self.params_buffer, 0, bytemuck::cast_slice(&values));
+                    Ok(compiled.params)
                 });
                 // A shader that fails to compile leaves the last working one on screen.
                 if restart {
@@ -450,6 +478,10 @@ impl State {
                 self.events
                     .send(Event::Asset(result.map_err(|error| format!("{error:#}"))))
                     .ok();
+            }
+            Command::Params(values) => {
+                self.queue
+                    .write_buffer(&self.params_buffer, 0, bytemuck::cast_slice(&values));
             }
             Command::Paused(paused) => self.paused = paused,
             Command::Bypass(bypass) => self.bypass = bypass,
@@ -519,6 +551,7 @@ impl State {
             &self.device,
             &self.bind_group_layout,
             &self.uniform_buffer,
+            &self.params_buffer,
             &self.texture,
             &self.sampler,
         );
@@ -744,6 +777,7 @@ fn create_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     uniforms: &wgpu::Buffer,
+    params: &wgpu::Buffer,
     texture: &wgpu::Texture,
     sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
@@ -764,6 +798,10 @@ fn create_bind_group(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: params.as_entire_binding(),
             },
         ],
     })

@@ -1,5 +1,6 @@
 // Ordered (Bayer 4x4) dithering down to a two-tone palette, in chunky pixels.
-const PIXEL: f32 = 3.0;
+// @param pixel 3 1 16
+// @param bias 0 -0.5 0.5
 const DARK: vec3f = vec3f(0.07, 0.09, 0.16);
 const LIGHT: vec3f = vec3f(0.93, 0.89, 0.78);
 
@@ -14,9 +15,9 @@ fn bayer(cell: vec2u) -> f32 {
 }
 
 fn shade(uv: vec2f) -> vec4f {
-    let cell = floor(uv * u.resolution / PIXEL);
-    let center = (cell + vec2f(0.5)) * PIXEL / u.resolution;
-    let level = luma(src(center).rgb);
+    let cell = floor(uv * u.resolution / max(params.pixel, 1.0));
+    let center = (cell + vec2f(0.5)) * max(params.pixel, 1.0) / u.resolution;
+    let level = luma(src(center).rgb) + params.bias;
     let on = step(bayer(vec2u(cell)), level);
     return vec4f(mix(DARK, LIGHT, on), 1.0);
 }
