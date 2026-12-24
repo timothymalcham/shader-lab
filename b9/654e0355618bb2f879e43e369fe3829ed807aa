@@ -1,0 +1,49 @@
+src/shader.rs
+  s_490e4a64191cd7::t_e15d9e6f373ced 15-44,54-56,59,74,76,100,105-178,234-262,265,269
+  s_490e4a64191cd7::t_34309705b13a76 45-53,263-264,266-268
+  s_490e4a64191cd7::t_4b4fec9163b9fe 270
+shaders/README.md
+  s_490e4a64191cd7::t_1b5103dc1d4b79 19-38,53,57
+shaders/kuwahara.wgsl
+  s_490e4a64191cd7::t_1b5103dc1d4b79 3,6,15-16,22
+shaders/crt.wgsl
+  s_490e4a64191cd7::t_1b5103dc1d4b79 3-5,9,23,28-29,33
+  s_490e4a64191cd7::t_34309705b13a76 2
+shaders/glitch.wgsl
+  s_490e4a64191cd7::t_1b5103dc1d4b79 2-6,12,17,19,28
+src/lab.rs
+  s_490e4a64191cd7::t_96b32c5b65c4a8 6,18,75-77,126,129,176-177,248-255,258,266,272-278,311-407,711-751
+  s_490e4a64191cd7::t_1b5103dc1d4b79 243
+  s_490e4a64191cd7::t_0f31b7b9b29c16 752-753
+shaders/dither.wgsl
+  s_490e4a64191cd7::t_1b5103dc1d4b79 2-3,18-20
+src/prelude.wgsl
+  s_490e4a64191cd7::t_e15d9e6f373ced 16
+README.md
+  s_490e4a64191cd7::t_1b5103dc1d4b79 44-45
+shaders/halftone.wgsl
+  s_490e4a64191cd7::t_1b5103dc1d4b79 2-4,9-12,14-16,19,21,23
+shaders/ripple.wgsl
+  s_490e4a64191cd7::t_1b5103dc1d4b79 2-5,8-9,11-12,14
+src/render.rs
+  s_490e4a64191cd7::t_e15d9e6f373ced 5,45-46,58-59,157,250-259,278-283,300,322,446,452,461-467,482-485,554,780,802-804
+  s_490e4a64191cd7::t_a15481b516ba42 805
+shaders/chromatic-aberration.wgsl
+  s_490e4a64191cd7::t_1b5103dc1d4b79 2,6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b9654e0355618bb2f879e43e369fe3829ed807aa",
+  "prompts": {},
+  "sessions": {
+    "s_490e4a64191cd7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8800f54f-5cd4-47f7-9b87-5fb7f45a4559",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
