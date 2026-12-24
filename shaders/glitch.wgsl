@@ -1,0 +1,25 @@
+// Digital breakup: bands of the picture slip sideways and the channels drift apart.
+fn hash(p: vec2f) -> f32 {
+    return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453);
+}
+
+fn shade(uv: vec2f) -> vec4f {
+    let tick = floor(u.time * 9.0);
+    let band = floor(uv.y * mix(6.0, 28.0, hash(vec2f(tick, 3.0))));
+
+    // Most bands stay put; a few jump.
+    let chance = hash(vec2f(band, tick));
+    let slip = select(0.0, (hash(vec2f(tick, band)) - 0.5) * 0.18, chance > 0.82);
+
+    let split = 0.004 + 0.012 * hash(vec2f(tick, 7.0)) * step(0.6, chance);
+    let p = vec2f(fract(uv.x + slip), uv.y);
+    var color = vec3f(
+        src(p + vec2f(split, 0.0)).r,
+        src(p).g,
+        src(p - vec2f(split, 0.0)).b,
+    );
+
+    let noise = hash(uv * u.resolution + vec2f(tick));
+    color += (noise - 0.5) * 0.08;
+    return vec4f(color, 1.0);
+}

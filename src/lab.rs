@@ -1,0 +1,760 @@
+//! The window: the asset on the left, the shader's code on the right.
+
+use crate::{
+    library::Library,
+    render::{self, AssetInfo, Command, Event, Renderer},
+    shader::{self, CompileError},
+};
+use anyhow::{Context as _, Result};
+use gpui::{
+    App, Context, Entity, ExternalPaths, FocusHandle, NativeView, PathPromptOptions, Rgba,
+    SharedString, Stateful, Subscription, Task, Window, actions, canvas, div, prelude::*, px,
+};
+use gpui_component::{
+    ActiveTheme as _, Selectable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    input::{Editor, EditorState, InputEvent, Position, TabSize},
+    resizable::{h_resizable, resizable_panel},
+};
+use objc2::{MainThreadMarker, MainThreadOnly as _, rc::Retained};
+use objc2_app_kit::NSView;
+use objc2_foundation::NSRect;
+use std::{
+    cell::Cell,
+    ffi::c_void,
+    path::{Path, PathBuf},
+    ptr::NonNull,
+    rc::Rc,
+    time::Duration,
+};
+
+actions!(
+    shader_lab,
+    [
+        NextShader,
+        PreviousShader,
+        NextAsset,
+        PreviousAsset,
+        OpenAsset,
+        NewShader,
+        TogglePause,
+        Restart,
+        ToggleOriginal,
+        Quit
+    ]
+);
+
+/// How long the editor is left alone before its text is written to the shader's file.
+const SAVE_DELAY: Duration = Duration::from_millis(400);
+const LIST_WIDTH: f32 = 168.;
+
+pub struct Lab {
+    library: Library,
+    /// Assets opened from outside `assets/`, which last until the app quits.
+    opened_assets: Vec<PathBuf>,
+    shader: Option<PathBuf>,
+    /// `None` shows the test card.
+    asset: Option<PathBuf>,
+
+    editor: Entity<EditorState>,
+    /// The selected shader's file as this app last read or wrote it, which tells an edit made
+    /// elsewhere from the app's own save.
+    on_disk: String,
+    unsaved: bool,
+    save: Option<Task<()>>,
+
+    renderer: Renderer,
+    native_view: NativeView,
+    _view: Retained<NSView>,
+    preview_size: Rc<Cell<(u32, u32)>>,
+
+    /// The id of the newest compile request, whose result is the one to show.
+    compile_id: u64,
+    error: Option<CompileError>,
+    asset_info: Option<AssetInfo>,
+    asset_error: Option<String>,
+    frame_rate: u32,
+    paused: bool,
+    original: bool,
+
+    focus_handle: FocusHandle,
+    _watcher: Option<notify::RecommendedWatcher>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Lab {
+    pub fn new(root: &Path, window: &mut Window, cx: &mut Context<Self>) -> Result<Self> {
+        let library = Library::open(root);
+
+        let mtm = MainThreadMarker::new().context("the window must open on the main thread")?;
+        let view = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+        view.setWantsLayer(true);
+        let view_ptr = NonNull::from(&*view).cast::<c_void>();
+        // SAFETY: The view is a new `NSView` in no hierarchy, and this struct keeps it alive.
+        let native_view = unsafe { NativeView::new(view_ptr, window, cx)? };
+        let background = cx.theme().background;
+        native_view.set_background(background, cx);
+        let background = Rgba::from(background);
+        // SAFETY: As above.
+        let (renderer, events) = unsafe {
+            Renderer::new(
+                view_ptr,
+                [
+                    f64::from(background.r),
+                    f64::from(background.g),
+                    f64::from(background.b),
+                ],
+            )?
+        };
+
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("wgsl")
+                .line_number(true)
+                .tab_size(TabSize {
+                    tab_size: 4,
+                    hard_tabs: false,
+                })
+                .soft_wrap(false)
+        });
+        let subscriptions = vec![cx.subscribe_in(&editor, window, Self::on_editor_event)];
+
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv_async().await {
+                if this
+                    .update(cx, |this, cx| this.on_render_event(event, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let (changed, changes) = flume::unbounded::<()>();
+        let watcher = library
+            .watch(move || {
+                changed.send(()).ok();
+            })
+            .ok();
+        cx.spawn_in(window, async move |this, cx| {
+            while changes.recv_async().await.is_ok() {
+                // One save is often several events.
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+                while changes.try_recv().is_ok() {}
+                if this
+                    .update_in(cx, |this, window, cx| this.library_changed(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let mut this = Self {
+            library,
+            opened_assets: Vec::new(),
+            shader: None,
+            asset: None,
+            editor,
+            on_disk: String::new(),
+            unsaved: false,
+            save: None,
+            renderer,
+            native_view,
+            _view: view,
+            preview_size: Rc::new(Cell::new((0, 0))),
+            compile_id: 0,
+            error: None,
+            asset_info: None,
+            asset_error: None,
+            frame_rate: 0,
+            paused: false,
+            original: false,
+            focus_handle: cx.focus_handle(),
+            _watcher: watcher,
+            _subscriptions: subscriptions,
+        };
+        this.select_asset(this.library.assets.first().cloned(), cx);
+        if let Some(shader) = this.library.shaders.first().cloned() {
+            this.select_shader(shader, window, cx);
+        }
+        this.focus_handle.focus(window, cx);
+        Ok(this)
+    }
+
+    fn assets(&self) -> impl Iterator<Item = &PathBuf> {
+        self.library.assets.iter().chain(&self.opened_assets)
+    }
+
+    fn select_shader(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.write_unsaved(cx);
+        let source = std::fs::read_to_string(&path).unwrap_or_default();
+        self.editor
+            .update(cx, |editor, cx| editor.set_value(source.clone(), window, cx));
+        self.on_disk = source.clone();
+        self.shader = Some(path);
+        self.compile(source, true);
+        cx.notify();
+    }
+
+    fn select_asset(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.asset = path.clone();
+        self.asset_error = None;
+        self.renderer.send(Command::Asset(path));
+        cx.notify();
+    }
+
+    fn compile(&mut self, source: String, restart: bool) {
+        self.compile_id += 1;
+        self.renderer.send(Command::Shader {
+            source,
+            id: self.compile_id,
+            restart,
+        });
+    }
+
+    /// Writes the editor's text to the shader's file, if it has edits the file lacks.
+    fn write_unsaved(&mut self, cx: &App) {
+        self.save = None;
+        if !std::mem::take(&mut self.unsaved) {
+            return;
+        }
+        let Some(path) = &self.shader else {
+            return;
+        };
+        let source = self.editor.read(cx).value().to_string();
+        if std::fs::write(path, &source).is_ok() {
+            self.on_disk = source;
+        }
+    }
+
+    fn on_editor_event(
+        &mut self,
+        editor: &Entity<EditorState>,
+        event: &InputEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(event, InputEvent::Change) || self.shader.is_none() {
+            return;
+        }
+        // Every edit shows at once, and reaches the file when typing pauses.
+        self.compile(editor.read(cx).value().to_string(), false);
+        self.unsaved = true;
+        self.save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            this.update(cx, |this, cx| this.write_unsaved(cx)).ok();
+        }));
+    }
+
+    fn on_render_event(&mut self, event: Event, cx: &mut Context<Self>) {
+        match event {
+            Event::Shader { id, result } => {
+                if id != self.compile_id {
+                    return;
+                }
+                self.error = result.err();
+                let error = self.error.clone();
+                self.editor.update(cx, |editor, cx| {
+                    let text = editor.text().clone();
+                    let source = text.to_string();
+                    if let Some(diagnostics) = editor.diagnostics_mut() {
+                        diagnostics.reset(&text);
+                        if let Some(error) = &error
+                            && let Some(range) = &error.range
+                        {
+                            let summary = error.message.lines().next().unwrap_or_default();
+                            diagnostics.push(gpui_base::input::Diagnostic::new(
+                                position(&source, range.start)..position(&source, range.end),
+                                summary.to_string(),
+                            ));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+            Event::Asset(Ok(info)) => {
+                self.asset_info = Some(info);
+                self.asset_error = None;
+            }
+            Event::Asset(Err(error)) => {
+                self.asset_info = None;
+                self.asset_error = Some(error);
+            }
+            Event::FrameRate(frame_rate) => self.frame_rate = frame_rate,
+        }
+        cx.notify();
+    }
+
+    /// Picks up what changed in `shaders/` and `assets/`, such as a shader an agent rewrote.
+    fn library_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.library.rescan();
+
+        match self.shader.clone() {
+            Some(path) if path.exists() => {
+                if let Ok(source) = std::fs::read_to_string(&path)
+                    && source != self.on_disk
+                {
+                    self.save = None;
+                    self.unsaved = false;
+                    self.on_disk = source.clone();
+                    self.editor
+                        .update(cx, |editor, cx| editor.set_value(source.clone(), window, cx));
+                    self.compile(source, false);
+                }
+            }
+            _ => {
+                self.save = None;
+                self.unsaved = false;
+                self.shader = None;
+                if let Some(first) = self.library.shaders.first().cloned() {
+                    self.select_shader(first, window, cx);
+                }
+            }
+        }
+
+        let asset_is_listed = self
+            .asset
+            .as_ref()
+            .is_some_and(|asset| self.assets().any(|path| path == asset));
+        if !asset_is_listed && (self.asset.is_some() || !self.library.assets.is_empty()) {
+            self.select_asset(self.library.assets.first().cloned(), cx);
+        }
+        cx.notify();
+    }
+
+    fn add_assets(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let mut first = None;
+        for path in paths.into_iter().filter(|path| render::is_asset(path)) {
+            if !self.assets().any(|known| *known == path) {
+                self.opened_assets.push(path.clone());
+            }
+            first.get_or_insert(path);
+        }
+        if let Some(first) = first {
+            self.select_asset(Some(first), cx);
+        }
+    }
+
+    fn step_shader(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let shaders = &self.library.shaders;
+        if let Some(path) = stepped(shaders.iter(), self.shader.as_ref(), step) {
+            self.select_shader(path, window, cx);
+        }
+    }
+
+    fn step_asset(&mut self, step: isize, cx: &mut Context<Self>) {
+        if let Some(path) = stepped(self.assets(), self.asset.as_ref(), step) {
+            self.select_asset(Some(path), cx);
+        }
+    }
+
+    fn open_asset(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = paths.await {
+                this.update(cx, |this, cx| this.add_assets(paths, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn new_shader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.library.unused_shader_path();
+        if std::fs::write(&path, shader::TEMPLATE).is_ok() {
+            self.library.rescan();
+            self.select_shader(path, window, cx);
+        }
+    }
+
+    fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        self.paused = !self.paused;
+        self.renderer.send(Command::Paused(self.paused));
+        cx.notify();
+    }
+
+    fn toggle_original(&mut self, cx: &mut Context<Self>) {
+        self.original = !self.original;
+        self.renderer.send(Command::Bypass(self.original));
+        cx.notify();
+    }
+
+    fn render_asset_side(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let rows = std::iter::once((None, "Test card".to_string()))
+            .chain(
+                self.assets()
+                    .map(|path| (Some(path.clone()), self.library.asset_name(path))),
+            )
+            .enumerate()
+            .map(|(index, (path, name))| {
+                let selected = self.asset == path;
+                row(("asset", index), name, selected, cx).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.select_asset(path.clone(), cx);
+                    },
+                ))
+            })
+            .collect::<Vec<_>>();
+
+        let status = match (&self.asset_error, &self.asset_info) {
+            (Some(error), _) => error.clone(),
+            (None, Some(info)) => {
+                let mut status = format!("{} × {}", info.width, info.height);
+                if let Some(frame_rate) = info.video_frame_rate {
+                    status.push_str(&format!(" · {frame_rate:.0} fps video"));
+                }
+                if self.frame_rate > 0 {
+                    status.push_str(&format!(" · drawing {} fps", self.frame_rate));
+                }
+                status
+            }
+            (None, None) => String::new(),
+        };
+
+        let renderer = self.renderer.clone();
+        let preview_size = self.preview_size.clone();
+        // The renderer draws in physical pixels, and only this element knows how many it has.
+        let measure = canvas(
+            move |bounds, window, _| {
+                let scale = window.scale_factor();
+                let size = (
+                    (f32::from(bounds.size.width) * scale).round() as u32,
+                    (f32::from(bounds.size.height) * scale).round() as u32,
+                );
+                if preview_size.replace(size) != size {
+                    renderer.send(Command::Resize(size.0, size.1));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+
+        div()
+            .size_full()
+            .flex()
+            .child(
+                list("assets", cx)
+                    .border_r_1()
+                    .child(
+                        header("Asset", cx).child(
+                            Button::new("open-asset")
+                                .label("Open…")
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(|this, _, _, cx| this.open_asset(cx))),
+                        ),
+                    )
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .m_3()
+                            .child(measure)
+                            .child(self.native_view.clone()),
+                    )
+                    .child(
+                        div()
+                            .h(px(36.))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .child(
+                                Button::new("pause")
+                                    .label(if self.paused { "Play" } else { "Pause" })
+                                    .ghost()
+                                    .xsmall()
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
+                            )
+                            .child(
+                                Button::new("restart")
+                                    .label("Restart")
+                                    .ghost()
+                                    .xsmall()
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.renderer.send(Command::Restart);
+                                    })),
+                            )
+                            .child(
+                                Button::new("original")
+                                    .label("Original")
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(self.original)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.toggle_original(cx)),
+                                    ),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if self.asset_error.is_some() {
+                                        theme.danger
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .truncate()
+                                    .child(status),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_shader_side(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let rows = self
+            .library
+            .shaders
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let selected = self.shader.as_ref() == Some(path);
+                let name = self.library.shader_name(path);
+                let path = path.clone();
+                row(("shader", index), name, selected, cx).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.select_shader(path.clone(), window, cx);
+                    },
+                ))
+            })
+            .collect::<Vec<_>>();
+
+        let (status, status_color) = match (&self.shader, &self.error) {
+            (None, _) => ("No shader".to_string(), theme.muted_foreground),
+            (Some(_), None) => ("Compiled".to_string(), theme.success),
+            (Some(_), Some(error)) => (
+                match error.line {
+                    Some(line) => format!("Error on line {line}"),
+                    None => "Error".to_string(),
+                },
+                theme.danger,
+            ),
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div().flex_1().min_h_0().child(
+                            Editor::new(&self.editor)
+                                .appearance(false)
+                                .bordered(false)
+                                .h_full(),
+                        ),
+                    )
+                    .when_some(self.error.as_ref(), |this, error| {
+                        this.child(
+                            div()
+                                .id("error")
+                                .max_h(px(200.))
+                                .overflow_y_scroll()
+                                .p_3()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .font_family(theme.mono_font_family.clone())
+                                .text_xs()
+                                .text_color(theme.danger)
+                                .children(
+                                    error
+                                        .message
+                                        .lines()
+                                        .map(|line| div().child(preformatted(line))),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .h(px(36.))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .text_color(status_color)
+                            .child(status),
+                    ),
+            )
+            .child(
+                list("shaders", cx)
+                    .border_l_1()
+                    .child(
+                        header("Shader", cx).child(
+                            Button::new("new-shader")
+                                .label("New")
+                                .ghost()
+                                .xsmall()
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.new_shader(window, cx)),
+                                ),
+                        ),
+                    )
+                    .children(rows),
+            )
+    }
+}
+
+impl Render for Lab {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .id("lab")
+            .key_context("Lab")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .text_sm()
+            .on_action(cx.listener(|this, _: &NextShader, window, cx| {
+                this.step_shader(1, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PreviousShader, window, cx| {
+                this.step_shader(-1, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NextAsset, _, cx| this.step_asset(1, cx)))
+            .on_action(cx.listener(|this, _: &PreviousAsset, _, cx| this.step_asset(-1, cx)))
+            .on_action(cx.listener(|this, _: &OpenAsset, _, cx| this.open_asset(cx)))
+            .on_action(cx.listener(|this, _: &NewShader, window, cx| {
+                this.new_shader(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TogglePause, _, cx| this.toggle_pause(cx)))
+            .on_action(cx.listener(|this, _: &Restart, _, _| {
+                this.renderer.send(Command::Restart);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleOriginal, _, cx| this.toggle_original(cx)))
+            .on_action(cx.listener(|this, _: &Quit, _, cx| {
+                this.write_unsaved(cx);
+                cx.quit();
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.add_assets(paths.paths().to_vec(), cx);
+            }))
+            .child(
+                h_resizable("sides")
+                    .child(resizable_panel().child(self.render_asset_side(cx)))
+                    .child(resizable_panel().child(self.render_shader_side(cx))),
+            )
+    }
+}
+
+/// The item `step` places after `current` in `items`, wrapping around.
+fn stepped<'a>(
+    items: impl Iterator<Item = &'a PathBuf>,
+    current: Option<&PathBuf>,
+    step: isize,
+) -> Option<PathBuf> {
+    let items = items.collect::<Vec<_>>();
+    if items.is_empty() {
+        return None;
+    }
+    let index = match current.and_then(|current| items.iter().position(|item| *item == current)) {
+        Some(index) => (index as isize + step).rem_euclid(items.len() as isize) as usize,
+        None => 0,
+    };
+    Some(items[index].clone())
+}
+
+/// The line and UTF-16 column of a byte offset, which is how the editor addresses text.
+fn position(source: &str, offset: usize) -> Position {
+    let before = &source[..offset.min(source.len())];
+    let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
+    Position::new(
+        before.matches('\n').count() as u32,
+        before[line_start..].encode_utf16().count() as u32,
+    )
+}
+
+/// A line of compiler output with its indentation kept, which layout would otherwise collapse.
+fn preformatted(line: &str) -> SharedString {
+    if line.is_empty() {
+        return "\u{a0}".into();
+    }
+    line.replace(' ', "\u{a0}").into()
+}
+
+fn list(id: &'static str, cx: &App) -> Stateful<gpui::Div> {
+    let theme = cx.theme();
+    div()
+        .id(id)
+        .w(px(LIST_WIDTH))
+        .flex_none()
+        .h_full()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_px()
+        .pb_2()
+        .border_color(theme.border)
+        .bg(theme.sidebar)
+}
+
+fn header(title: &'static str, cx: &App) -> gpui::Div {
+    div()
+        .h(px(36.))
+        .flex_none()
+        .pl_3()
+        .pr_1()
+        .flex()
+        .items_center()
+        .justify_between()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(title)
+}
+
+fn row(
+    id: impl Into<gpui::ElementId>,
+    name: String,
+    selected: bool,
+    cx: &App,
+) -> Stateful<gpui::Div> {
+    let theme = cx.theme();
+    let hover = theme.list_hover;
+    div()
+        .id(id)
+        .mx_1()
+        .px_2()
+        .py_1()
+        .flex_none()
+        .rounded_md()
+        .text_xs()
+        .truncate()
+        .cursor_pointer()
+        .when(selected, |this| {
+            this.bg(theme.list_active)
+                .text_color(theme.accent_foreground)
+        })
+        .when(!selected, |this| this.hover(move |style| style.bg(hover)))
+        .child(name)
+}

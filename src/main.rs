@@ -1,0 +1,103 @@
+//! Shader Lab: try the shaders in `shaders/` on the images and videos in `assets/`.
+
+mod lab;
+mod library;
+mod render;
+mod shader;
+mod video;
+
+use gpui::{
+    App, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions,
+    prelude::*, px, size,
+};
+use gpui_component::{
+    Root, Theme, ThemeMode,
+    highlighter::{LanguageConfig, LanguageRegistry},
+};
+use lab::Lab;
+use std::path::PathBuf;
+
+/// The folder that holds `shaders/` and `assets/`: the first argument, else the current
+/// folder if it has shaders, else the repository this binary was built from.
+fn library_root() -> PathBuf {
+    if let Some(root) = std::env::args_os().nth(1) {
+        return root.into();
+    }
+    match std::env::current_dir() {
+        Ok(dir) if dir.join("shaders").is_dir() => dir,
+        _ => env!("CARGO_MANIFEST_DIR").into(),
+    }
+}
+
+fn main() {
+    let root = library_root();
+    gpui_platform::application().run(move |cx: &mut App| {
+        gpui_component::init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+        LanguageRegistry::singleton().register(
+            "wgsl",
+            &LanguageConfig::new(
+                "wgsl",
+                tree_sitter_wesl::LANGUAGE.into(),
+                vec![],
+                tree_sitter_wesl::HIGHLIGHTS_QUERY,
+                "",
+                "",
+            ),
+        );
+
+        // The editor keeps cmd-[ and cmd-] for indenting, so stepping uses other keys.
+        cx.bind_keys([
+            KeyBinding::new("cmd-j", lab::NextShader, Some("Lab")),
+            KeyBinding::new("cmd-k", lab::PreviousShader, Some("Lab")),
+            KeyBinding::new("cmd-shift-j", lab::NextAsset, Some("Lab")),
+            KeyBinding::new("cmd-shift-k", lab::PreviousAsset, Some("Lab")),
+            KeyBinding::new("cmd-o", lab::OpenAsset, Some("Lab")),
+            KeyBinding::new("cmd-n", lab::NewShader, Some("Lab")),
+            KeyBinding::new("cmd-p", lab::TogglePause, Some("Lab")),
+            KeyBinding::new("cmd-r", lab::Restart, Some("Lab")),
+            KeyBinding::new("cmd-b", lab::ToggleOriginal, Some("Lab")),
+            KeyBinding::new("cmd-q", lab::Quit, None),
+        ]);
+        cx.set_menus(vec![
+            Menu::new("Shader Lab").items([MenuItem::action("Quit Shader Lab", lab::Quit)]),
+            Menu::new("Asset").items([
+                MenuItem::action("Open…", lab::OpenAsset),
+                MenuItem::separator(),
+                MenuItem::action("Next Asset", lab::NextAsset),
+                MenuItem::action("Previous Asset", lab::PreviousAsset),
+                MenuItem::separator(),
+                MenuItem::action("Pause or Play", lab::TogglePause),
+                MenuItem::action("Restart", lab::Restart),
+                MenuItem::action("Show Original", lab::ToggleOriginal),
+            ]),
+            Menu::new("Shader").items([
+                MenuItem::action("New Shader", lab::NewShader),
+                MenuItem::separator(),
+                MenuItem::action("Next Shader", lab::NextShader),
+                MenuItem::action("Previous Shader", lab::PreviousShader),
+            ]),
+        ]);
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
+
+        let bounds = Bounds::centered(None, size(px(1480.), px(900.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Shader Lab".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            move |window, cx| {
+                let lab = cx.new(|cx| {
+                    Lab::new(&root, window, cx).expect("the preview could not be created")
+                });
+                cx.new(|cx| Root::new(lab, window, cx))
+            },
+        )
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}

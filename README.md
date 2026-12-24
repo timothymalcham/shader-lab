@@ -1,0 +1,80 @@
+# Shader Lab
+
+A desktop app for trying shaders on images and videos. The asset is on the left, the
+shader's code on the right, and either can be swapped at any time.
+
+![The app showing a CRT shader on an image](docs/screenshot.jpg)
+
+It is all Rust: [GPUI](https://gpui.rs) for the window, [wgpu](https://wgpu.rs) for the
+preview, and AVFoundation (through the `objc2` bindings) for hardware video decoding.
+macOS only.
+
+## Run it
+
+```sh
+cargo run --release
+```
+
+To build `target/Shader Lab.app`, which can be copied to `/Applications`:
+
+```sh
+./scripts/bundle.sh
+```
+
+The app reads `shaders/` and `assets/` from this repository wherever the app itself lives.
+Pass another folder as the first argument to use that one instead.
+
+## Where things live
+
+There is no database. The two folders are the whole store.
+
+- `shaders/` holds one `.wgsl` file per shader. [shaders/README.md](shaders/README.md) says
+  how to write one.
+- `assets/` holds images (PNG, JPEG, WebP, GIF, BMP, TIFF) and videos (MP4, MOV, M4V).
+
+Both folders are watched. A file that is added, removed or rewritten, by an editor or an
+agent, shows up in the app at once.
+
+## Using it
+
+- Click an asset or a shader to switch to it. Files dropped on the window or opened with
+  **Open…** join the asset list until the app quits; put a file in `assets/` to keep it.
+- The code is editable. Every keystroke recompiles, and the file is saved when typing
+  pauses. Errors are underlined and explained below the code.
+- **Original** shows the asset without the shader.
+
+| Key | Action |
+| --- | --- |
+| ⌘J / ⌘K | Next / previous shader |
+| ⇧⌘J / ⇧⌘K | Next / previous asset |
+| ⌘B | Show the original |
+| ⌘P | Pause or play |
+| ⌘R | Restart the clock and the video |
+| ⌘N | New shader |
+| ⌘O | Open an asset |
+
+## How it stays cheap
+
+- The preview is drawn by its own thread straight into a Metal layer inside the window, so
+  frames are never copied through the UI.
+- Nothing is drawn unless something changed. A still image under a shader that doesn't use
+  time is drawn once and then left alone. A video is drawn at the video's
+  frame rate, and only a shader that uses time is drawn at the display's.
+- Video is decoded by the system's hardware decoder.
+
+## Layout of the code
+
+| File | What it does |
+| --- | --- |
+| `src/main.rs` | Starts the app, binds keys, opens the window. |
+| `src/lab.rs` | The window: lists, editor, preview, and what ties them together. |
+| `src/render.rs` | The preview thread: wgpu, asset loading, the draw loop. |
+| `src/shader.rs` | Compiles a shader file with naga and reports errors by line. |
+| `src/prelude.wgsl` | The WGSL appended to every shader. |
+| `src/video.rs` | Video decoding. |
+| `src/library.rs` | Scans and watches `shaders/` and `assets/`. |
+
+## Building
+
+GPUI normally compiles its own Metal shaders at build time, which needs Xcode's Metal
+Toolchain. This project turns on GPUI's `runtime_shaders` feature so that isn't required.

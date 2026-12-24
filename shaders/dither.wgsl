@@ -1,0 +1,22 @@
+// Ordered (Bayer 4x4) dithering down to a two-tone palette, in chunky pixels.
+const PIXEL: f32 = 3.0;
+const DARK: vec3f = vec3f(0.07, 0.09, 0.16);
+const LIGHT: vec3f = vec3f(0.93, 0.89, 0.78);
+
+fn bayer(cell: vec2u) -> f32 {
+    const M = array<f32, 16>(
+        0.0, 8.0, 2.0, 10.0,
+        12.0, 4.0, 14.0, 6.0,
+        3.0, 11.0, 1.0, 9.0,
+        15.0, 7.0, 13.0, 5.0,
+    );
+    return (M[(cell.y % 4u) * 4u + (cell.x % 4u)] + 0.5) / 16.0;
+}
+
+fn shade(uv: vec2f) -> vec4f {
+    let cell = floor(uv * u.resolution / PIXEL);
+    let center = (cell + vec2f(0.5)) * PIXEL / u.resolution;
+    let level = luma(src(center).rgb);
+    let on = step(bayer(vec2u(cell)), level);
+    return vec4f(mix(DARK, LIGHT, on), 1.0);
+}
