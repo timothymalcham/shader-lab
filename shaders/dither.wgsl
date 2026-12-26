@@ -1,6 +1,6 @@
 // Ordered (Bayer 4x4) dithering down to a two-tone palette, in chunky pixels.
-// @param pixel 8 1 16
-// @param bias -0.15 -0.5 0.5
+// @param pixel 3.5 1 16
+// @param bias -0.24 -0.5 0.5
 // @toggle invert off
 // @color dark #121729
 // @color light #ede3c7

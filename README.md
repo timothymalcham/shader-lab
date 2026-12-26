@@ -56,7 +56,7 @@ agent, shows up in the app at once.
   Picking a shader from the Shader list puts the shader itself back in the pass.
 - **The preview shows what an export holds.** The shaders draw at the asset's own size and
   the finished picture is scaled to fit the window, so pixel-sized effects such as dither
-  cells look the same in both. A large asset in a small window can shimmer for that reason.
+  cells look the same in both. A picture shown smaller than it is is scaled down smoothly.
 - **Feedback** shaders call `prev(uv)` to read their own output from the frame before, for
   trails and echoes (see `echo`). What they have built up starts again on Restart. They
   take a step for each frame of the video, or 30 times a second over an image, as an export

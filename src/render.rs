@@ -177,6 +177,28 @@ struct Uniforms {
 /// The frame rate of a video made from an asset that has none.
 const STILL_FRAME_RATE: f32 = 30.0;
 
+/// The smaller copies of a texture, each half the size of the one before. For each: what
+/// reads the copy before it, and the copy itself to draw into.
+struct Mips(Vec<(wgpu::BindGroup, wgpu::TextureView)>);
+
+/// How many copies a texture of a size has, itself included, down to a single pixel.
+fn mip_level_count(width: u32, height: u32) -> u32 {
+    width.max(height).max(1).ilog2() + 1
+}
+
+/// A texture at its full size alone, which is what can be drawn into.
+fn base_view(texture: &wgpu::Texture) -> wgpu::TextureView {
+    level_view(texture, 0)
+}
+
+fn level_view(texture: &wgpu::Texture, level: u32) -> wgpu::TextureView {
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        base_mip_level: level,
+        mip_level_count: Some(1),
+        ..Default::default()
+    })
+}
+
 /// One shader of the chain.
 struct Pass {
     source: String,
@@ -186,6 +208,8 @@ struct Pass {
     animated: bool,
     /// Whether the shader reads what it drew in the frame before.
     feedback: bool,
+    /// Whether the shader reads what it is given blurred.
+    blurs: bool,
     params: Vec<Param>,
     /// Why the source as it is now does not compile.
     error: Option<CompileError>,
@@ -210,6 +234,11 @@ struct Targets {
     /// The finished picture, which the preview keeps to show at whatever size it has.
     shown: wgpu::Texture,
     shows: wgpu::BindGroup,
+    texture_mips: Vec<Mips>,
+    history_mips: Vec<Option<[Mips; 2]>>,
+    shown_mips: Mips,
+    /// Whether `shown` has its smaller copies.
+    mipped: bool,
     /// Whether `shown` has a picture yet.
     drawn: bool,
 }
@@ -242,6 +271,12 @@ struct State {
     targets: Option<Targets>,
 
     texture: wgpu::Texture,
+    texture_mips: Mips,
+    /// What draws a texture of each format into its next smaller copy.
+    mip_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    /// What puts the finished picture on screen.
+    show: wgpu::RenderPipeline,
+    mip_params_buffer: wgpu::Buffer,
     /// What `prev` reads in a shader that does not use it.
     blank: wgpu::Texture,
     playback: Option<Playback>,
@@ -370,6 +405,7 @@ impl State {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let passthrough = shader::compile(shader::PASSTHROUGH)
@@ -383,6 +419,32 @@ impl State {
         let (width, height, pixels) = test_card();
         let texture = create_texture(&device, width, height, wgpu::TextureFormat::Rgba8Unorm);
         write_texture(&queue, &texture, &pixels, width * 4);
+        let built_in = |source: &str, format: wgpu::TextureFormat| {
+            shader::compile(source)
+                .map_err(|error| anyhow::anyhow!(error.message))
+                .and_then(|compiled| {
+                    create_pipeline(&device, &pipeline_layout, format, compiled.module)
+                        .map_err(|message| anyhow::anyhow!(message))
+                })
+                .context("a built-in shader does not compile")
+        };
+        let show = built_in(shader::SHOW, format)?;
+        let mut mip_pipelines = Vec::new();
+        for target in [
+            format,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Bgra8Unorm,
+        ] {
+            if mip_pipelines.iter().all(|(made, _)| *made != target) {
+                mip_pipelines.push((target, built_in(shader::PASSTHROUGH, target)?));
+            }
+        }
+        let mip_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: PARAMS_SIZE as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let blank = create_texture(&device, 1, 1, wgpu::TextureFormat::Rgba8Unorm);
         let passes = vec![create_pass(&device)];
         let show_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -392,7 +454,7 @@ impl State {
             mapped_at_creation: false,
         });
 
-        Ok(Self {
+        let mut state = Self {
             _instance: instance,
             surface,
             device,
@@ -413,6 +475,10 @@ impl State {
             passes,
             targets: None,
             texture,
+            texture_mips: Mips(Vec::new()),
+            mip_pipelines,
+            show,
+            mip_params_buffer,
             blank,
             playback: None,
             video_path: None,
@@ -425,7 +491,9 @@ impl State {
             next_step: Instant::now(),
             show_uniform_buffer,
             reported_frame_rate: 0,
-        })
+        };
+        state.texture_mips = state.create_mips(&state.texture);
+        Ok(state)
     }
 
     fn run(&mut self, commands: flume::Receiver<Command>) {
@@ -680,15 +748,17 @@ impl State {
                 pipeline,
                 compiled.animated,
                 compiled.feedback,
+                compiled.blurs,
                 compiled.params,
             ))
         });
         pass.source = source;
         match result {
-            Ok((pipeline, animated, feedback, params)) => {
+            Ok((pipeline, animated, feedback, blurs, params)) => {
                 pass.pipeline = Some(pipeline);
                 pass.animated = animated;
                 pass.feedback = feedback;
+                pass.blurs = blurs;
                 pass.params = params;
                 pass.error = None;
             }
@@ -706,7 +776,7 @@ impl State {
                     height,
                     depth_or_array_layers: 1,
                 },
-                mip_level_count: 1,
+                mip_level_count: mip_level_count(width, height),
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 // The format the shaders' pipelines were built for.
@@ -778,7 +848,24 @@ impl State {
             &self.blank,
             &self.sampler,
         );
+        let texture_mips = textures
+            .iter()
+            .map(|texture| self.create_mips(texture))
+            .collect();
+        let history_mips = history
+            .iter()
+            .map(|history| {
+                history
+                    .as_ref()
+                    .map(|[a, b]| [self.create_mips(a), self.create_mips(b)])
+            })
+            .collect();
+        let shown_mips = self.create_mips(&shown);
         Targets {
+            texture_mips,
+            history_mips,
+            shown_mips,
+            mipped: false,
             size: (width, height),
             textures,
             history,
@@ -788,6 +875,59 @@ impl State {
             shown,
             shows,
             drawn: false,
+        }
+    }
+
+    fn create_mips(&self, texture: &wgpu::Texture) -> Mips {
+        Mips(
+            (1..texture.mip_level_count())
+                .map(|level| {
+                    let reads = create_bind_group_of_views(
+                        &self.device,
+                        &self.bind_group_layout,
+                        &self.show_uniform_buffer,
+                        &self.mip_params_buffer,
+                        &level_view(texture, level - 1),
+                        &self.blank.create_view(&Default::default()),
+                        &self.sampler,
+                    );
+                    (reads, level_view(texture, level))
+                })
+                .collect(),
+        )
+    }
+
+    /// Fills in a texture's smaller copies from the picture it holds.
+    fn draw_mips(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        format: wgpu::TextureFormat,
+        mips: &Mips,
+    ) {
+        let Some((_, pipeline)) = self.mip_pipelines.iter().find(|(made, _)| *made == format)
+        else {
+            return;
+        };
+        for (reads, level) in &mips.0 {
+            let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: level,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            render.set_pipeline(pipeline);
+            render.set_bind_group(0, reads, &[]);
+            render.draw(0..3, 0..1);
         }
     }
 
@@ -859,6 +999,20 @@ impl State {
                 }),
             );
 
+            // A pass that reads its input blurred needs the input's smaller copies.
+            if pass.blurs && pass.pipeline.is_some() && !self.bypass {
+                match index {
+                    0 => self.draw_mips(encoder, self.texture.format(), &self.texture_mips),
+                    _ => {
+                        let mips = match &targets.history_mips[index - 1] {
+                            Some(history) => &history[turn],
+                            None => &targets.texture_mips[(index - 1) % 2],
+                        };
+                        self.draw_mips(encoder, self.config.format, mips);
+                    }
+                }
+            }
+
             let last = index + 1 == count;
             let pipeline = match &pass.pipeline {
                 Some(pipeline) if !self.bypass => pipeline,
@@ -868,7 +1022,7 @@ impl State {
             match &targets.history[index] {
                 // The pass draws where it can read the picture back in the next frame.
                 Some(history) if !self.bypass => {
-                    let view = history[turn].create_view(&Default::default());
+                    let view = base_view(&history[turn]);
                     draw(encoder, &view, false, pipeline, bind_group);
                     if last && let Some(copy) = &targets.copies[turn] {
                         draw(encoder, output, true, &self.passthrough, copy);
@@ -876,7 +1030,7 @@ impl State {
                 }
                 _ if last => draw(encoder, output, true, pipeline, bind_group),
                 _ => {
-                    let view = targets.textures[index % 2].create_view(&Default::default());
+                    let view = base_view(&targets.textures[index % 2]);
                     draw(encoder, &view, false, pipeline, bind_group);
                 }
             }
@@ -1145,6 +1299,7 @@ impl State {
             return;
         }
         self.texture = create_texture(&self.device, width, height, format);
+        self.texture_mips = self.create_mips(&self.texture);
         self.targets = None;
     }
 
@@ -1240,7 +1395,7 @@ impl State {
         };
         let mut encoder = self.device.create_command_encoder(&Default::default());
         if step || !targets.drawn {
-            let shown = targets.shown.create_view(&Default::default());
+            let shown = base_view(&targets.shown);
             self.draw_chain(
                 &mut encoder,
                 &mut targets,
@@ -1252,6 +1407,7 @@ impl State {
                 self.frame,
             );
             targets.drawn = true;
+            targets.mipped = false;
             self.frame = self.frame.wrapping_add(1);
             self.dirty = false;
         }
@@ -1264,6 +1420,11 @@ impl State {
         let height = (asset_height * scale).round().clamp(1.0, surface_height);
         let x = ((surface_width - width) / 2.0).floor();
         let y = ((surface_height - height) / 2.0).floor();
+        // A picture shown smaller than it is reads its smaller copies.
+        if width < asset_width && !targets.mipped {
+            self.draw_mips(&mut encoder, self.config.format, &targets.shown_mips);
+            targets.mipped = true;
+        }
         self.queue.write_buffer(
             &self.show_uniform_buffer,
             0,
@@ -1294,7 +1455,7 @@ impl State {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            render.set_pipeline(&self.passthrough);
+            render.set_pipeline(&self.show);
             render.set_bind_group(0, &targets.shows, &[]);
             render.set_viewport(x, y, width, height, 0.0, 1.0);
             render.draw(0..3, 0..1);
@@ -1321,6 +1482,7 @@ fn create_pass(device: &wgpu::Device) -> Pass {
         pipeline: None,
         animated: false,
         feedback: false,
+        blurs: false,
         params: Vec::new(),
         error: None,
         uniform_buffer: buffer(size_of::<Uniforms>()),
@@ -1379,11 +1541,13 @@ fn create_texture(
             height,
             depth_or_array_layers: 1,
         },
-        mip_level_count: 1,
+        mip_level_count: mip_level_count(width, height),
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
         texture_binding_view_dimension: None,
     })
@@ -1411,6 +1575,26 @@ fn create_bind_group(
     previous: &wgpu::Texture,
     sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
+    create_bind_group_of_views(
+        device,
+        layout,
+        uniforms,
+        params,
+        &texture.create_view(&Default::default()),
+        &previous.create_view(&Default::default()),
+        sampler,
+    )
+}
+
+fn create_bind_group_of_views(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniforms: &wgpu::Buffer,
+    params: &wgpu::Buffer,
+    texture: &wgpu::TextureView,
+    previous: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout,
@@ -1421,9 +1605,7 @@ fn create_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::TextureView(
-                    &texture.create_view(&Default::default()),
-                ),
+                resource: wgpu::BindingResource::TextureView(texture),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
@@ -1435,9 +1617,7 @@ fn create_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 4,
-                resource: wgpu::BindingResource::TextureView(
-                    &previous.create_view(&Default::default()),
-                ),
+                resource: wgpu::BindingResource::TextureView(previous),
             },
         ],
     })

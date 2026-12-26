@@ -5,6 +5,11 @@ pub const PRELUDE: &str = include_str!("prelude.wgsl");
 /// What the preview shows when asked to bypass the selected shader.
 pub const PASSTHROUGH: &str = "fn shade(uv: vec2f) -> vec4f { return src(uv); }";
 
+/// What puts the finished picture on screen: it reads the smaller copies of the picture when
+/// the picture is shown smaller than it is, which keeps fine detail from shimmering.
+pub const SHOW: &str =
+    "fn shade(uv: vec2f) -> vec4f { return textureSample(src_tex, src_smp, uv); }";
+
 pub const TEMPLATE: &str = "\
 // The asset at this pixel, unchanged. See shaders/README.md for what's available.
 fn shade(uv: vec2f) -> vec4f {
@@ -161,6 +166,8 @@ pub struct Compiled {
     pub animated: bool,
     /// Whether the shader reads what it drew in the frame before, with `prev`.
     pub feedback: bool,
+    /// Whether the shader reads what it is given blurred, with `src_blur`.
+    pub blurs: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -210,8 +217,9 @@ pub fn compile(source: &str) -> Result<Compiled, CompileError> {
         module,
         params,
         // A shader that builds on its own output changes with every frame it draws.
-        animated: uses_time(source) || uses_prev(source),
-        feedback: uses_prev(source),
+        animated: uses_time(source) || calls(source, "prev"),
+        feedback: calls(source, "prev"),
+        blurs: calls(source, "src_blur"),
     })
 }
 
@@ -355,9 +363,11 @@ fn uses_time(source: &str) -> bool {
     })
 }
 
-fn uses_prev(source: &str) -> bool {
+/// Whether the code calls the function of a name.
+fn calls(source: &str, function: &str) -> bool {
+    let call = format!("{function}(");
     code_lines(source).any(|line| {
-        line.match_indices("prev(").any(|(at, _)| {
+        line.match_indices(&call).any(|(at, _)| {
             // Not the end of a longer name, such as `my_prev(`.
             !line[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
         })
@@ -509,6 +519,14 @@ mod tests {
                       fn shade(uv: vec2f) -> vec4f { return my_prev(uv); }";
         let compiled = compile(source).unwrap();
         assert!(!compiled.feedback && !compiled.animated);
+    }
+
+    #[test]
+    fn blurring_is_noticed() {
+        let source = "fn shade(uv: vec2f) -> vec4f { return src_blur(uv, 8.0); }";
+        assert!(compile(source).unwrap().blurs);
+        assert!(!compile(PASSTHROUGH).unwrap().blurs);
+        assert!(compile(SHOW).is_ok());
     }
 
     #[test]

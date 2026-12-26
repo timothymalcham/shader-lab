@@ -143,6 +143,7 @@ every shader. Don't declare bindings, uniforms, or `@vertex` / `@fragment` entry
 | Name | What it is |
 | --- | --- |
 | `src(uv: vec2f) -> vec4f` | The asset at `uv`, bilinear, clamped at the edges. |
+| `src_blur(uv: vec2f, pixels: f32) -> vec4f` | The asset at `uv`, blurred to about `pixels` of its own pixels across. |
 | `src_px(px: vec2i) -> vec4f` | The asset's texel at integer pixel coordinates, unfiltered. |
 | `prev(uv: vec2f) -> vec4f` | What this shader drew at `uv` in the frame before, see Feedback. |
 | `u.resolution: vec2f` | Size in pixels of the picture being drawn, which is the asset's size, in the preview as in an export. |
@@ -165,6 +166,11 @@ Names starting with `sl_` or `Sl`, the names in the table, and `params` are take
   asset frame, not continuously. Leave them out of effects that don't move.
 - **Sample with `src`, not `textureSample`.** `src` works inside loops and branches;
   `textureSample` does not compile there.
+- **Blur with `src_blur`, not a loop of samples.** It costs one sample however wide the blur,
+  because it reads smaller copies of the picture, which are made only for shaders that call
+  it. The blur is a quick one, slightly blocky when very wide: add two or three widths
+  together for a soft glow (see `bloom`), and loop over `src` only when the shape of the blur
+  matters. In a chain it blurs the picture from the shader before.
 - **The only state is `prev`.** A shader sees the current frame and its own last output: no
   second texture, no older frames.
 - Sizes in pixels of the picture divide by `u.resolution`; sizes in pixels of what `src`

@@ -24,6 +24,12 @@ fn src(uv: vec2f) -> vec4f {
     return textureSampleLevel(src_tex, src_smp, uv, 0.0);
 }
 
+// The asset at `uv`, blurred to about `pixels` of its own pixels across. Free of cost however
+// wide: it reads smaller copies of the picture that are made only for shaders that call it.
+fn src_blur(uv: vec2f, pixels: f32) -> vec4f {
+    return textureSampleLevel(src_tex, src_smp, uv, log2(max(pixels, 1.0)));
+}
+
 // The asset's texel at integer pixel coordinates, unfiltered.
 fn src_px(px: vec2i) -> vec4f {
     let size = vec2i(textureDimensions(src_tex));
