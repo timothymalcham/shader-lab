@@ -1,0 +1,31 @@
+src/lab.rs
+  s_490e4a64191cd7::t_1e8118c7500895 52,1366-1372,1833-1843,2358
+  s_490e4a64191cd7::t_1e3bf2596a6d9d 221-222,370
+src/render/tests.rs
+  s_490e4a64191cd7::t_1e3bf2596a6d9d 700-794
+src/shader.rs
+  s_490e4a64191cd7::t_749fcaa469cedb 11-27
+src/render.rs
+  s_490e4a64191cd7::t_749fcaa469cedb 82-83,282-284,437-440,682-683,941-948,1005-1021,1148-1149,1344,1354,1818,1821-1838,1865,2130,2145-2148,2155,2247-2248
+src/main.rs
+  s_490e4a64191cd7::t_1e8118c7500895 64,83
+README.md
+  s_490e4a64191cd7::t_a9a287115708cd 82-84
+  s_490e4a64191cd7::t_e132d93178b5c4 111
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e6d11ed474e4075f82f832763356a9fe30235d4d",
+  "prompts": {},
+  "sessions": {
+    "s_490e4a64191cd7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8800f54f-5cd4-47f7-9b87-5fb7f45a4559",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
