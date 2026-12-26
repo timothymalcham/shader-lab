@@ -126,9 +126,10 @@ fn shade(uv: vec2f) -> vec4f {
 ```
 
 - Before the shader has drawn a frame, `prev` returns all zeros, alpha included. That is the
-  case after the shader is selected, after Restart, and when the preview changes size.
+  case after the shader is selected and after Restart.
   Multiply the feedback by `prev(uv).a` to start from the asset instead of from black.
-- A shader that calls `prev` is drawn continuously, like one that uses `u.time`.
+- A shader that calls `prev` is drawn once for each frame of a video, and 30 times a second
+  over an image, in the preview as in an export.
 - The history is kept at 8 bits per channel, so a fade by a factor close to 1 stops a few
   levels above black instead of reaching it.
 - In a chain, each shader has its own history: `prev` is that shader's output, not the
@@ -144,7 +145,7 @@ every shader. Don't declare bindings, uniforms, or `@vertex` / `@fragment` entry
 | `src(uv: vec2f) -> vec4f` | The asset at `uv`, bilinear, clamped at the edges. |
 | `src_px(px: vec2i) -> vec4f` | The asset's texel at integer pixel coordinates, unfiltered. |
 | `prev(uv: vec2f) -> vec4f` | What this shader drew at `uv` in the frame before, see Feedback. |
-| `u.resolution: vec2f` | Size in pixels of the area being drawn. |
+| `u.resolution: vec2f` | Size in pixels of the picture being drawn, which is the asset's size, in the preview as in an export. |
 | `u.asset_size: vec2f` | Size in pixels of what `src` reads: the image or video frame, or in a chain the picture from the shader before. |
 | `u.time: f32` | Seconds since the shader was selected. Stops while paused. |
 | `u.delta: f32` | Seconds since the previous frame. |
@@ -166,8 +167,8 @@ Names starting with `sl_` or `Sl`, the names in the table, and `params` are take
   `textureSample` does not compile there.
 - **The only state is `prev`.** A shader sees the current frame and its own last output: no
   second texture, no older frames.
-- Sizes meant in screen pixels divide by `u.resolution`; sizes meant in asset pixels divide
-  by `u.asset_size`.
+- Sizes in pixels of the picture divide by `u.resolution`; sizes in pixels of what `src`
+  reads divide by `u.asset_size`. The two are the same size, so either works.
 - Start the file with a comment that says what the effect is.
 
 Run `cargo test` to check that every shader in this folder compiles.

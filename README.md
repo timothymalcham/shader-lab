@@ -54,10 +54,13 @@ agent, shows up in the app at once.
   have values of their own: their sliders change the look, not the shader's file, so the
   same shader can be in a chain twice with different settings. Save again to keep a change.
   Picking a shader from the Shader list puts the shader itself back in the pass.
+- **The preview shows what an export holds.** The shaders draw at the asset's own size and
+  the finished picture is scaled to fit the window, so pixel-sized effects such as dither
+  cells look the same in both. A large asset in a small window can shimmer for that reason.
 - **Feedback** shaders call `prev(uv)` to read their own output from the frame before, for
-  trails and echoes (see `echo`). What they have built up starts again on Restart and when
-  the preview changes size. Export PNG saves such a picture at the preview's size, since
-  that is the size it was built at; Export MP4 builds it afresh at the video's size.
+  trails and echoes (see `echo`). What they have built up starts again on Restart. They
+  take a step for each frame of the video, or 30 times a second over an image, as an export
+  does. Export PNG saves the picture they have built; Export MP4 builds it afresh.
 - **Presets** keep named sets of a shader's parameter values. Type a name above the sliders
   and press Save, click a preset to apply it, and Delete removes the one that is applied.
   They live in a `.presets` file beside the shader.
@@ -65,8 +68,8 @@ agent, shows up in the app at once.
 - **Export PNG** (⌘E) saves the picture as it is now, and **Export MP4** (⇧⌘E) renders the
   whole video through the shader. An image becomes a video too, 30 frames a second with the
   shaders' clock starting at zero, for the length on the button beside Export MP4 (click it
-  to change: 2, 5, 10, 30 or 60 seconds). Both are drawn at the asset's own size, not the
-  preview's, and go to `exports/`, which git ignores. An MP4 has no sound.
+  to change: 2, 5, 10, 30 or 60 seconds). Both are at the asset's own size and go to
+  `exports/`, which git ignores. An MP4 has no sound.
 
 | Key | Action |
 | --- | --- |

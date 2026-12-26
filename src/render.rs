@@ -207,6 +207,11 @@ struct Targets {
     bind_groups: [Vec<wgpu::BindGroup>; 2],
     /// For either turn, what copies the last pass's history to the output, when it has one.
     copies: [Option<wgpu::BindGroup>; 2],
+    /// The finished picture, which the preview keeps to show at whatever size it has.
+    shown: wgpu::Texture,
+    shows: wgpu::BindGroup,
+    /// Whether `shown` has a picture yet.
+    drawn: bool,
 }
 
 struct Playback {
@@ -248,7 +253,14 @@ struct State {
     time: f64,
     frame: u32,
     /// Whether the preview no longer shows what it should.
+    /// Whether the chain has something new to draw.
     dirty: bool,
+    /// Whether the picture has to reach the screen again, as after the preview changed size.
+    unpresented: bool,
+    /// When a chain that builds on its own output next takes a step over a still asset.
+    next_step: Instant,
+    /// The uniforms of the pass that puts the finished picture on screen.
+    show_uniform_buffer: wgpu::Buffer,
     reported_frame_rate: u32,
 }
 
@@ -373,6 +385,12 @@ impl State {
         write_texture(&queue, &texture, &pixels, width * 4);
         let blank = create_texture(&device, 1, 1, wgpu::TextureFormat::Rgba8Unorm);
         let passes = vec![create_pass(&device)];
+        let show_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         Ok(Self {
             _instance: instance,
@@ -403,6 +421,9 @@ impl State {
             time: 0.0,
             frame: 0,
             dirty: true,
+            unpresented: true,
+            next_step: Instant::now(),
+            show_uniform_buffer,
             reported_frame_rate: 0,
         })
     }
@@ -446,8 +467,22 @@ impl State {
                     self.time += delta;
                     self.advance_video(delta);
                 }
-                if self.dirty || self.animates() {
-                    if self.draw(delta as f32) {
+                // A chain that builds on its own output takes its steps at the rate an export
+                // would, so that it builds the same picture.
+                let paced = self.step_interval();
+                let due = paced.is_some_and(|interval| {
+                    let due = now >= self.next_step;
+                    if due {
+                        self.next_step = (self.next_step + interval).max(now);
+                    }
+                    due
+                });
+                let step = match paced {
+                    Some(_) => due,
+                    None => self.dirty || self.animates(),
+                };
+                if step || self.unpresented {
+                    if self.draw(delta as f32, step) {
                         drawn += 1;
                     } else {
                         // Nothing can be drawn while the window is hidden.
@@ -469,18 +504,42 @@ impl State {
         }
     }
 
-    /// Whether the picture changes over time without any command arriving.
+    /// Whether the chain has a shader that reads what it drew in the frame before.
+    fn feeds_back(&self) -> bool {
+        !self.bypass
+            && self
+                .passes
+                .iter()
+                .any(|pass| pass.feedback && pass.pipeline.is_some())
+    }
+
+    /// Whether the picture is drawn again at every refresh of the display.
     fn animates(&self) -> bool {
         !self.paused
             && !self.bypass
+            // Feedback takes a step for each frame of an export instead.
+            && !self.feeds_back()
             && self
                 .passes
                 .iter()
                 .any(|pass| pass.animated && pass.pipeline.is_some())
     }
 
+    /// How far apart the steps of a chain with feedback are over an asset that is not a
+    /// video. Over a video, it takes a step whenever the video shows a new frame.
+    fn step_interval(&self) -> Option<Duration> {
+        (!self.paused && self.playback.is_none() && self.feeds_back())
+            .then(|| Duration::from_secs_f32(1.0 / STILL_FRAME_RATE))
+    }
+
     /// How long to wait for a command before drawing again. `None` waits indefinitely.
     fn time_until_next_frame(&self) -> Option<Duration> {
+        if self.unpresented {
+            return Some(Duration::ZERO);
+        }
+        if self.step_interval().is_some() {
+            return Some(self.next_step.saturating_duration_since(Instant::now()));
+        }
         if self.dirty || self.animates() {
             // Presenting already waits for the display's refresh.
             return Some(Duration::ZERO);
@@ -503,7 +562,11 @@ impl State {
     }
 
     fn handle(&mut self, command: Command) {
-        self.dirty = true;
+        // A new size only moves the picture that is already drawn.
+        match command {
+            Command::Resize(..) => self.unpresented = true,
+            _ => self.dirty = true,
+        }
         match command {
             Command::Resize(width, height) => {
                 if (width, height) == (self.config.width, self.config.height) {
@@ -705,6 +768,16 @@ impl State {
                 &self.sampler,
             ))
         });
+        let shown = texture();
+        let shows = create_bind_group(
+            &self.device,
+            &self.bind_group_layout,
+            &self.show_uniform_buffer,
+            &self.passes[0].params_buffer,
+            &shown,
+            &self.blank,
+            &self.sampler,
+        );
         Targets {
             size: (width, height),
             textures,
@@ -712,6 +785,9 @@ impl State {
             turn: 0,
             bind_groups,
             copies,
+            shown,
+            shows,
+            drawn: false,
         }
     }
 
@@ -811,17 +887,17 @@ impl State {
     }
 
     fn export_frame(&mut self, path: &Path) -> Result<()> {
-        // A shader that builds on its own output has built it at the preview's size, so that
-        // is the size its picture can be saved at.
-        let feedback = !self.bypass && self.passes.iter().any(|pass| pass.feedback);
+        // A shader that builds on its own output goes on from what the preview has built.
+        let feedback = self.feeds_back();
+        let (width, height) = (self.texture.width(), self.texture.height());
         let mut targets = match self.targets.take() {
-            Some(targets) if feedback => targets,
+            Some(targets) if feedback && targets.size == (width, height) => targets,
             preview => {
                 self.targets = preview;
-                self.create_targets(self.texture.width(), self.texture.height())
+                self.create_targets(width, height)
             }
         };
-        let (width, height) = targets.size;
+        let feedback = feedback && self.targets.is_none();
         let target = self.create_export_target(width, height);
         let pixels = self.render_to(&target, &mut targets, self.time as f32, 0.0, self.frame);
         if feedback {
@@ -909,7 +985,7 @@ impl State {
                         .send(Event::ExportProgress(progress as f32))
                         .ok();
                     // The preview follows along.
-                    self.draw(0.0);
+                    self.draw(0.0, true);
                 }
             }
             Ok(true)
@@ -1138,9 +1214,11 @@ impl State {
     }
 
     /// Draws a frame, and returns whether it reached the screen.
-    fn draw(&mut self, delta: f32) -> bool {
+    /// Puts the picture on screen, after drawing the asset through the chain again if `step`.
+    fn draw(&mut self, delta: f32, step: bool) -> bool {
         if self.config.width == 0 || self.config.height == 0 {
             self.dirty = false;
+            self.unpresented = false;
             return true;
         }
         let target = match self.surface.get_current_texture() {
@@ -1153,40 +1231,78 @@ impl State {
             _ => return false,
         };
 
-        // The asset keeps its shape, centered in the preview.
+        // The chain draws at the asset's own size, as an export does, so that the preview
+        // shows what an export would hold.
+        let size = (self.texture.width(), self.texture.height());
+        let mut targets = match self.targets.take() {
+            Some(targets) if targets.size == size => targets,
+            _ => self.create_targets(size.0, size.1),
+        };
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        if step || !targets.drawn {
+            let shown = targets.shown.create_view(&Default::default());
+            self.draw_chain(
+                &mut encoder,
+                &mut targets,
+                &shown,
+                None,
+                wgpu::Color::BLACK,
+                self.time as f32,
+                delta,
+                self.frame,
+            );
+            targets.drawn = true;
+            self.frame = self.frame.wrapping_add(1);
+            self.dirty = false;
+        }
+
+        // The picture keeps its shape, centered in the preview.
         let (surface_width, surface_height) = (self.config.width as f32, self.config.height as f32);
-        let (asset_width, asset_height) =
-            (self.texture.width() as f32, self.texture.height() as f32);
+        let (asset_width, asset_height) = (size.0 as f32, size.1 as f32);
         let scale = (surface_width / asset_width).min(surface_height / asset_height);
         let width = (asset_width * scale).round().clamp(1.0, surface_width);
         let height = (asset_height * scale).round().clamp(1.0, surface_height);
         let x = ((surface_width - width) / 2.0).floor();
         let y = ((surface_height - height) / 2.0).floor();
-
-        // The passes between the first and the last draw at the size the picture is shown.
-        let size = (width as u32, height as u32);
-        let mut targets = match self.targets.take() {
-            Some(targets) if targets.size == size => targets,
-            _ => self.create_targets(size.0, size.1),
-        };
-        let view = target.texture.create_view(&Default::default());
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.draw_chain(
-            &mut encoder,
-            &mut targets,
-            &view,
-            Some([x, y, width, height]),
-            self.background,
-            self.time as f32,
-            delta,
-            self.frame,
+        self.queue.write_buffer(
+            &self.show_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&Uniforms {
+                resolution: [width, height],
+                asset_size: [asset_width, asset_height],
+                time: 0.0,
+                delta: 0.0,
+                frame: 0,
+                _padding: 0,
+            }),
         );
+        {
+            let view = target.texture.create_view(&Default::default());
+            let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(self.background),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            render.set_pipeline(&self.passthrough);
+            render.set_bind_group(0, &targets.shows, &[]);
+            render.set_viewport(x, y, width, height, 0.0, 1.0);
+            render.draw(0..3, 0..1);
+        }
         self.targets = Some(targets);
         self.queue.submit([encoder.finish()]);
         self.queue.present(target);
-
-        self.frame = self.frame.wrapping_add(1);
-        self.dirty = false;
+        self.unpresented = false;
         true
     }
 }
