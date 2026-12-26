@@ -1,0 +1,51 @@
+README.md
+  s_490e4a64191cd7::t_2c4e3bfd68bb15 68-69
+tests/renders/blend.look
+  s_490e4a64191cd7::t_2620316f798f41 1-4
+shaders/README.md
+  s_490e4a64191cd7::t_6e918fbacfd9e3 176-177,184
+  s_490e4a64191cd7::t_2c4e3bfd68bb15 141-164
+src/render.rs
+  s_490e4a64191cd7::t_2620316f798f41 1235-1238
+  s_490e4a64191cd7::t_b520966e942b16 123-124,132,155-162,198,226-234,248-249,336-337,367,453-462,565,787-801,852,906-909,927,933,939,947-980,1035-1038,1054,1066,1110,1234,1239,1764,1812,1905,1915,1927,1954-1956
+  s_490e4a64191cd7::t_5ec28dbfed5b34 1957
+tests/renders/lut.look
+  s_490e4a64191cd7::t_2620316f798f41 1-2
+src/prelude.wgsl
+  s_490e4a64191cd7::t_b520966e942b16 19-20,28,47-57
+  s_490e4a64191cd7::t_f3a837122691b9 58
+shaders/blend.wgsl
+  s_490e4a64191cd7::t_2620316f798f41 1-18
+src/render/tests.rs
+  s_490e4a64191cd7::t_b520966e942b16 44
+  s_490e4a64191cd7::t_2c4e3bfd68bb15 362-365,367-369,372-376
+  s_490e4a64191cd7::t_6e918fbacfd9e3 333-361,366,370-371,377-382
+src/shader.rs
+  s_490e4a64191cd7::t_b520966e942b16 173-186,200,241,245-286,585-591,596-603
+  s_490e4a64191cd7::t_2620316f798f41 592-595
+  s_490e4a64191cd7::t_c9221f2eabe8c4 604
+shaders/grain.wgsl
+  s_490e4a64191cd7::t_2620316f798f41 1-21
+tests/renders/grain.look
+  s_490e4a64191cd7::t_2620316f798f41 1-5
+shaders/lut.wgsl
+  s_490e4a64191cd7::t_2620316f798f41 1-35
+src/lab.rs
+  s_490e4a64191cd7::t_b520966e942b16 198
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5d45271954e643bdce8a947422d12732b0adf331",
+  "prompts": {},
+  "sessions": {
+    "s_490e4a64191cd7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8800f54f-5cd4-47f7-9b87-5fb7f45a4559",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
