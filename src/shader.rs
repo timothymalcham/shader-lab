@@ -35,6 +35,8 @@ pub enum ParamKind {
     Number { value: f32, min: f32, max: f32 },
     /// `// @color name #rrggbb`: a `vec3f` set with a color picker.
     Color([u8; 3]),
+    /// `// @toggle name on`: an `f32` that is 1 when on and 0 when off, set with a switch.
+    Toggle(bool),
 }
 
 impl ParamKind {
@@ -52,6 +54,8 @@ impl ParamKind {
     pub fn text(&self) -> String {
         match *self {
             Self::Color([r, g, b]) => format!("#{r:02x}{g:02x}{b:02x}"),
+            Self::Toggle(true) => "on".to_string(),
+            Self::Toggle(false) => "off".to_string(),
             Self::Number { value, min, max } => {
                 // As many digits as the step calls for.
                 let decimals = (-Self::step(min, max).log10().floor()).clamp(0.0, 6.0) as usize;
@@ -71,7 +75,7 @@ impl ParamKind {
 
     fn wgsl_type(&self) -> &'static str {
         match self {
-            Self::Number { .. } => "f32",
+            Self::Number { .. } | Self::Toggle(_) => "f32",
             Self::Color(_) => "vec3f",
         }
     }
@@ -79,7 +83,7 @@ impl ParamKind {
     /// The alignment and size in bytes that WGSL gives the kind's type in a uniform.
     fn layout(&self) -> (usize, usize) {
         match self {
-            Self::Number { .. } => (4, 4),
+            Self::Number { .. } | Self::Toggle(_) => (4, 4),
             Self::Color(_) => (16, 12),
         }
     }
@@ -105,6 +109,7 @@ pub fn pack_params(params: &[Param]) -> [u8; PARAMS_SIZE] {
     for (param, offset) in params.iter().zip(param_offsets(params)) {
         let values = match param.kind {
             ParamKind::Number { value, .. } => vec![value],
+            ParamKind::Toggle(on) => vec![f32::from(u8::from(on))],
             // Colors are gamma-encoded, like the asset's.
             ParamKind::Color(color) => color.map(|channel| f32::from(channel) / 255.0).to_vec(),
         };
@@ -148,14 +153,23 @@ pub fn compile(source: &str) -> Result<Compiled, CompileError> {
         }
     };
 
-    let module = naga::front::wgsl::parse_str(&full)
-        .map_err(|e| error(e.emit_to_string_with_path(&full, "shader"), e.location(&full)))?;
+    let module = naga::front::wgsl::parse_str(&full).map_err(|e| {
+        error(
+            e.emit_to_string_with_path(&full, "shader"),
+            e.location(&full),
+        )
+    })?;
     naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::default(),
     )
     .validate(&module)
-    .map_err(|e| error(e.emit_to_string_with_path(&full, "shader"), e.location(&full)))?;
+    .map_err(|e| {
+        error(
+            e.emit_to_string_with_path(&full, "shader"),
+            e.location(&full),
+        )
+    })?;
 
     Ok(Compiled {
         module,
@@ -164,7 +178,7 @@ pub fn compile(source: &str) -> Result<Compiled, CompileError> {
     })
 }
 
-/// Reads the `// @param` and `// @color` lines of a shader.
+/// Reads the `// @param`, `// @color` and `// @toggle` lines of a shader.
 pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
     let mut params: Vec<Param> = Vec::new();
     let mut offset = 0;
@@ -174,17 +188,17 @@ pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
         let Some(comment) = line.trim_start().strip_prefix("//").map(str::trim_start) else {
             continue;
         };
-        let (is_color, declaration) = if let Some(rest) = comment.strip_prefix("@param") {
-            (false, rest)
-        } else if let Some(rest) = comment.strip_prefix("@color") {
-            (true, rest)
-        } else {
+        let Some((tag, declaration)) = ["@param", "@color", "@toggle"]
+            .into_iter()
+            .find_map(|tag| Some((tag, comment.strip_prefix(tag)?)))
+        else {
             continue;
         };
         let error = |message: &str| CompileError {
             message: format!(
                 "error: {message}\n\n    {}\n\nParameters are declared as:\n\n    \
-                 // @param name default min max\n    // @color name #rrggbb",
+                 // @param name default min max\n    // @color name #rrggbb\n    \
+                 // @toggle name on",
                 line.trim()
             ),
             line: Some(index as u32 + 1),
@@ -192,8 +206,8 @@ pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
         };
 
         let tokens = declaration.split_whitespace().collect::<Vec<_>>();
-        let (name, value, kind) = match (is_color, tokens.as_slice()) {
-            (false, &[name, value, min, max]) => {
+        let (name, value, kind) = match (tag, tokens.as_slice()) {
+            ("@param", &[name, value, min, max]) => {
                 let (Ok(default), Ok(min), Ok(max)) =
                     (value.parse::<f32>(), min.parse::<f32>(), max.parse::<f32>())
                 else {
@@ -213,14 +227,20 @@ pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
                     },
                 )
             }
-            (true, &[name, value]) => {
+            ("@toggle", &[name, value]) => match value {
+                "on" => (name, value, ParamKind::Toggle(true)),
+                "off" => (name, value, ParamKind::Toggle(false)),
+                _ => return Err(error("a toggle is either on or off")),
+            },
+            ("@color", &[name, value]) => {
                 let Some(color) = parse_hex(value) else {
                     return Err(error("a color is written as #rrggbb"));
                 };
                 (name, value, ParamKind::Color(color))
             }
-            (false, _) => return Err(error("a parameter needs a name and three numbers")),
-            (true, _) => return Err(error("a color needs a name and a value")),
+            ("@param", _) => return Err(error("a parameter needs a name and three numbers")),
+            ("@color", _) => return Err(error("a color needs a name and a value")),
+            _ => return Err(error("a toggle needs a name and on or off")),
         };
 
         let is_identifier = name.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -258,7 +278,11 @@ fn parse_hex(text: &str) -> Option<[u8; 3]> {
 fn params_declaration(params: &[Param]) -> String {
     let mut declaration = String::from("struct SlParams {\n");
     for param in params {
-        declaration.push_str(&format!("    {}: {},\n", param.name, param.kind.wgsl_type()));
+        declaration.push_str(&format!(
+            "    {}: {},\n",
+            param.name,
+            param.kind.wgsl_type()
+        ));
     }
     if params.is_empty() {
         // A struct needs a member.
@@ -287,8 +311,11 @@ fn defines_shade(source: &str) -> bool {
 }
 
 fn uses_time(source: &str) -> bool {
-    code_lines(source)
-        .any(|line| ["u.time", "u.delta", "u.frame"].iter().any(|name| line.contains(name)))
+    code_lines(source).any(|line| {
+        ["u.time", "u.delta", "u.frame"]
+            .iter()
+            .any(|name| line.contains(name))
+    })
 }
 
 /// The file's lines without `//` comments.
@@ -325,12 +352,16 @@ mod tests {
 
     #[test]
     fn params_are_read_and_usable() {
-        let source = "// @param amount 0.25 0 1\n// @color tint #ff8000\n\
+        let source = "// @param amount 0.25 0 1\n// @color tint #ff8000\n// @toggle flip off\n\
                       fn shade(uv: vec2f) -> vec4f {\n\
-                          return vec4f(src(uv).rgb * params.tint * params.amount, 1.0);\n\
+                          let at = mix(uv, vec2f(1.0) - uv, params.flip);\n\
+                          return vec4f(src(at).rgb * params.tint * params.amount, 1.0);\n\
                       }";
         let params = compile(source).unwrap().params;
-        assert_eq!(params.len(), 2);
+        assert_eq!(params.len(), 3);
+        assert_eq!(params[2].kind, ParamKind::Toggle(false));
+        assert_eq!(&source[params[2].value_range.clone()], "off");
+        assert_eq!(ParamKind::Toggle(true).text(), "on");
         assert_eq!(
             params[0].kind,
             ParamKind::Number {
@@ -353,6 +384,8 @@ mod tests {
         assert_eq!(error.line, Some(1));
         let error = compile("// @color tint red\n").err().unwrap();
         assert_eq!(error.line, Some(1));
+        let error = compile("// @toggle flip yes\n").err().unwrap();
+        assert_eq!(error.line, Some(1));
     }
 
     #[test]
@@ -370,7 +403,7 @@ mod tests {
 
     #[test]
     fn packed_params_are_where_the_shader_reads_them() {
-        let source = "// @param a 1 0 2\n// @color b #ffffff\n// @param c 1 0 2\n\
+        let source = "// @param a 1 0 2\n// @color b #ffffff\n// @toggle c on\n\
                       // @param d 1 0 2\n// @color e #000000\n// @color f #000000\n\
                       fn shade(uv: vec2f) -> vec4f { return src(uv); }";
         let compiled = compile(source).unwrap();
@@ -404,7 +437,10 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            if path.extension().is_some_and(|extension| extension == "wgsl") {
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "wgsl")
+            {
                 let source = std::fs::read_to_string(&path).unwrap();
                 if let Err(error) = compile(&source) {
                     panic!("{}:\n{}", path.display(), error.message);

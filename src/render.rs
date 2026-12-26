@@ -188,11 +188,12 @@ impl State {
             apply_limit_buckets: false,
         }))
         .context("no GPU is available")?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("preview"),
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-            ..Default::default()
-        }))?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("preview"),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                ..Default::default()
+            }))?;
         // A mistake in a shader must never take the app down.
         device.on_uncaptured_error(Arc::new(|error| eprintln!("wgpu: {error}")));
 
@@ -537,8 +538,11 @@ impl State {
     }
 
     fn set_texture_size(&mut self, width: u32, height: u32, format: wgpu::TextureFormat) {
-        if (self.texture.width(), self.texture.height(), self.texture.format())
-            == (width, height, format)
+        if (
+            self.texture.width(),
+            self.texture.height(),
+            self.texture.format(),
+        ) == (width, height, format)
         {
             return;
         }
@@ -635,8 +639,7 @@ impl State {
         };
 
         // The asset keeps its shape, centered in the preview.
-        let (surface_width, surface_height) =
-            (self.config.width as f32, self.config.height as f32);
+        let (surface_width, surface_height) = (self.config.width as f32, self.config.height as f32);
         let (asset_width, asset_height) =
             (self.texture.width() as f32, self.texture.height() as f32);
         let scale = (surface_width / asset_width).min(surface_height / asset_height);

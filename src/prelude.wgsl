@@ -13,7 +13,7 @@ struct Uniforms {
     frame: u32,
 }
 
-// Binding 3 is `params`, generated from the shader's `// @param` and `// @color` lines.
+// Binding 3 is `params`, generated from the shader's `// @param`, `// @color` and `// @toggle` lines.
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var src_smp: sampler;

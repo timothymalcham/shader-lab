@@ -47,7 +47,22 @@ fn shade(uv: vec2f) -> vec4f {
 The shader reads it as `params.ink`, a `vec3f` from 0 to 1, gamma-encoded like the asset.
 Picking a color writes the new hex value into the comment.
 
-A shader can declare up to 16 parameters of either kind. Prefer one over a `const` for
+A switch is declared with `@toggle` and `on` or `off`:
+
+```wgsl
+// @toggle invert off
+
+fn shade(uv: vec2f) -> vec4f {
+    let color = src(uv).rgb;
+    return vec4f(mix(color, vec3f(1.0) - color, params.invert), 1.0);
+}
+```
+
+The shader reads it as `params.invert`, an `f32` that is 1 when on and 0 when off, so it works
+in `mix` or as a factor. To branch on it, write `if params.invert > 0.5`. Flipping the switch
+writes `on` or `off` into the comment.
+
+A shader can declare up to 16 parameters of any kind. Prefer one over a `const` for
 anything worth tuning by eye.
 
 ## What a shader can use
@@ -64,7 +79,7 @@ every shader. Don't declare bindings, uniforms, or `@vertex` / `@fragment` entry
 | `u.time: f32` | Seconds since the shader was selected. Stops while paused. |
 | `u.delta: f32` | Seconds since the previous frame. |
 | `u.frame: u32` | Frames drawn since the shader was selected. |
-| `params.<name>` | An `f32` declared with `// @param` or a `vec3f` declared with `// @color`, see above. |
+| `params.<name>` | An `f32` declared with `// @param` or `// @toggle`, or a `vec3f` declared with `// @color`, see above. |
 | `luma(c: vec3f) -> f32` | Brightness of a color. |
 | `to_linear(c)`, `to_srgb(c)` | Gamma conversion, see below. |
 

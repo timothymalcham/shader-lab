@@ -1,6 +1,7 @@
 // Ordered (Bayer 4x4) dithering down to a two-tone palette, in chunky pixels.
 // @param pixel 8 1 16
 // @param bias -0.15 -0.5 0.5
+// @toggle invert off
 // @color dark #121729
 // @color light #ede3c7
 
@@ -18,6 +19,6 @@ fn shade(uv: vec2f) -> vec4f {
     let cell = floor(uv * u.resolution / max(params.pixel, 1.0));
     let center = (cell + vec2f(0.5)) * max(params.pixel, 1.0) / u.resolution;
     let level = luma(src(center).rgb) + params.bias;
-    let on = step(bayer(vec2u(cell)), level);
+    let on = abs(params.invert - step(bayer(vec2u(cell)), level));
     return vec4f(mix(params.dark, params.light, on), 1.0);
 }

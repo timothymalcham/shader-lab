@@ -17,6 +17,7 @@ use gpui_component::{
     input::{Editor, EditorState, InputEvent, Position, TabSize},
     resizable::{h_resizable, resizable_panel},
     slider::{Slider, SliderEvent, SliderState},
+    switch::Switch,
 };
 use objc2::{MainThreadMarker, MainThreadOnly as _, rc::Retained};
 use objc2_app_kit::NSView;
@@ -54,6 +55,8 @@ const LIST_WIDTH: f32 = 168.;
 enum Control {
     Slider(Entity<SliderState>),
     Color(Entity<ColorPickerState>),
+    /// A switch has no state besides the parameter's value.
+    Switch,
 }
 
 pub struct Lab {
@@ -133,7 +136,9 @@ impl Lab {
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv_async().await {
                 if this
-                    .update_in(cx, |this, window, cx| this.on_render_event(event, window, cx))
+                    .update_in(cx, |this, window, cx| {
+                        this.on_render_event(event, window, cx)
+                    })
                     .is_err()
                 {
                     break;
@@ -206,8 +211,9 @@ impl Lab {
     fn select_shader(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.write_unsaved(cx);
         let source = std::fs::read_to_string(&path).unwrap_or_default();
-        self.editor
-            .update(cx, |editor, cx| editor.set_value(source.clone(), window, cx));
+        self.editor.update(cx, |editor, cx| {
+            editor.set_value(source.clone(), window, cx)
+        });
         self.on_disk = source.clone();
         self.shader = Some(path);
         self.compile(source, true);
@@ -331,6 +337,7 @@ impl Lab {
                             },
                         ) => (min, max) == (new_min, new_max),
                         (ParamKind::Color(_), ParamKind::Color(_)) => true,
+                        (ParamKind::Toggle(_), ParamKind::Toggle(_)) => true,
                         _ => false,
                     }
             });
@@ -342,9 +349,8 @@ impl Lab {
                             slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
                         }
                         (Control::Color(picker), ParamKind::Color(color)) => {
-                            picker.update(cx, |picker, cx| {
-                                picker.set_value(hsla(color), window, cx)
-                            });
+                            picker
+                                .update(cx, |picker, cx| picker.set_value(hsla(color), window, cx));
                         }
                         _ => {}
                     }
@@ -385,9 +391,8 @@ impl Lab {
                         Control::Slider(slider)
                     }
                     ParamKind::Color(color) => {
-                        let picker = cx.new(|cx| {
-                            ColorPickerState::new(window, cx).default_value(hsla(color))
-                        });
+                        let picker = cx
+                            .new(|cx| ColorPickerState::new(window, cx).default_value(hsla(color)));
                         // The picker is drawn by this view, so opening it has to redraw it.
                         self._param_subscriptions
                             .push(cx.observe(&picker, |_, _, cx| cx.notify()));
@@ -408,6 +413,7 @@ impl Lab {
                         ));
                         Control::Color(picker)
                     }
+                    ParamKind::Toggle(_) => Control::Switch,
                 };
                 (param, control)
             })
@@ -423,7 +429,15 @@ impl Lab {
             _,
         )) = self.params.get(index)
         {
-            self.set_kind(index, ParamKind::Number { value, min: *min, max: *max }, cx);
+            self.set_kind(
+                index,
+                ParamKind::Number {
+                    value,
+                    min: *min,
+                    max: *max,
+                },
+                cx,
+            );
         }
     }
 
@@ -455,10 +469,11 @@ impl Lab {
         };
         let source = self.editor.read(cx).value().to_string();
         // The text may have been edited since the sliders were made.
-        let Some(declared) = shader::parse_params(&source)
-            .ok()
-            .and_then(|params| params.into_iter().find(|declared| declared.name == param.name))
-        else {
+        let Some(declared) = shader::parse_params(&source).ok().and_then(|params| {
+            params
+                .into_iter()
+                .find(|declared| declared.name == param.name)
+        }) else {
             return;
         };
         let text = param.kind.text();
@@ -498,8 +513,9 @@ impl Lab {
                     self.save = None;
                     self.unsaved = false;
                     self.on_disk = source.clone();
-                    self.editor
-                        .update(cx, |editor, cx| editor.set_value(source.clone(), window, cx));
+                    self.editor.update(cx, |editor, cx| {
+                        editor.set_value(source.clone(), window, cx)
+                    });
                     self.compile(source, false);
                 }
             }
@@ -804,39 +820,58 @@ impl Lab {
                                 .border_t_1()
                                 .border_color(theme.border)
                                 .text_xs()
-                                .children(self.params.iter().map(|(param, control)| {
-                                    div()
-                                        .h(px(22.))
-                                        .flex_none()
-                                        .flex()
-                                        .items_center()
-                                        .gap_3()
-                                        .child(
-                                            div()
-                                                .w(px(120.))
-                                                .flex_none()
-                                                .truncate()
-                                                .text_color(theme.muted_foreground)
-                                                .child(param.name.clone()),
-                                        )
-                                        .child(match control {
-                                            Control::Slider(slider) => {
-                                                div().flex_1().child(Slider::new(slider))
-                                            }
-                                            Control::Color(picker) => div()
-                                                .flex_1()
-                                                .child(ColorPicker::new(picker).xsmall()),
-                                        })
-                                        .child(
-                                            div()
-                                                .w(px(64.))
-                                                .flex_none()
-                                                .flex()
-                                                .justify_end()
-                                                .font_family(theme.mono_font_family.clone())
-                                                .child(param.kind.text()),
-                                        )
-                                })),
+                                .children(self.params.iter().enumerate().map(
+                                    |(index, (param, control))| {
+                                        div()
+                                            .h(px(22.))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .w(px(120.))
+                                                    .flex_none()
+                                                    .truncate()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(param.name.clone()),
+                                            )
+                                            .child(match control {
+                                                Control::Slider(slider) => {
+                                                    div().flex_1().child(Slider::new(slider))
+                                                }
+                                                Control::Color(picker) => div()
+                                                    .flex_1()
+                                                    .child(ColorPicker::new(picker).xsmall()),
+                                                Control::Switch => div().flex_1().flex().child(
+                                                    Switch::new(("toggle", index))
+                                                        .small()
+                                                        .checked(
+                                                            param.kind == ParamKind::Toggle(true),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, on: &bool, window, cx| {
+                                                                let kind = ParamKind::Toggle(*on);
+                                                                if this.set_kind(index, kind, cx) {
+                                                                    this.write_param(
+                                                                        index, window, cx,
+                                                                    );
+                                                                }
+                                                            },
+                                                        )),
+                                                ),
+                                            })
+                                            .child(
+                                                div()
+                                                    .w(px(64.))
+                                                    .flex_none()
+                                                    .flex()
+                                                    .justify_end()
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .child(param.kind.text()),
+                                            )
+                                    },
+                                )),
                         )
                     })
                     .child(
@@ -882,18 +917,18 @@ impl Render for Lab {
             .bg(theme.background)
             .text_color(theme.foreground)
             .text_sm()
-            .on_action(cx.listener(|this, _: &NextShader, window, cx| {
-                this.step_shader(1, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &PreviousShader, window, cx| {
-                this.step_shader(-1, window, cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &NextShader, window, cx| this.step_shader(1, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PreviousShader, window, cx| {
+                    this.step_shader(-1, window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &NextAsset, _, cx| this.step_asset(1, cx)))
             .on_action(cx.listener(|this, _: &PreviousAsset, _, cx| this.step_asset(-1, cx)))
             .on_action(cx.listener(|this, _: &OpenAsset, _, cx| this.open_asset(cx)))
-            .on_action(cx.listener(|this, _: &NewShader, window, cx| {
-                this.new_shader(window, cx)
-            }))
+            .on_action(cx.listener(|this, _: &NewShader, window, cx| this.new_shader(window, cx)))
             .on_action(cx.listener(|this, _: &TogglePause, _, cx| this.toggle_pause(cx)))
             .on_action(cx.listener(|this, _: &Restart, _, _| {
                 this.renderer.send(Command::Restart);

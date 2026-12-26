@@ -84,8 +84,8 @@ impl Video {
                 && transform.c == 0.0
                 && transform.d == 1.0;
             #[allow(deprecated)]
-            let composition =
-                (!upright).then(|| AVVideoComposition::videoCompositionWithPropertiesOfAsset(&asset));
+            let composition = (!upright)
+                .then(|| AVVideoComposition::videoCompositionWithPropertiesOfAsset(&asset));
 
             let (reader, output) = start_reading(&asset, &track, composition.as_deref())?;
             Ok(Self {

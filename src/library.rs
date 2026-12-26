@@ -30,18 +30,20 @@ impl Library {
 
     pub fn rescan(&mut self) {
         self.shaders = files_in(&self.shaders_dir, &|path| {
-            path.extension().is_some_and(|extension| extension == "wgsl")
+            path.extension()
+                .is_some_and(|extension| extension == "wgsl")
         });
         self.assets = files_in(&self.assets_dir, &render::is_asset);
     }
 
     /// Calls `changed` from another thread whenever a file in the library changes.
     pub fn watch(&self, changed: impl Fn() + Send + 'static) -> Result<notify::RecommendedWatcher> {
-        let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            if event.is_ok_and(|event| !event.kind.is_access()) {
-                changed();
-            }
-        })?;
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if event.is_ok_and(|event| !event.kind.is_access()) {
+                    changed();
+                }
+            })?;
         watcher.watch(&self.shaders_dir, notify::RecursiveMode::Recursive)?;
         watcher.watch(&self.assets_dir, notify::RecursiveMode::Recursive)?;
         Ok(watcher)
