@@ -146,6 +146,8 @@ pub struct Compiled {
     pub params: Vec<Param>,
     /// Whether the output changes from frame to frame without the asset changing.
     pub animated: bool,
+    /// Whether the shader reads what it drew in the frame before, with `prev`.
+    pub feedback: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -194,7 +196,9 @@ pub fn compile(source: &str) -> Result<Compiled, CompileError> {
     Ok(Compiled {
         module,
         params,
-        animated: uses_time(source),
+        // A shader that builds on its own output changes with every frame it draws.
+        animated: uses_time(source) || uses_prev(source),
+        feedback: uses_prev(source),
     })
 }
 
@@ -338,6 +342,15 @@ fn uses_time(source: &str) -> bool {
     })
 }
 
+fn uses_prev(source: &str) -> bool {
+    code_lines(source).any(|line| {
+        line.match_indices("prev(").any(|(at, _)| {
+            // Not the end of a longer name, such as `my_prev(`.
+            !line[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+        })
+    })
+}
+
 /// The file's lines without `//` comments.
 fn code_lines(source: &str) -> impl Iterator<Item = &str> {
     source
@@ -472,6 +485,17 @@ mod tests {
         assert!(!compile(source).unwrap().animated);
         let source = "fn shade(uv: vec2f) -> vec4f { return src(uv + sin(u.time)); }";
         assert!(compile(source).unwrap().animated);
+    }
+
+    #[test]
+    fn reading_the_previous_frame_is_feedback() {
+        let source = "fn shade(uv: vec2f) -> vec4f { return mix(src(uv), prev(uv), 0.9); }";
+        let compiled = compile(source).unwrap();
+        assert!(compiled.feedback && compiled.animated);
+        let source = "fn my_prev(uv: vec2f) -> vec4f { return src(uv); } // prev(uv)\n\
+                      fn shade(uv: vec2f) -> vec4f { return my_prev(uv); }";
+        let compiled = compile(source).unwrap();
+        assert!(!compiled.feedback && !compiled.animated);
     }
 
     #[test]

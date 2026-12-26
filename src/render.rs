@@ -169,6 +169,8 @@ struct Pass {
     /// reads unchanged.
     pipeline: Option<wgpu::RenderPipeline>,
     animated: bool,
+    /// Whether the shader reads what it drew in the frame before.
+    feedback: bool,
     params: Vec<Param>,
     /// Why the source as it is now does not compile.
     error: Option<CompileError>,
@@ -176,13 +178,20 @@ struct Pass {
     params_buffer: wgpu::Buffer,
 }
 
-/// What the chain draws through for an output of one size: a pair of textures that the passes
-/// between the first and the last take turns reading and writing.
+/// What the chain draws through for an output of one size.
 struct Targets {
     size: (u32, u32),
+    /// A pair of textures that the passes before the last take turns drawing into.
     textures: Vec<wgpu::Texture>,
-    /// What each pass reads.
-    bind_groups: Vec<wgpu::BindGroup>,
+    /// For each pass that reads its own previous frame, the two textures it alternates
+    /// between: it draws into one while reading the other.
+    history: Vec<Option<[wgpu::Texture; 2]>>,
+    /// Which of a history's two textures is drawn into next.
+    turn: usize,
+    /// What each pass reads, for either turn.
+    bind_groups: [Vec<wgpu::BindGroup>; 2],
+    /// For either turn, what copies the last pass's history to the output, when it has one.
+    copies: [Option<wgpu::BindGroup>; 2],
 }
 
 struct Playback {
@@ -213,6 +222,8 @@ struct State {
     targets: Option<Targets>,
 
     texture: wgpu::Texture,
+    /// What `prev` reads in a shader that does not use it.
+    blank: wgpu::Texture,
     playback: Option<Playback>,
     /// The file the video on screen comes from.
     video_path: Option<PathBuf>,
@@ -303,6 +314,16 @@ impl State {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
                     binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
@@ -335,6 +356,7 @@ impl State {
         let (width, height, pixels) = test_card();
         let texture = create_texture(&device, width, height, wgpu::TextureFormat::Rgba8Unorm);
         write_texture(&queue, &texture, &pixels, width * 4);
+        let blank = create_texture(&device, 1, 1, wgpu::TextureFormat::Rgba8Unorm);
         let passes = vec![create_pass(&device)];
 
         Ok(Self {
@@ -358,6 +380,7 @@ impl State {
             passes,
             targets: None,
             texture,
+            blank,
             playback: None,
             video_path: None,
             paused: false,
@@ -483,6 +506,9 @@ impl State {
                 restart,
             } => {
                 // A pass keeps its place's last working shader while its source has an error.
+                let feedback =
+                    |passes: &[Pass]| passes.iter().map(|pass| pass.feedback).collect::<Vec<_>>();
+                let shape = feedback(&self.passes);
                 let mut previous = std::mem::take(&mut self.passes).into_iter();
                 let mut results = Vec::with_capacity(sources.len());
                 for source in sources {
@@ -500,7 +526,10 @@ impl State {
                 if self.passes.is_empty() {
                     self.passes.push(create_pass(&self.device));
                 }
-                self.targets = None;
+                // What the shaders have drawn so far outlives an edit to them.
+                if restart || feedback(&self.passes) != shape {
+                    self.targets = None;
+                }
                 if restart {
                     self.time = 0.0;
                     self.frame = 0;
@@ -523,6 +552,7 @@ impl State {
             Command::Restart => {
                 self.time = 0.0;
                 self.frame = 0;
+                self.targets = None;
                 self.rewind_video();
             }
             Command::ExportFrame(path) => {
@@ -559,15 +589,21 @@ impl State {
                 line: None,
                 range: None,
             })?;
-            Ok((pipeline, compiled.animated, compiled.params))
+            Ok((
+                pipeline,
+                compiled.animated,
+                compiled.feedback,
+                compiled.params,
+            ))
         });
         pass.source = source;
         match result {
-            Ok((pipeline, animated, params)) => {
+            Ok((pipeline, animated, feedback, params)) => {
                 self.queue
                     .write_buffer(&pass.params_buffer, 0, &shader::pack_params(&params));
                 pass.pipeline = Some(pipeline);
                 pass.animated = animated;
+                pass.feedback = feedback;
                 pass.params = params;
                 pass.error = None;
             }
@@ -577,53 +613,83 @@ impl State {
 
     /// Makes what the chain needs to draw an output of the given size.
     fn create_targets(&self, width: u32, height: u32) -> Targets {
+        let texture = || {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                // The format the shaders' pipelines were built for.
+                format: self.config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
         let textures = match self.passes.len() {
             0 | 1 => Vec::new(),
-            _ => (0..2)
-                .map(|_| {
-                    self.device.create_texture(&wgpu::TextureDescriptor {
-                        label: None,
-                        size: wgpu::Extent3d {
-                            width,
-                            height,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        // The format the shaders' pipelines were built for.
-                        format: self.config.format,
-                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                            | wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                        texture_binding_view_dimension: None,
-                    })
-                })
-                .collect(),
+            _ => vec![texture(), texture()],
         };
-        let bind_groups = self
+        let history = self
             .passes
             .iter()
-            .enumerate()
-            .map(|(index, pass)| {
-                let input = match index {
-                    0 => &self.texture,
-                    _ => &textures[(index - 1) % 2],
-                };
-                create_bind_group(
-                    &self.device,
-                    &self.bind_group_layout,
-                    &pass.uniform_buffer,
-                    &pass.params_buffer,
-                    input,
-                    &self.sampler,
-                )
-            })
-            .collect();
+            .map(|pass| pass.feedback.then(|| [texture(), texture()]))
+            .collect::<Vec<_>>();
+
+        // Where a pass's picture is, for the pass after it to read.
+        let drawn = |index: usize, turn: usize| match &history[index] {
+            Some(history) => &history[turn],
+            None => &textures[index % 2],
+        };
+        let bind_groups = [0, 1].map(|turn| {
+            self.passes
+                .iter()
+                .enumerate()
+                .map(|(index, pass)| {
+                    create_bind_group(
+                        &self.device,
+                        &self.bind_group_layout,
+                        &pass.uniform_buffer,
+                        &pass.params_buffer,
+                        match index {
+                            0 => &self.texture,
+                            _ => drawn(index - 1, turn),
+                        },
+                        match &history[index] {
+                            Some(history) => &history[1 - turn],
+                            None => &self.blank,
+                        },
+                        &self.sampler,
+                    )
+                })
+                .collect()
+        });
+        let copies = [0, 1].map(|turn| {
+            let last = self.passes.len().checked_sub(1)?;
+            let history = history[last].as_ref()?;
+            Some(create_bind_group(
+                &self.device,
+                &self.bind_group_layout,
+                &self.passes[last].uniform_buffer,
+                &self.passes[last].params_buffer,
+                &history[turn],
+                &self.blank,
+                &self.sampler,
+            ))
+        });
         Targets {
             size: (width, height),
             textures,
+            history,
+            turn: 0,
             bind_groups,
+            copies,
         }
     }
 
@@ -633,7 +699,7 @@ impl State {
     fn draw_chain(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        targets: &Targets,
+        targets: &mut Targets,
         output: &wgpu::TextureView,
         viewport: Option<[f32; 4]>,
         clear: wgpu::Color,
@@ -642,8 +708,41 @@ impl State {
         frame: u32,
     ) {
         let size = [targets.size.0 as f32, targets.size.1 as f32];
+        let turn = targets.turn;
         // Showing the original is the first pass alone, drawing what it reads.
         let count = if self.bypass { 1 } else { self.passes.len() };
+        let draw = |encoder: &mut wgpu::CommandEncoder,
+                    view: &wgpu::TextureView,
+                    to_output: bool,
+                    pipeline: &wgpu::RenderPipeline,
+                    bind_group: &wgpu::BindGroup| {
+            let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(match to_output {
+                            true => clear,
+                            false => wgpu::Color::TRANSPARENT,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            render.set_pipeline(pipeline);
+            render.set_bind_group(0, bind_group, &[]);
+            if to_output && let Some([x, y, width, height]) = viewport {
+                render.set_viewport(x, y, width, height, 0.0, 1.0);
+            }
+            render.draw(0..3, 0..1);
+        };
+
         for (index, pass) in self.passes.iter().take(count).enumerate() {
             self.queue.write_buffer(
                 &pass.uniform_buffer,
@@ -663,50 +762,50 @@ impl State {
             );
 
             let last = index + 1 == count;
-            let between;
-            let view = match last {
-                true => output,
-                false => {
-                    between = targets.textures[index % 2].create_view(&Default::default());
-                    &between
-                }
-            };
-            let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(match last {
-                            true => clear,
-                            false => wgpu::Color::BLACK,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            render.set_pipeline(match &pass.pipeline {
+            let pipeline = match &pass.pipeline {
                 Some(pipeline) if !self.bypass => pipeline,
                 _ => &self.passthrough,
-            });
-            render.set_bind_group(0, &targets.bind_groups[index], &[]);
-            if last && let Some([x, y, width, height]) = viewport {
-                render.set_viewport(x, y, width, height, 0.0, 1.0);
+            };
+            let bind_group = &targets.bind_groups[turn][index];
+            match &targets.history[index] {
+                // The pass draws where it can read the picture back in the next frame.
+                Some(history) if !self.bypass => {
+                    let view = history[turn].create_view(&Default::default());
+                    draw(encoder, &view, false, pipeline, bind_group);
+                    if last && let Some(copy) = &targets.copies[turn] {
+                        draw(encoder, output, true, &self.passthrough, copy);
+                    }
+                }
+                _ if last => draw(encoder, output, true, pipeline, bind_group),
+                _ => {
+                    let view = targets.textures[index % 2].create_view(&Default::default());
+                    draw(encoder, &view, false, pipeline, bind_group);
+                }
             }
-            render.draw(0..3, 0..1);
+        }
+        if !self.bypass {
+            targets.turn = 1 - turn;
         }
     }
 
     fn export_frame(&mut self, path: &Path) -> Result<()> {
-        let (width, height) = (self.texture.width(), self.texture.height());
+        // A shader that builds on its own output has built it at the preview's size, so that
+        // is the size its picture can be saved at.
+        let feedback = !self.bypass && self.passes.iter().any(|pass| pass.feedback);
+        let mut targets = match self.targets.take() {
+            Some(targets) if feedback => targets,
+            preview => {
+                self.targets = preview;
+                self.create_targets(self.texture.width(), self.texture.height())
+            }
+        };
+        let (width, height) = targets.size;
         let target = self.create_export_target(width, height);
-        let targets = self.create_targets(width, height);
-        let pixels = self.render_to(&target, &targets, self.time as f32, 0.0, self.frame)?;
+        let pixels = self.render_to(&target, &mut targets, self.time as f32, 0.0, self.frame);
+        if feedback {
+            self.targets = Some(targets);
+        }
+        let pixels = pixels?;
         // The preview is opaque whatever alpha the shader returns, and so is the file.
         let rgb = pixels
             .chunks_exact(4)
@@ -731,7 +830,7 @@ impl State {
         // H.264 stores even sides.
         let (width, height) = (self.texture.width() & !1, self.texture.height() & !1);
         let target = self.create_export_target(width, height);
-        let targets = self.create_targets(width, height);
+        let mut targets = self.create_targets(width, height);
         let mut writer = Writer::create(path, width, height, video.frame_rate)?;
 
         let result = (|| {
@@ -747,7 +846,7 @@ impl State {
                 self.upload(&frame);
                 let mut pixels = self.render_to(
                     &target,
-                    &targets,
+                    &mut targets,
                     time as f32,
                     (time - previous) as f32,
                     index,
@@ -810,7 +909,7 @@ impl State {
     fn render_to(
         &mut self,
         target: &wgpu::Texture,
-        targets: &Targets,
+        targets: &mut Targets,
         time: f32,
         delta: f32,
         frame: u32,
@@ -1024,7 +1123,7 @@ impl State {
 
         // The passes between the first and the last draw at the size the picture is shown.
         let size = (width as u32, height as u32);
-        let targets = match self.targets.take() {
+        let mut targets = match self.targets.take() {
             Some(targets) if targets.size == size => targets,
             _ => self.create_targets(size.0, size.1),
         };
@@ -1032,7 +1131,7 @@ impl State {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.draw_chain(
             &mut encoder,
-            &targets,
+            &mut targets,
             &view,
             Some([x, y, width, height]),
             self.background,
@@ -1063,6 +1162,7 @@ fn create_pass(device: &wgpu::Device) -> Pass {
         source: String::new(),
         pipeline: None,
         animated: false,
+        feedback: false,
         params: Vec::new(),
         error: None,
         uniform_buffer: buffer(size_of::<Uniforms>()),
@@ -1150,6 +1250,7 @@ fn create_bind_group(
     uniforms: &wgpu::Buffer,
     params: &wgpu::Buffer,
     texture: &wgpu::Texture,
+    previous: &wgpu::Texture,
     sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1173,6 +1274,12 @@ fn create_bind_group(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: params.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(
+                    &previous.create_view(&Default::default()),
+                ),
             },
         ],
     })

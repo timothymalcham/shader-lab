@@ -91,6 +91,27 @@ drew. A shader needs nothing special for this: `src` returns the asset when the 
 first in the chain and the previous shader's output otherwise. Keep a shader to one effect, so
 that it combines with others.
 
+## Feedback
+
+`prev(uv)` returns what this shader itself drew at `uv` in the frame before, so an effect can
+build on its own output: trails, echoes, smears, anything that accumulates.
+
+```wgsl
+fn shade(uv: vec2f) -> vec4f {
+    // Moving things leave a fading trail.
+    return vec4f(max(src(uv).rgb, prev(uv).rgb * 0.95), 1.0);
+}
+```
+
+- Before the shader has drawn a frame, `prev` returns all zeros, alpha included. That is the
+  case after the shader is selected, after Restart, and when the preview changes size.
+  Multiply the feedback by `prev(uv).a` to start from the asset instead of from black.
+- A shader that calls `prev` is drawn continuously, like one that uses `u.time`.
+- The history is kept at 8 bits per channel, so a fade by a factor close to 1 stops a few
+  levels above black instead of reaching it.
+- In a chain, each shader has its own history: `prev` is that shader's output, not the
+  chain's.
+
 ## What a shader can use
 
 Everything below comes from [`src/prelude.wgsl`](../src/prelude.wgsl), which is appended to
@@ -100,6 +121,7 @@ every shader. Don't declare bindings, uniforms, or `@vertex` / `@fragment` entry
 | --- | --- |
 | `src(uv: vec2f) -> vec4f` | The asset at `uv`, bilinear, clamped at the edges. |
 | `src_px(px: vec2i) -> vec4f` | The asset's texel at integer pixel coordinates, unfiltered. |
+| `prev(uv: vec2f) -> vec4f` | What this shader drew at `uv` in the frame before, see Feedback. |
 | `u.resolution: vec2f` | Size in pixels of the area being drawn. |
 | `u.asset_size: vec2f` | Size in pixels of what `src` reads: the image or video frame, or in a chain the picture from the shader before. |
 | `u.time: f32` | Seconds since the shader was selected. Stops while paused. |
@@ -116,12 +138,12 @@ Names starting with `sl_` or `Sl`, the names in the table, and `params` are take
 - **Color is gamma-encoded.** `src` returns the values stored in the file, and what `shade`
   returns goes to the screen as is. That suits thresholds, dithering and color grading. For
   blurs, blends and lighting, wrap the math in `to_linear` and `to_srgb`.
-- **A shader that never mentions `u.time`, `u.delta` or `u.frame` is drawn once** per asset
-  frame, not continuously. Leave them out of effects that don't move.
+- **A shader that never mentions `u.time`, `u.delta`, `u.frame` or `prev` is drawn once** per
+  asset frame, not continuously. Leave them out of effects that don't move.
 - **Sample with `src`, not `textureSample`.** `src` works inside loops and branches;
   `textureSample` does not compile there.
-- **One pass, no state.** A shader sees the current frame only: no feedback buffer, no
-  previous frame, no second texture.
+- **The only state is `prev`.** A shader sees the current frame and its own last output: no
+  second texture, no older frames.
 - Sizes meant in screen pixels divide by `u.resolution`; sizes meant in asset pixels divide
   by `u.asset_size`.
 - Start the file with a comment that says what the effect is.

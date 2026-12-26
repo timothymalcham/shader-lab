@@ -17,6 +17,7 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var src_smp: sampler;
+@group(0) @binding(4) var prev_tex: texture_2d<f32>;
 
 // The asset at `uv` (0,0 = top left, 1,1 = bottom right), bilinear, clamped at the edges.
 fn src(uv: vec2f) -> vec4f {
@@ -27,6 +28,12 @@ fn src(uv: vec2f) -> vec4f {
 fn src_px(px: vec2i) -> vec4f {
     let size = vec2i(textureDimensions(src_tex));
     return textureLoad(src_tex, clamp(px, vec2i(0), size - vec2i(1)), 0);
+}
+
+// What this shader drew at `uv` in the frame before. All zeros, alpha included, until it has
+// drawn a frame.
+fn prev(uv: vec2f) -> vec4f {
+    return textureSampleLevel(prev_tex, src_smp, uv, 0.0);
 }
 
 // Colors arrive gamma-encoded (sRGB), exactly as stored in the file. Convert when the math
