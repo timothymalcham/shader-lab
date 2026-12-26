@@ -1,0 +1,37 @@
+README.md
+  s_490e4a64191cd7::t_ab5abd4c9dcf8d 44-45
+shaders/dither.wgsl
+  s_490e4a64191cd7::t_ab5abd4c9dcf8d 4,22
+src/render.rs
+  s_490e4a64191cd7::t_4ca98c645b8e94 191-196,541-545,642
+src/shader.rs
+  s_490e4a64191cd7::t_4ca98c645b8e94 156-161,167-172,281-285,314-318,440-443
+  s_490e4a64191cd7::t_ab5abd4c9dcf8d 38-39,57-58,78,86,112,181,191-194,200-201,209-210,230-235,241-243,355,357-358,361-364,387-388,406
+src/lab.rs
+  s_490e4a64191cd7::t_4ca98c645b8e94 139-141,214-216,352-353,394-395,432-440,472-476,516-518,823-874,920-927,931
+  s_490e4a64191cd7::t_ab5abd4c9dcf8d 20,58-59,340,416
+shaders/README.md
+  s_490e4a64191cd7::t_ab5abd4c9dcf8d 50-65,82
+src/library.rs
+  s_490e4a64191cd7::t_4ca98c645b8e94 33-34,41-46
+src/video.rs
+  s_490e4a64191cd7::t_4ca98c645b8e94 87-88
+src/prelude.wgsl
+  s_490e4a64191cd7::t_ab5abd4c9dcf8d 16
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "82913461e5a0b8f57742b96e26b368d2d72b8090",
+  "prompts": {},
+  "sessions": {
+    "s_490e4a64191cd7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8800f54f-5cd4-47f7-9b87-5fb7f45a4559",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
