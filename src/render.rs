@@ -299,6 +299,9 @@ struct State {
     dirty: bool,
     /// Whether the picture has to reach the screen again, as after the preview changed size.
     unpresented: bool,
+    /// Whether the last frame could not be shown, as when the window is hidden. Nothing
+    /// moves on until one can be: a frame of video that is never drawn would only pile up.
+    hidden: bool,
     /// When a chain that builds on its own output next takes a step over a still asset.
     next_step: Instant,
     /// The uniforms of the pass that puts the finished picture on screen.
@@ -497,6 +500,7 @@ impl State {
             frame: 0,
             dirty: true,
             unpresented: true,
+            hidden: false,
             next_step: Instant::now(),
             show_uniform_buffer,
             reported_frame_rate: 0,
@@ -540,7 +544,7 @@ impl State {
                 // A stall, such as the window being hidden, must not jump the animation.
                 let delta = (now - last_tick).as_secs_f64().min(0.1);
                 last_tick = now;
-                if !self.paused {
+                if !self.paused && !self.hidden {
                     self.time += delta;
                     self.advance_video(delta);
                 }
@@ -559,11 +563,15 @@ impl State {
                     None => self.dirty || self.animates(),
                 };
                 if step || self.unpresented {
-                    if self.draw(delta as f32, step) {
-                        drawn += 1;
-                    } else {
-                        // Nothing can be drawn while the window is hidden.
+                    self.hidden = !self.draw(delta as f32, step);
+                    if self.hidden {
+                        // Nothing can be drawn while the window is hidden. What was written
+                        // to the GPU for the frame is held until something is submitted.
+                        self.queue.submit([]);
+                        self.unpresented = true;
                         std::thread::sleep(Duration::from_millis(100));
+                    } else {
+                        drawn += 1;
                     }
                 }
 
