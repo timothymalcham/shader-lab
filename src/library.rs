@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 pub struct Library {
     pub shaders_dir: PathBuf,
     pub assets_dir: PathBuf,
+    pub looks_dir: PathBuf,
     /// Every `.wgsl` file under `shaders/`, sorted by path.
     pub shaders: Vec<PathBuf>,
     /// Every image and video under `assets/`, sorted by path.
@@ -19,11 +20,13 @@ impl Library {
         let mut library = Self {
             shaders_dir: root.join("shaders"),
             assets_dir: root.join("assets"),
+            looks_dir: root.join("looks"),
             shaders: Vec::new(),
             assets: Vec::new(),
         };
         std::fs::create_dir_all(&library.shaders_dir).ok();
         std::fs::create_dir_all(&library.assets_dir).ok();
+        std::fs::create_dir_all(&library.looks_dir).ok();
         library.rescan();
         library
     }
@@ -46,6 +49,7 @@ impl Library {
             })?;
         watcher.watch(&self.shaders_dir, notify::RecursiveMode::Recursive)?;
         watcher.watch(&self.assets_dir, notify::RecursiveMode::Recursive)?;
+        watcher.watch(&self.looks_dir, notify::RecursiveMode::NonRecursive)?;
         Ok(watcher)
     }
 

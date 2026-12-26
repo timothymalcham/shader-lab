@@ -40,7 +40,7 @@ pub enum Command {
     Resize(u32, u32),
     /// The shaders the asset is drawn through, each reading what the one before it drew.
     Chain {
-        sources: Vec<String>,
+        passes: Vec<PassSource>,
         /// Echoed in the [`Event::Chain`] that reports how compiling went.
         id: u64,
         /// Whether this is a different chain rather than an edit, which restarts its clock.
@@ -63,10 +63,18 @@ pub enum Command {
     ExportVideo(PathBuf),
 }
 
+/// One shader of a chain as the window describes it.
+pub struct PassSource {
+    pub source: String,
+    /// The values the pass has for its parameters where they are not the shader's defaults,
+    /// each spelled as the shader's file would spell it.
+    pub values: Vec<(String, String)>,
+}
+
 pub enum Event {
     Chain {
         id: u64,
-        /// For each shader of the chain, the parameters it declares at their defaults.
+        /// For each shader of the chain, the parameters it declares with the values it has.
         results: Vec<Result<Vec<Param>, CompileError>>,
     },
     Asset(Result<AssetInfo, String>),
@@ -501,7 +509,7 @@ impl State {
                 }
             }
             Command::Chain {
-                sources,
+                passes,
                 id,
                 restart,
             } => {
@@ -510,8 +518,8 @@ impl State {
                     |passes: &[Pass]| passes.iter().map(|pass| pass.feedback).collect::<Vec<_>>();
                 let shape = feedback(&self.passes);
                 let mut previous = std::mem::take(&mut self.passes).into_iter();
-                let mut results = Vec::with_capacity(sources.len());
-                for source in sources {
+                let mut results = Vec::with_capacity(passes.len());
+                for PassSource { source, values } in passes {
                     let mut pass = previous.next().unwrap_or_else(|| create_pass(&self.device));
                     let compiled = pass.pipeline.is_some() || pass.error.is_some();
                     if !compiled || pass.source != source {
@@ -519,7 +527,16 @@ impl State {
                     }
                     results.push(match &pass.error {
                         Some(error) => Err(error.clone()),
-                        None => Ok(pass.params.clone()),
+                        None => {
+                            let mut params = pass.params.clone();
+                            shader::set_values(&mut params, &values);
+                            self.queue.write_buffer(
+                                &pass.params_buffer,
+                                0,
+                                &shader::pack_params(&params),
+                            );
+                            Ok(params)
+                        }
                     });
                     self.passes.push(pass);
                 }
@@ -599,8 +616,6 @@ impl State {
         pass.source = source;
         match result {
             Ok((pipeline, animated, feedback, params)) => {
-                self.queue
-                    .write_buffer(&pass.params_buffer, 0, &shader::pack_params(&params));
                 pass.pipeline = Some(pipeline);
                 pass.animated = animated;
                 pass.feedback = feedback;

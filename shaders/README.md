@@ -91,6 +91,28 @@ drew. A shader needs nothing special for this: `src` returns the asset when the 
 first in the chain and the previous shader's output otherwise. Keep a shader to one effect, so
 that it combines with others.
 
+## Looks
+
+A look is a chain with each pass's values, in `looks/<name>.look`. Each `[section]` is a pass,
+named after its shader's path in `shaders/` without the extension, with the values written
+as the shader's own `// @param`, `// @color` and `// @toggle` lines would write them:
+
+```text
+[kuwahara]
+radius = 7
+
+[halftone]
+cell = 10.1
+paper = #fde047
+
+[crt]
+curvature = 0.12
+```
+
+A parameter the look leaves out has the shader's default, and a name the shader does not
+declare is ignored, so a look keeps working when its shaders gain or lose parameters. The app
+lists a look as soon as its file is written.
+
 ## Feedback
 
 `prev(uv)` returns what this shader itself drew at `uv` in the frame before, so an effect can

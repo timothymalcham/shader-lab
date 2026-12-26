@@ -48,6 +48,12 @@ agent, shows up in the app at once.
   a shader adds it after the one being edited, and a Chain list appears above the shaders:
   click a pass to edit it, **↑** moves it earlier, **×** removes it. Clicking a shader in the
   list below swaps it into the pass being edited. Exports use the whole chain.
+- **Looks** keep a chain together with each pass's values, as a text file in `looks/`. Type a
+  name under Look and press Save (without a name, the open look is replaced, or the look is
+  named after its shaders). Click a look to open it, **×** deletes it. The passes of a look
+  have values of their own: their sliders change the look, not the shader's file, so the
+  same shader can be in a chain twice with different settings. Save again to keep a change.
+  Picking a shader from the Shader list puts the shader itself back in the pass.
 - **Feedback** shaders call `prev(uv)` to read their own output from the frame before, for
   trails and echoes (see `echo`). What they have built up starts again on Restart and when
   the preview changes size. Export PNG saves such a picture at the preview's size, since
@@ -89,6 +95,7 @@ agent, shows up in the app at once.
 | `src/shader.rs` | Compiles a shader file with naga and reports errors by line. |
 | `src/prelude.wgsl` | The WGSL appended to every shader. |
 | `src/presets.rs` | The `.presets` file format. |
+| `src/looks.rs` | The `.look` file format. |
 | `src/video.rs` | Video decoding and encoding. |
 | `src/library.rs` | Scans and watches `shaders/` and `assets/`. |
 

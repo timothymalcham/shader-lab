@@ -2,6 +2,7 @@
 
 mod lab;
 mod library;
+mod looks;
 mod presets;
 mod render;
 mod shader;

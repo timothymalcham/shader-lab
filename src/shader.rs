@@ -141,6 +141,19 @@ pub fn pack_params(params: &[Param]) -> [u8; PARAMS_SIZE] {
     bytes
 }
 
+/// Gives the parameters the values that are named for them and that suit their kind.
+pub fn set_values(params: &mut [Param], values: &[(String, String)]) {
+    for param in params {
+        if let Some(kind) = values
+            .iter()
+            .find(|(name, _)| *name == param.name)
+            .and_then(|(_, text)| param.kind.with_text(text))
+        {
+            param.kind = kind;
+        }
+    }
+}
+
 pub struct Compiled {
     pub module: naga::Module,
     pub params: Vec<Param>,
