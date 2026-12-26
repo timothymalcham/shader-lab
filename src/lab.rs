@@ -10,8 +10,9 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use gpui::{
-    App, Context, Entity, ExternalPaths, FocusHandle, NativeView, PathPromptOptions, Rgba,
-    SharedString, Stateful, Subscription, Task, Window, actions, canvas, div, prelude::*, px,
+    App, Context, Entity, ExternalPaths, FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, NativeView, PathPromptOptions, Pixels, Point, Rgba, SharedString, Stateful,
+    Subscription, Task, Window, actions, canvas, div, prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
@@ -134,6 +135,8 @@ pub struct Lab {
     native_view: NativeView,
     _view: Retained<NSView>,
     preview_size: Rc<Cell<(u32, u32)>>,
+    /// The preview's top left corner in the window, for placing the pointer in it.
+    preview_origin: Rc<Cell<Point<Pixels>>>,
 
     /// The id of the newest compile request, whose result is the one to show.
     compile_id: u64,
@@ -283,6 +286,7 @@ impl Lab {
             native_view,
             _view: view,
             preview_size: Rc::new(Cell::new((0, 0))),
+            preview_origin: Rc::new(Cell::new(Point::default())),
             compile_id: 0,
             error: None,
             params: Vec::new(),
@@ -391,6 +395,19 @@ impl Lab {
     }
 
     /// Switches a pass off, or on again.
+    /// Tells the renderer where the pointer is in the preview, for shaders that follow it.
+    fn point(&self, position: Point<Pixels>, down: bool, window: &Window) {
+        let scale = window.scale_factor();
+        let origin = self.preview_origin.get();
+        self.renderer.send(Command::Mouse {
+            position: (
+                f32::from(position.x - origin.x) * scale,
+                f32::from(position.y - origin.y) * scale,
+            ),
+            down,
+        });
+    }
+
     fn toggle_pass(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(pass) = self.chain.get_mut(index) {
             pass.off = !pass.off;
@@ -1387,10 +1404,12 @@ impl Lab {
 
         let renderer = self.renderer.clone();
         let preview_size = self.preview_size.clone();
+        let preview_origin = self.preview_origin.clone();
         // The renderer draws in physical pixels, and only this element knows how many it has.
         let measure = canvas(
             move |bounds, window, _| {
                 let scale = window.scale_factor();
+                preview_origin.set(bounds.origin);
                 let size = (
                     (f32::from(bounds.size.width) * scale).round() as u32,
                     (f32::from(bounds.size.height) * scale).round() as u32,
@@ -1435,7 +1454,35 @@ impl Lab {
                             .min_h_0()
                             .m_3()
                             .child(measure)
-                            .child(self.native_view.clone()),
+                            .child(self.native_view.clone())
+                            // The view would take the pointer for itself. This takes it first.
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full()
+                                    .occlude()
+                                    .on_mouse_move(cx.listener(
+                                        |this, event: &MouseMoveEvent, window, _| {
+                                            let down =
+                                                event.pressed_button == Some(MouseButton::Left);
+                                            this.point(event.position, down, window);
+                                        },
+                                    ))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, event: &MouseDownEvent, window, _| {
+                                            this.point(event.position, true, window);
+                                        }),
+                                    )
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|this, event: &MouseUpEvent, window, _| {
+                                            this.point(event.position, false, window);
+                                        }),
+                                    ),
+                            ),
                     )
                     .child(
                         div()

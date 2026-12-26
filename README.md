@@ -65,6 +65,9 @@ agent, shows up in the app at once.
   trails and echoes (see `echo`). What they have built up starts again on Restart. They
   take a step for each frame of the video, or 30 times a second over an image, as an export
   does. Export PNG saves the picture they have built; Export MP4 builds it afresh.
+- **The pointer** reaches shaders as `u.mouse`, and the mouse button as `u.mouse_down`, so an
+  effect can be steered by hand in the preview. `spotlight` is one. The preview is drawn
+  again only when the pointer moves.
 - **Presets** keep named sets of a shader's parameter values. Type a name above the sliders
   and press Save, click a preset to apply it, and Delete removes the one that is applied.
   They live in a `.presets` file beside the shader.

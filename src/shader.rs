@@ -168,6 +168,8 @@ pub struct Compiled {
     pub feedback: bool,
     /// Whether the shader reads what it is given blurred, with `src_blur`.
     pub blurs: bool,
+    /// Whether the shader reads where the pointer is, so has to be drawn again when it moves.
+    pub pointed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -220,6 +222,7 @@ pub fn compile(source: &str) -> Result<Compiled, CompileError> {
         animated: uses_time(source) || calls(source, "prev"),
         feedback: calls(source, "prev"),
         blurs: calls(source, "src_blur"),
+        pointed: code_lines(source).any(|line| line.contains("u.mouse")),
     })
 }
 

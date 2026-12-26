@@ -154,6 +154,8 @@ every shader. Don't declare bindings, uniforms, or `@vertex` / `@fragment` entry
 | `u.time: f32` | Seconds since the shader was selected. Stops while paused. |
 | `u.delta: f32` | Seconds since the previous frame. |
 | `u.frame: u32` | Frames drawn since the shader was selected. |
+| `u.mouse: vec2f` | Where the pointer is over the picture in the preview, in the coordinates of `uv`. It stays where the pointer left, and starts at the middle. |
+| `u.mouse_down: f32` | 1 while the mouse button is held down over the preview, otherwise 0. |
 | `params.<name>` | An `f32` declared with `// @param` or `// @toggle`, or a `vec3f` declared with `// @color`, see above. |
 | `luma(c: vec3f) -> f32` | Brightness of a color. |
 | `to_linear(c)`, `to_srgb(c)` | Gamma conversion, see below. |
@@ -167,6 +169,8 @@ Names starting with `sl_` or `Sl`, the names in the table, and `params` are take
   blurs, blends and lighting, wrap the math in `to_linear` and `to_srgb`.
 - **A shader that never mentions `u.time`, `u.delta`, `u.frame` or `prev` is drawn once** per
   asset frame, not continuously. Leave them out of effects that don't move.
+- **A shader that mentions `u.mouse` is drawn again when the pointer moves** over the preview,
+  and not otherwise (see `spotlight`). An export uses where the pointer was when it started.
 - **Sample with `src`, not `textureSample`.** `src` works inside loops and branches;
   `textureSample` does not compile there.
 - **Blur with `src_blur`, not a loop of samples.** It costs one sample however wide the blur,

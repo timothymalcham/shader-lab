@@ -59,6 +59,12 @@ pub enum Command {
     /// `None` shows the built-in test card.
     Asset(Option<PathBuf>),
     Paused(bool),
+    /// Where the pointer is in the preview, in physical pixels from its top left corner, and
+    /// whether the mouse button is held down.
+    Mouse {
+        position: (f32, f32),
+        down: bool,
+    },
     /// Shows the asset as it is, without the shader.
     Bypass(bool),
     Restart,
@@ -178,7 +184,8 @@ struct Uniforms {
     time: f32,
     delta: f32,
     frame: u32,
-    _padding: u32,
+    mouse_down: f32,
+    mouse: [f32; 2],
 }
 
 /// The frame rate of a video made from an asset that has none.
@@ -217,6 +224,8 @@ struct Pass {
     feedback: bool,
     /// Whether the shader reads what it is given blurred.
     blurs: bool,
+    /// Whether the shader reads where the pointer is.
+    pointed: bool,
     params: Vec<Param>,
     /// Why the source as it is now does not compile.
     error: Option<CompileError>,
@@ -304,6 +313,9 @@ struct State {
     video_path: Option<PathBuf>,
 
     paused: bool,
+    /// Where the pointer is over the picture, in the coordinates of `uv`.
+    mouse: [f32; 2],
+    mouse_down: bool,
     bypass: bool,
     time: f64,
     frame: u32,
@@ -517,6 +529,8 @@ impl State {
             playback: None,
             video_path: None,
             paused: false,
+            mouse: [0.5; 2],
+            mouse_down: false,
             bypass: false,
             time: 0.0,
             frame: 0,
@@ -668,10 +682,51 @@ impl State {
         }
     }
 
+    /// Where the picture is in the preview, in physical pixels: x, y, width and height. The
+    /// picture keeps its shape, centered.
+    fn picture_rect(&self) -> [f32; 4] {
+        let (surface_width, surface_height) = (self.config.width as f32, self.config.height as f32);
+        let (asset_width, asset_height) =
+            (self.texture.width() as f32, self.texture.height() as f32);
+        let scale = (surface_width / asset_width).min(surface_height / asset_height);
+        let width = (asset_width * scale)
+            .round()
+            .clamp(1.0, surface_width.max(1.0));
+        let height = (asset_height * scale)
+            .round()
+            .clamp(1.0, surface_height.max(1.0));
+        let x = ((surface_width - width) / 2.0).floor();
+        let y = ((surface_height - height) / 2.0).floor();
+        [x, y, width, height]
+    }
+
+    /// A place in the preview as a place on the picture, in the coordinates of `uv`. A place
+    /// beside the picture is the nearest one on its edge.
+    fn over_picture(&self, (x, y): (f32, f32)) -> [f32; 2] {
+        let [left, top, width, height] = self.picture_rect();
+        [
+            ((x - left) / width).clamp(0.0, 1.0),
+            ((y - top) / height).clamp(0.0, 1.0),
+        ]
+    }
+
     fn handle(&mut self, command: Command) {
         // A new size only moves the picture that is already drawn.
         match command {
             Command::Resize(..) => self.unpresented = true,
+            // The pointer only matters to a shader that reads it.
+            Command::Mouse { position, down } => {
+                let mouse = self.over_picture(position);
+                let moved = (mouse, down) != (self.mouse, self.mouse_down);
+                self.mouse = mouse;
+                self.mouse_down = down;
+                let read = self
+                    .passes
+                    .iter()
+                    .any(|pass| pass.pointed && pass.pipeline.is_some());
+                self.dirty |= moved && read && !self.bypass;
+                return;
+            }
             _ => self.dirty = true,
         }
         match command {
@@ -770,6 +825,7 @@ impl State {
                 }
             }
             Command::Paused(paused) => self.paused = paused,
+            Command::Mouse { .. } => {}
             Command::Bypass(bypass) => self.bypass = bypass,
             Command::Restart => {
                 self.time = 0.0;
@@ -816,16 +872,18 @@ impl State {
                 compiled.animated,
                 compiled.feedback,
                 compiled.blurs,
+                compiled.pointed,
                 compiled.params,
             ))
         });
         pass.source = source;
         match result {
-            Ok((pipeline, animated, feedback, blurs, params)) => {
+            Ok((pipeline, animated, feedback, blurs, pointed, params)) => {
                 pass.pipeline = Some(pipeline);
                 pass.animated = animated;
                 pass.feedback = feedback;
                 pass.blurs = blurs;
+                pass.pointed = pointed;
                 pass.params = params;
                 pass.error = None;
             }
@@ -1077,7 +1135,8 @@ impl State {
                     time,
                     delta,
                     frame,
-                    _padding: 0,
+                    mouse_down: f32::from(self.mouse_down),
+                    mouse: self.mouse,
                 }),
             );
 
@@ -1577,13 +1636,8 @@ impl State {
         }
 
         // The picture keeps its shape, centered in the preview.
-        let (surface_width, surface_height) = (self.config.width as f32, self.config.height as f32);
         let (asset_width, asset_height) = (size.0 as f32, size.1 as f32);
-        let scale = (surface_width / asset_width).min(surface_height / asset_height);
-        let width = (asset_width * scale).round().clamp(1.0, surface_width);
-        let height = (asset_height * scale).round().clamp(1.0, surface_height);
-        let x = ((surface_width - width) / 2.0).floor();
-        let y = ((surface_height - height) / 2.0).floor();
+        let [x, y, width, height] = self.picture_rect();
         // A picture shown smaller than it is reads its smaller copies.
         // Only the copies near the size it is shown at are read, so only those are made.
         let needed =
@@ -1605,7 +1659,8 @@ impl State {
                 time: 0.0,
                 delta: 0.0,
                 frame: 0,
-                _padding: 0,
+                mouse_down: 0.0,
+                mouse: [0.5; 2],
             }),
         );
         {
@@ -1652,6 +1707,7 @@ fn create_pass(device: &wgpu::Device) -> Pass {
         source: String::new(),
         pipeline: None,
         animated: false,
+        pointed: false,
         feedback: false,
         blurs: false,
         params: Vec::new(),

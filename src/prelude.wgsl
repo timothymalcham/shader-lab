@@ -11,6 +11,11 @@ struct Uniforms {
     delta: f32,
     // Frames drawn since the shader was selected or restarted.
     frame: u32,
+    // 1 while the mouse button is held down over the preview, otherwise 0.
+    mouse_down: f32,
+    // Where the pointer is over the picture, in the same coordinates as `uv`. It stays where
+    // the pointer left the preview, and starts in the middle.
+    mouse: vec2f,
 }
 
 // Binding 3 is `params`, generated from the shader's `// @param`, `// @color` and `// @toggle` lines.

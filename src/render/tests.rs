@@ -283,3 +283,49 @@ fn video_frames_are_drawn_as_decoded() {
     assert_eq!(different, 0, "of {} pixels", drawn.len() / 4);
     assert!(decoded.iter().any(|&byte| byte > 32), "the frame is blank");
 }
+
+/// The pointer's place in the preview reaches a shader as a place on the picture, and only
+/// a shader that reads it is drawn again when the pointer moves.
+#[test]
+fn the_pointer_is_placed_on_the_picture() {
+    let (mut state, events) = headless();
+    let spotlight = [looks::Pass {
+        shader: "spotlight".into(),
+        off: false,
+        values: None,
+    }];
+    let middle = render(&mut state, &events, &spotlight).unwrap();
+
+    // The picture is 480 by 300, so in a preview of 960 by 1000 it is 600 tall, 200 down.
+    state.handle(Command::Resize(960, 1000));
+    state.dirty = false;
+    state.handle(Command::Mouse {
+        position: (240.0, 350.0),
+        down: false,
+    });
+    assert_eq!(state.mouse, [0.25, 0.25]);
+    assert!(state.dirty);
+    let corner = render(&mut state, &events, &spotlight).unwrap();
+    assert_ne!(middle.2, corner.2);
+
+    // Beside the picture is its nearest edge.
+    state.handle(Command::Mouse {
+        position: (2000.0, 0.0),
+        down: true,
+    });
+    assert_eq!(state.mouse, [1.0, 0.0]);
+    assert!(state.mouse_down);
+
+    let passthrough = [looks::Pass {
+        shader: "passthrough".into(),
+        off: false,
+        values: None,
+    }];
+    render(&mut state, &events, &passthrough).unwrap();
+    state.dirty = false;
+    state.handle(Command::Mouse {
+        position: (10.0, 300.0),
+        down: false,
+    });
+    assert!(!state.dirty);
+}
