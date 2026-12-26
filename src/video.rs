@@ -1,21 +1,27 @@
-//! Hardware video decoding through AVFoundation. Frames come out as BGRA pixel buffers.
+//! Hardware video decoding and encoding through AVFoundation. Frames are BGRA pixel buffers.
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use objc2::{rc::Retained, runtime::AnyObject};
 use objc2_av_foundation::{
     AVAssetReader, AVAssetReaderOutput, AVAssetReaderStatus, AVAssetReaderTrackOutput,
-    AVAssetReaderVideoCompositionOutput, AVAssetTrack, AVMediaTypeVideo, AVURLAsset,
-    AVVideoComposition,
+    AVAssetReaderVideoCompositionOutput, AVAssetTrack, AVAssetWriter, AVAssetWriterInput,
+    AVAssetWriterInputPixelBufferAdaptor, AVFileTypeMPEG4, AVMediaTypeVideo, AVURLAsset,
+    AVVideoAverageBitRateKey, AVVideoCodecKey, AVVideoCodecTypeH264,
+    AVVideoColorPrimaries_ITU_R_709_2, AVVideoColorPrimariesKey, AVVideoColorPropertiesKey,
+    AVVideoComposition, AVVideoCompressionPropertiesKey, AVVideoHeightKey,
+    AVVideoTransferFunction_ITU_R_709_2, AVVideoTransferFunctionKey, AVVideoWidthKey,
+    AVVideoYCbCrMatrix_ITU_R_709_2, AVVideoYCbCrMatrixKey,
 };
 use objc2_core_foundation::{CFRetained, CFString};
+use objc2_core_media::CMTime;
 use objc2_core_video::{
-    CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
+    CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
     CVPixelBufferGetHeight, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress,
     CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey,
     kCVPixelFormatType_32BGRA,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSURL};
-use std::path::Path;
+use std::{path::Path, ptr::NonNull, time::Duration};
 
 pub struct Frame {
     /// Seconds from the start of the video.
@@ -62,6 +68,8 @@ pub struct Video {
     reader: Retained<AVAssetReader>,
     output: Retained<AVAssetReaderOutput>,
     pub frame_rate: f32,
+    /// Seconds.
+    pub duration: f64,
 }
 
 impl Video {
@@ -90,6 +98,8 @@ impl Video {
             let (reader, output) = start_reading(&asset, &track, composition.as_deref())?;
             Ok(Self {
                 frame_rate: track.nominalFrameRate(),
+                #[allow(deprecated)]
+                duration: asset.duration().seconds(),
                 asset,
                 track,
                 composition,
@@ -180,5 +190,228 @@ unsafe fn start_reading(
             bail!("the video cannot be read: {reason}");
         }
         Ok((reader, output))
+    }
+}
+
+/// Encodes BGRA frames into an H.264 MP4 file.
+pub struct Writer {
+    writer: Retained<AVAssetWriter>,
+    input: Retained<AVAssetWriterInput>,
+    adaptor: Retained<AVAssetWriterInputPixelBufferAdaptor>,
+    width: u32,
+    height: u32,
+}
+
+impl Writer {
+    /// Starts a file at `path`, which must not exist. The sides must be even.
+    pub fn create(path: &Path, width: u32, height: u32, frame_rate: f32) -> Result<Self> {
+        let path = path.to_str().context("the path is not valid UTF-8")?;
+        // SAFETY: Plain AVFoundation calls with valid arguments, used from this thread only.
+        unsafe {
+            let unavailable = "AVFoundation is unavailable";
+            let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+            let writer = AVAssetWriter::assetWriterWithURL_fileType_error(
+                &url,
+                AVFileTypeMPEG4.context(unavailable)?,
+            )
+            .map_err(|error| anyhow!("{}", error.localizedDescription()))?;
+
+            // Shaders make noise and hard edges, which need more bits than camera footage.
+            let bit_rate =
+                f64::from(width) * f64::from(height) * f64::from(frame_rate.max(1.0)) * 0.3;
+            let compression = dictionary(&[(
+                AVVideoAverageBitRateKey.context(unavailable)?,
+                &NSNumber::new_f64(bit_rate.max(1_000_000.0)),
+            )]);
+            let color = dictionary(&[
+                (
+                    AVVideoColorPrimariesKey.context(unavailable)?,
+                    AVVideoColorPrimaries_ITU_R_709_2.context(unavailable)?,
+                ),
+                (
+                    AVVideoTransferFunctionKey.context(unavailable)?,
+                    AVVideoTransferFunction_ITU_R_709_2.context(unavailable)?,
+                ),
+                (
+                    AVVideoYCbCrMatrixKey.context(unavailable)?,
+                    AVVideoYCbCrMatrix_ITU_R_709_2.context(unavailable)?,
+                ),
+            ]);
+            let settings = dictionary(&[
+                (
+                    AVVideoCodecKey.context(unavailable)?,
+                    AVVideoCodecTypeH264.context(unavailable)?,
+                ),
+                (
+                    AVVideoWidthKey.context(unavailable)?,
+                    &NSNumber::new_u32(width),
+                ),
+                (
+                    AVVideoHeightKey.context(unavailable)?,
+                    &NSNumber::new_u32(height),
+                ),
+                (
+                    AVVideoCompressionPropertiesKey.context(unavailable)?,
+                    &compression,
+                ),
+                (AVVideoColorPropertiesKey.context(unavailable)?, &color),
+            ]);
+            let input = AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings(
+                AVMediaTypeVideo.context(unavailable)?,
+                Some(&settings),
+            );
+            input.setExpectsMediaDataInRealTime(false);
+
+            // SAFETY: CFString and NSString are toll-free bridged.
+            let format_key =
+                &*(kCVPixelBufferPixelFormatTypeKey as *const CFString as *const NSString);
+            let attributes =
+                dictionary(&[(format_key, &NSNumber::new_u32(kCVPixelFormatType_32BGRA))]);
+            let adaptor = AVAssetWriterInputPixelBufferAdaptor::
+                assetWriterInputPixelBufferAdaptorWithAssetWriterInput_sourcePixelBufferAttributes(
+                    &input,
+                    Some(&attributes),
+                );
+
+            if !writer.canAddInput(&input) {
+                bail!("the video cannot be encoded at {width} × {height}");
+            }
+            writer.addInput(&input);
+            if !writer.startWriting() {
+                bail!("the file cannot be written: {}", failure(&writer));
+            }
+            writer.startSessionAtSourceTime(CMTime::new(0, 600));
+            Ok(Self {
+                writer,
+                input,
+                adaptor,
+                width,
+                height,
+            })
+        }
+    }
+
+    /// Adds a frame of tightly packed BGRA rows, shown `time` seconds into the video.
+    pub fn append(&mut self, bgra: &[u8], time: f64) -> Result<()> {
+        let (width, height) = (self.width as usize, self.height as usize);
+        assert_eq!(bgra.len(), width * height * 4);
+        // SAFETY: The pixel buffer is written between lock and unlock, within its bounds.
+        unsafe {
+            // The encoder takes frames at its own pace.
+            while !self.input.isReadyForMoreMediaData() {
+                if self.writer.status() != objc2_av_foundation::AVAssetWriterStatus::Writing {
+                    bail!("encoding failed: {}", failure(&self.writer));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+
+            let mut buffer = std::ptr::null_mut();
+            let status = CVPixelBufferCreate(
+                None,
+                width,
+                height,
+                kCVPixelFormatType_32BGRA,
+                None,
+                NonNull::from(&mut buffer),
+            );
+            let buffer = NonNull::new(buffer)
+                .filter(|_| status == 0)
+                .map(|buffer| CFRetained::from_raw(buffer))
+                .context("out of memory for a video frame")?;
+
+            let flags = CVPixelBufferLockFlags::empty();
+            if CVPixelBufferLockBaseAddress(&buffer, flags) != 0 {
+                bail!("a video frame could not be written");
+            }
+            let base = CVPixelBufferGetBaseAddress(&buffer) as *mut u8;
+            let stride = CVPixelBufferGetBytesPerRow(&buffer);
+            for (row, pixels) in bgra.chunks_exact(width * 4).enumerate() {
+                std::ptr::copy_nonoverlapping(pixels.as_ptr(), base.add(row * stride), width * 4);
+            }
+            CVPixelBufferUnlockBaseAddress(&buffer, flags);
+
+            let time = CMTime::with_seconds(time, 60_000);
+            if !self
+                .adaptor
+                .appendPixelBuffer_withPresentationTime(&buffer, time)
+            {
+                bail!("encoding failed: {}", failure(&self.writer));
+            }
+        }
+        Ok(())
+    }
+
+    /// Completes the file.
+    pub fn finish(self) -> Result<()> {
+        // SAFETY: As in `create`.
+        unsafe {
+            self.input.markAsFinished();
+            #[allow(deprecated)]
+            if !self.writer.finishWriting() {
+                bail!("the file could not be completed: {}", failure(&self.writer));
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops and deletes the file.
+    pub fn cancel(self) {
+        // SAFETY: As in `create`.
+        unsafe { self.writer.cancelWriting() };
+    }
+}
+
+fn dictionary(entries: &[(&NSString, &AnyObject)]) -> Retained<NSDictionary<NSString, AnyObject>> {
+    let keys = entries.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+    let values = entries.iter().map(|(_, value)| *value).collect::<Vec<_>>();
+    NSDictionary::from_slices(&keys, &values)
+}
+
+unsafe fn failure(writer: &AVAssetWriter) -> String {
+    unsafe { writer.error() }
+        .map(|error| error.localizedDescription().to_string())
+        .unwrap_or_else(|| "unknown error".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn written_frames_can_be_read_back() {
+        let path = std::env::temp_dir().join(format!("shader-lab-{}.mp4", std::process::id()));
+        std::fs::remove_file(&path).ok();
+        let (width, height) = (64, 48);
+
+        let mut writer = Writer::create(&path, width, height, 30.0).unwrap();
+        for index in 0..10u8 {
+            // Solid blue, then solid red.
+            let pixel = if index < 5 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            let frame = pixel.repeat((width * height) as usize);
+            writer.append(&frame, f64::from(index) / 30.0).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let mut video = Video::open(&path).unwrap();
+        let frames = std::iter::from_fn(|| video.next_frame()).collect::<Vec<_>>();
+        assert_eq!(frames.len(), 10);
+        assert_eq!(frames[0].size(), (width, height));
+        let center = |frame: &Frame| {
+            frame
+                .with_bytes(|bytes, stride| {
+                    let at = (height / 2 * stride + width / 2 * 4) as usize;
+                    [bytes[at], bytes[at + 1], bytes[at + 2]]
+                })
+                .unwrap()
+        };
+        let [blue, _, red] = center(&frames[0]);
+        assert!(blue > 200 && red < 50, "the first frame is not blue");
+        let [blue, _, red] = center(&frames[9]);
+        assert!(red > 200 && blue < 50, "the last frame is not red");
+        std::fs::remove_file(&path).ok();
     }
 }

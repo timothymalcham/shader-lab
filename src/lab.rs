@@ -11,7 +11,7 @@ use gpui::{
     SharedString, Stateful, Subscription, Task, Window, actions, canvas, div, prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
     input::{Editor, EditorState, InputEvent, Position, TabSize},
@@ -43,6 +43,8 @@ actions!(
         TogglePause,
         Restart,
         ToggleOriginal,
+        ExportFrame,
+        ExportVideo,
         Quit
     ]
 );
@@ -50,6 +52,18 @@ actions!(
 /// How long the editor is left alone before its text is written to the shader's file.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
 const LIST_WIDTH: f32 = 168.;
+
+/// Where saving the picture to a file stands.
+enum Export {
+    Idle,
+    /// `progress` runs from 0 to 1, and only a video's is reported.
+    Running {
+        video: bool,
+        progress: f32,
+    },
+    Done(PathBuf),
+    Failed(String),
+}
 
 /// What sets a parameter.
 enum Control {
@@ -88,6 +102,9 @@ pub struct Lab {
     asset_info: Option<AssetInfo>,
     asset_error: Option<String>,
     frame_rate: u32,
+    /// Where exported pictures and videos go.
+    exports_dir: PathBuf,
+    export: Export,
     paused: bool,
     original: bool,
 
@@ -190,6 +207,8 @@ impl Lab {
             asset_info: None,
             asset_error: None,
             frame_rate: 0,
+            exports_dir: root.join("exports"),
+            export: Export::Idle,
             paused: false,
             original: false,
             focus_handle: cx.focus_handle(),
@@ -317,6 +336,21 @@ impl Lab {
                 self.asset_error = Some(error);
             }
             Event::FrameRate(frame_rate) => self.frame_rate = frame_rate,
+            Event::ExportProgress(progress) => {
+                if let Export::Running {
+                    progress: shown, ..
+                } = &mut self.export
+                {
+                    *shown = progress;
+                }
+            }
+            Event::Exported(result) => {
+                self.export = match result {
+                    Ok(Some(path)) => Export::Done(path),
+                    Ok(None) => Export::Idle,
+                    Err(error) => Export::Failed(error),
+                };
+            }
         }
         cx.notify();
     }
@@ -600,6 +634,54 @@ impl Lab {
         cx.notify();
     }
 
+    /// Saves the picture to a new file in `exports/`, named after the asset and the shader.
+    fn export(&mut self, video: bool, cx: &mut Context<Self>) {
+        if matches!(self.export, Export::Running { .. }) || (video && !self.asset_is_video()) {
+            return;
+        }
+        let stem = |path: &Option<PathBuf>, fallback: &str| {
+            path.as_deref()
+                .and_then(Path::file_stem)
+                .map_or(fallback.to_string(), |stem| {
+                    stem.to_string_lossy().into_owned()
+                })
+        };
+        let shader = match self.original {
+            true => "original".to_string(),
+            false => stem(&self.shader, "original"),
+        };
+        let name = format!("{}-{shader}", stem(&self.asset, "test-card"));
+        let extension = if video { "mp4" } else { "png" };
+        if let Err(error) = std::fs::create_dir_all(&self.exports_dir) {
+            self.export = Export::Failed(format!("exports/ could not be created: {error}"));
+            cx.notify();
+            return;
+        }
+        // An export never replaces an earlier one.
+        let path = (1..)
+            .map(|count| match count {
+                1 => self.exports_dir.join(format!("{name}.{extension}")),
+                _ => self.exports_dir.join(format!("{name}-{count}.{extension}")),
+            })
+            .find(|path| !path.exists())
+            .expect("an unused name exists");
+
+        self.renderer.send(match video {
+            true => Command::ExportVideo(path),
+            false => Command::ExportFrame(path),
+        });
+        self.export = Export::Running {
+            video,
+            progress: 0.0,
+        };
+        cx.notify();
+    }
+
+    fn asset_is_video(&self) -> bool {
+        self.asset_info
+            .is_some_and(|info| info.video_frame_rate.is_some())
+    }
+
     fn render_asset_side(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let rows = std::iter::once((None, "Test card".to_string()))
@@ -631,6 +713,28 @@ impl Lab {
                 status
             }
             (None, None) => String::new(),
+        };
+        // An export's outcome takes the status's place until the next one.
+        let (status, failed) = match &self.export {
+            Export::Idle => (status, self.asset_error.is_some()),
+            Export::Running { video: false, .. } => ("Exporting…".to_string(), false),
+            Export::Running { progress, .. } => {
+                (format!("Exporting {:.0}%", progress * 100.0), false)
+            }
+            Export::Done(path) => (
+                format!(
+                    "Saved {}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                false,
+            ),
+            Export::Failed(error) => (format!("Export failed: {error}"), true),
+        };
+        let exporting = matches!(self.export, Export::Running { .. });
+        let exporting_video = matches!(self.export, Export::Running { video: true, .. });
+        let exported = match &self.export {
+            Export::Done(path) => Some(path.clone()),
+            _ => None,
         };
 
         let renderer = self.renderer.clone();
@@ -720,11 +824,51 @@ impl Lab {
                                         cx.listener(|this, _, _, cx| this.toggle_original(cx)),
                                     ),
                             )
+                            .child(
+                                Button::new("export-frame")
+                                    .label("Export PNG")
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(exporting)
+                                    .on_click(cx.listener(|this, _, _, cx| this.export(false, cx))),
+                            )
+                            .when(self.asset_is_video() && !exporting_video, |this| {
+                                this.child(
+                                    Button::new("export-video")
+                                        .label("Export MP4")
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(exporting)
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.export(true, cx)),
+                                        ),
+                                )
+                            })
+                            .when(exporting_video, |this| {
+                                this.child(
+                                    Button::new("cancel-export")
+                                        .label("Cancel")
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            this.renderer.cancel_export();
+                                        })),
+                                )
+                            })
                             .child(div().flex_1())
+                            .when_some(exported, |this, path| {
+                                this.child(
+                                    Button::new("reveal-export")
+                                        .label("Reveal")
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                                )
+                            })
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(if self.asset_error.is_some() {
+                                    .text_color(if failed {
                                         theme.danger
                                     } else {
                                         theme.muted_foreground
@@ -934,6 +1078,8 @@ impl Render for Lab {
                 this.renderer.send(Command::Restart);
             }))
             .on_action(cx.listener(|this, _: &ToggleOriginal, _, cx| this.toggle_original(cx)))
+            .on_action(cx.listener(|this, _: &ExportFrame, _, cx| this.export(false, cx)))
+            .on_action(cx.listener(|this, _: &ExportVideo, _, cx| this.export(true, cx)))
             .on_action(cx.listener(|this, _: &Quit, _, cx| {
                 this.write_unsaved(cx);
                 cx.quit();

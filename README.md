@@ -45,6 +45,9 @@ agent, shows up in the app at once.
   pickers, and its `// @toggle` lines switches. Changing one shows in the picture at once and is written back into the
   file.
 - **Original** shows the asset without the shader.
+- **Export PNG** (⌘E) saves the picture as it is now, and **Export MP4** (⇧⌘E) renders the
+  whole video through the shader. Both are drawn at the asset's own size, not the preview's,
+  and go to `exports/`, which git ignores. An MP4 has no sound.
 
 | Key | Action |
 | --- | --- |
@@ -71,10 +74,10 @@ agent, shows up in the app at once.
 | --- | --- |
 | `src/main.rs` | Starts the app, binds keys, opens the window. |
 | `src/lab.rs` | The window: lists, editor, preview, and what ties them together. |
-| `src/render.rs` | The preview thread: wgpu, asset loading, the draw loop. |
+| `src/render.rs` | The preview thread: wgpu, asset loading, the draw loop, export. |
 | `src/shader.rs` | Compiles a shader file with naga and reports errors by line. |
 | `src/prelude.wgsl` | The WGSL appended to every shader. |
-| `src/video.rs` | Video decoding. |
+| `src/video.rs` | Video decoding and encoding. |
 | `src/library.rs` | Scans and watches `shaders/` and `assets/`. |
 
 ## Building

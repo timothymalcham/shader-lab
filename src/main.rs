@@ -57,6 +57,8 @@ fn main() {
             KeyBinding::new("cmd-p", lab::TogglePause, Some("Lab")),
             KeyBinding::new("cmd-r", lab::Restart, Some("Lab")),
             KeyBinding::new("cmd-b", lab::ToggleOriginal, Some("Lab")),
+            KeyBinding::new("cmd-e", lab::ExportFrame, Some("Lab")),
+            KeyBinding::new("cmd-shift-e", lab::ExportVideo, Some("Lab")),
             KeyBinding::new("cmd-q", lab::Quit, None),
         ]);
         cx.set_menus(vec![
@@ -70,6 +72,9 @@ fn main() {
                 MenuItem::action("Pause or Play", lab::TogglePause),
                 MenuItem::action("Restart", lab::Restart),
                 MenuItem::action("Show Original", lab::ToggleOriginal),
+                MenuItem::separator(),
+                MenuItem::action("Export Frame as PNG", lab::ExportFrame),
+                MenuItem::action("Export Video as MP4", lab::ExportVideo),
             ]),
             Menu::new("Shader").items([
                 MenuItem::action("New Shader", lab::NewShader),

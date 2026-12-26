@@ -3,7 +3,7 @@
 
 use crate::{
     shader::{self, CompileError, PARAMS_SIZE, Param},
-    video::{Frame, Video},
+    video::{Frame, Video, Writer},
 };
 use anyhow::{Context as _, Result};
 use std::{
@@ -11,7 +11,10 @@ use std::{
     ffi::c_void,
     path::{Path, PathBuf},
     ptr::NonNull,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -50,6 +53,10 @@ pub enum Command {
     /// Shows the asset as it is, without the shader.
     Bypass(bool),
     Restart,
+    /// Saves the picture as it is now to a PNG file, at the asset's own size.
+    ExportFrame(PathBuf),
+    /// Saves the whole video, drawn through the shader, to an MP4 file.
+    ExportVideo(PathBuf),
 }
 
 pub enum Event {
@@ -61,6 +68,10 @@ pub enum Event {
     Asset(Result<AssetInfo, String>),
     /// Frames drawn per second, sent when it changes. Zero while nothing is animating.
     FrameRate(u32),
+    /// How much of the video being exported is done, from 0 to 1.
+    ExportProgress(f32),
+    /// The file an export wrote, or `Ok(None)` if it was cancelled.
+    Exported(Result<Option<PathBuf>, String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,6 +85,7 @@ pub struct AssetInfo {
 #[derive(Clone)]
 pub struct Renderer {
     commands: flume::Sender<Command>,
+    cancel_export: Arc<AtomicBool>,
 }
 
 impl Renderer {
@@ -104,17 +116,30 @@ impl Renderer {
 
         let (commands, command_receiver) = flume::unbounded();
         let (events, event_receiver) = flume::unbounded();
+        let cancel_export = Arc::new(AtomicBool::new(false));
+        let cancel = cancel_export.clone();
         std::thread::Builder::new()
             .name("preview".into())
             .spawn(move || {
-                match State::new(instance, surface, background, events.clone()) {
+                match State::new(instance, surface, background, events.clone(), cancel) {
                     Ok(mut state) => state.run(command_receiver),
                     Err(error) => {
                         events.send(Event::Asset(Err(format!("{error:#}")))).ok();
                     }
                 };
             })?;
-        Ok((Self { commands }, event_receiver))
+        Ok((
+            Self {
+                commands,
+                cancel_export,
+            },
+            event_receiver,
+        ))
+    }
+
+    /// Stops the video export that is under way.
+    pub fn cancel_export(&self) {
+        self.cancel_export.store(true, Ordering::Relaxed);
     }
 
     pub fn send(&self, command: Command) {
@@ -148,6 +173,7 @@ struct State {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     events: flume::Sender<Event>,
+    cancel_export: Arc<AtomicBool>,
     background: wgpu::Color,
 
     bind_group_layout: wgpu::BindGroupLayout,
@@ -163,6 +189,8 @@ struct State {
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     playback: Option<Playback>,
+    /// The file the video on screen comes from.
+    video_path: Option<PathBuf>,
 
     paused: bool,
     bypass: bool,
@@ -179,6 +207,7 @@ impl State {
         surface: wgpu::Surface<'static>,
         background: [f64; 3],
         events: flume::Sender<Event>,
+        cancel_export: Arc<AtomicBool>,
     ) -> Result<Self> {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             // Shaders are small work for either GPU, and the integrated one draws less power.
@@ -310,6 +339,7 @@ impl State {
             queue,
             config,
             events,
+            cancel_export,
             background: wgpu::Color {
                 r: background[0],
                 g: background[1],
@@ -327,6 +357,7 @@ impl State {
             texture,
             bind_group,
             playback: None,
+            video_path: None,
             paused: false,
             bypass: false,
             time: 0.0,
@@ -487,6 +518,213 @@ impl State {
                 self.frame = 0;
                 self.rewind_video();
             }
+            Command::ExportFrame(path) => {
+                let result = self.export_frame(&path).map(|()| Some(path));
+                self.events
+                    .send(Event::Exported(
+                        result.map_err(|error| format!("{error:#}")),
+                    ))
+                    .ok();
+            }
+            Command::ExportVideo(path) => {
+                let result = self
+                    .export_video(&path)
+                    .map(|finished| finished.then_some(path));
+                self.events
+                    .send(Event::Exported(
+                        result.map_err(|error| format!("{error:#}")),
+                    ))
+                    .ok();
+            }
+        }
+    }
+
+    fn export_frame(&mut self, path: &Path) -> Result<()> {
+        let (width, height) = (self.texture.width(), self.texture.height());
+        let target = self.create_export_target(width, height);
+        let pixels = self.render_to(&target, self.time as f32, 0.0, self.frame)?;
+        // The preview is opaque whatever alpha the shader returns, and so is the file.
+        let rgb = pixels
+            .chunks_exact(4)
+            .flat_map(|pixel| match self.config.format {
+                wgpu::TextureFormat::Bgra8Unorm => [pixel[2], pixel[1], pixel[0]],
+                _ => [pixel[0], pixel[1], pixel[2]],
+            })
+            .collect::<Vec<_>>();
+        image::save_buffer(path, &rgb, width, height, image::ColorType::Rgb8)?;
+        Ok(())
+    }
+
+    /// Returns whether the export ran to the end rather than being cancelled.
+    fn export_video(&mut self, path: &Path) -> Result<bool> {
+        self.cancel_export.store(false, Ordering::Relaxed);
+        let source = self
+            .video_path
+            .clone()
+            .context("the asset is not a video")?;
+        // A decoder of its own, so that the preview's place in the video is not lost.
+        let mut video = Video::open(&source)?;
+        // H.264 stores even sides.
+        let (width, height) = (self.texture.width() & !1, self.texture.height() & !1);
+        let target = self.create_export_target(width, height);
+        let mut writer = Writer::create(path, width, height, video.frame_rate)?;
+
+        let result = (|| {
+            let mut start = None;
+            let mut previous = 0.0;
+            let mut index = 0;
+            let mut reported = Instant::now();
+            while let Some(frame) = objc2::rc::autoreleasepool(|_| video.next_frame()) {
+                if self.cancel_export.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
+                let time = frame.time - *start.get_or_insert(frame.time);
+                self.upload(&frame);
+                let mut pixels =
+                    self.render_to(&target, time as f32, (time - previous) as f32, index)?;
+                if self.config.format != wgpu::TextureFormat::Bgra8Unorm {
+                    pixels
+                        .chunks_exact_mut(4)
+                        .for_each(|pixel| pixel.swap(0, 2));
+                }
+                objc2::rc::autoreleasepool(|_| writer.append(&pixels, time))?;
+                previous = time;
+                index += 1;
+
+                if reported.elapsed() >= Duration::from_millis(100) {
+                    reported = Instant::now();
+                    let progress = (time / video.duration.max(f64::EPSILON)).clamp(0.0, 1.0);
+                    self.events
+                        .send(Event::ExportProgress(progress as f32))
+                        .ok();
+                    // The preview follows along.
+                    self.draw(0.0);
+                }
+            }
+            Ok(true)
+        })();
+
+        // The preview's own frame was overwritten.
+        self.rewind_video();
+        match result {
+            Ok(true) => writer.finish().map(|()| true),
+            Ok(false) | Err(_) => {
+                writer.cancel();
+                std::fs::remove_file(path).ok();
+                result
+            }
+        }
+    }
+
+    fn create_export_target(&self, width: u32, height: u32) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            // The format the shader's pipeline was built for.
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    }
+
+    /// Draws the asset through the shader into `target`, and returns its pixels as tightly
+    /// packed rows in the target's format.
+    fn render_to(
+        &mut self,
+        target: &wgpu::Texture,
+        time: f32,
+        delta: f32,
+        frame: u32,
+    ) -> Result<Vec<u8>> {
+        let (width, height) = (target.width(), target.height());
+        self.queue.write_buffer(
+            &self.uniform_buffer,
+            0,
+            bytemuck::bytes_of(&Uniforms {
+                resolution: [width as f32, height as f32],
+                asset_size: [self.texture.width() as f32, self.texture.height() as f32],
+                time,
+                delta,
+                frame,
+                _padding: 0,
+            }),
+        );
+        // The preview has to put its own values back.
+        self.dirty = true;
+
+        let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(stride) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let view = target.create_view(&Default::default());
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(self.shown_pipeline());
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+            },
+            target.size(),
+        );
+        self.queue.submit([encoder.finish()]);
+
+        let (mapped, on_mapped) = flume::bounded(1);
+        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+            mapped.send(result).ok();
+        });
+        self.device.poll(wgpu::PollType::wait_indefinitely())?;
+        on_mapped.recv()??;
+
+        let padded = buffer.get_mapped_range(..)?;
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for row in padded.chunks_exact(stride as usize) {
+            pixels.extend_from_slice(&row[..(width * 4) as usize]);
+        }
+        Ok(pixels)
+    }
+
+    /// The shader that draws the asset, which is the built-in one until a shader compiles.
+    fn shown_pipeline(&self) -> &wgpu::RenderPipeline {
+        match &self.pipeline {
+            Some(pipeline) if !self.bypass => pipeline,
+            _ => &self.passthrough,
         }
     }
 
@@ -494,6 +732,7 @@ impl State {
         let Some(path) = path else {
             let (width, height, pixels) = test_card();
             self.playback = None;
+            self.video_path = None;
             self.set_texture_size(width, height, wgpu::TextureFormat::Rgba8Unorm);
             write_texture(&self.queue, &self.texture, &pixels, width * 4);
             return Ok(AssetInfo {
@@ -516,6 +755,7 @@ impl State {
                 video_frame_rate: Some(video.frame_rate),
             };
             let next = video.next_frame();
+            self.video_path = Some(path.to_path_buf());
             self.playback = Some(Playback {
                 video,
                 next,
@@ -528,6 +768,7 @@ impl State {
         let image = decode_image(path, limit)?;
         let (width, height) = image.dimensions();
         self.playback = None;
+        self.video_path = None;
         self.set_texture_size(width, height, wgpu::TextureFormat::Rgba8Unorm);
         write_texture(&self.queue, &self.texture, &image, width * 4);
         Ok(AssetInfo {
@@ -680,11 +921,7 @@ impl State {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            let pipeline = match &self.pipeline {
-                Some(pipeline) if !self.bypass => pipeline,
-                _ => &self.passthrough,
-            };
-            pass.set_pipeline(pipeline);
+            pass.set_pipeline(self.shown_pipeline());
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_viewport(x, y, width, height, 0.0, 1.0);
             pass.draw(0..3, 0..1);
