@@ -84,6 +84,13 @@ Each value is written as it would be in the shader's own comment. A preset may l
 parameters out, and those keep their values when it is applied. The app writes this file when
 a preset is saved or deleted, and picks up edits made to it by hand.
 
+## Chains
+
+The app can stack shaders into a chain, where each one reads the picture the one before it
+drew. A shader needs nothing special for this: `src` returns the asset when the shader is
+first in the chain and the previous shader's output otherwise. Keep a shader to one effect, so
+that it combines with others.
+
 ## What a shader can use
 
 Everything below comes from [`src/prelude.wgsl`](../src/prelude.wgsl), which is appended to
@@ -94,7 +101,7 @@ every shader. Don't declare bindings, uniforms, or `@vertex` / `@fragment` entry
 | `src(uv: vec2f) -> vec4f` | The asset at `uv`, bilinear, clamped at the edges. |
 | `src_px(px: vec2i) -> vec4f` | The asset's texel at integer pixel coordinates, unfiltered. |
 | `u.resolution: vec2f` | Size in pixels of the area being drawn. |
-| `u.asset_size: vec2f` | Size in pixels of the image or video frame. |
+| `u.asset_size: vec2f` | Size in pixels of what `src` reads: the image or video frame, or in a chain the picture from the shader before. |
 | `u.time: f32` | Seconds since the shader was selected. Stops while paused. |
 | `u.delta: f32` | Seconds since the previous frame. |
 | `u.frame: u32` | Frames drawn since the shader was selected. |

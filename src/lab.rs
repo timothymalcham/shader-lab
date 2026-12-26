@@ -54,6 +54,13 @@ actions!(
 const SAVE_DELAY: Duration = Duration::from_millis(400);
 const LIST_WIDTH: f32 = 168.;
 
+/// One shader of the chain the asset is drawn through.
+struct ChainPass {
+    path: PathBuf,
+    /// The shader's text as the preview last got it.
+    source: String,
+}
+
 /// Where saving the picture to a file stands.
 enum Export {
     Idle,
@@ -81,6 +88,13 @@ pub struct Lab {
     shader: Option<PathBuf>,
     /// `None` shows the test card.
     asset: Option<PathBuf>,
+
+    /// The shaders the asset is drawn through, in order. `shader` is the one at `pass`.
+    chain: Vec<ChainPass>,
+    /// The pass whose shader is in the editor.
+    pass: usize,
+    /// The shader of another pass that does not compile.
+    chain_error: Option<String>,
 
     editor: Entity<EditorState>,
     /// The selected shader's file as this app last read or wrote it, which tells an edit made
@@ -209,6 +223,9 @@ impl Lab {
             opened_assets: Vec::new(),
             shader: None,
             asset: None,
+            chain: Vec::new(),
+            pass: 0,
+            chain_error: None,
             editor,
             on_disk: String::new(),
             unsaved: false,
@@ -246,8 +263,86 @@ impl Lab {
         self.library.assets.iter().chain(&self.opened_assets)
     }
 
+    /// Puts a shader in the place of the one being edited.
     fn select_shader(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.write_unsaved(cx);
+        let pass = ChainPass {
+            path,
+            source: String::new(),
+        };
+        match self.chain.get_mut(self.pass) {
+            Some(place) => *place = pass,
+            None => {
+                self.chain = vec![pass];
+                self.pass = 0;
+            }
+        }
+        // A lone shader starts its clock again, as a different picture.
+        self.edit_pass(self.pass, self.chain.len() == 1, window, cx);
+    }
+
+    /// Adds a shader to the chain, after the one being edited.
+    fn add_pass(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.write_unsaved(cx);
+        let index = (self.pass + 1).min(self.chain.len());
+        self.chain.insert(
+            index,
+            ChainPass {
+                path,
+                source: String::new(),
+            },
+        );
+        self.edit_pass(index, false, window, cx);
+    }
+
+    fn select_pass(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index != self.pass && index < self.chain.len() {
+            self.write_unsaved(cx);
+            self.edit_pass(index, false, window, cx);
+        }
+    }
+
+    fn remove_pass(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chain.len() < 2 || index >= self.chain.len() {
+            return;
+        }
+        self.chain.remove(index);
+        if index == self.pass {
+            self.write_unsaved(cx);
+            self.edit_pass(index.min(self.chain.len() - 1), false, window, cx);
+        } else {
+            if index < self.pass {
+                self.pass -= 1;
+            }
+            self.compile(self.editor.read(cx).value().to_string(), false);
+            cx.notify();
+        }
+    }
+
+    /// Swaps a pass with the one before it.
+    fn move_pass_up(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index == 0 || index >= self.chain.len() {
+            return;
+        }
+        self.chain.swap(index - 1, index);
+        if self.pass == index {
+            self.pass -= 1;
+        } else if self.pass == index - 1 {
+            self.pass += 1;
+        }
+        self.compile(self.editor.read(cx).value().to_string(), false);
+        cx.notify();
+    }
+
+    /// Opens a pass's shader in the editor.
+    fn edit_pass(
+        &mut self,
+        index: usize,
+        restart: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = self.chain[index].path.clone();
         let source = std::fs::read_to_string(&path).unwrap_or_default();
         self.editor.update(cx, |editor, cx| {
             editor.set_value(source.clone(), window, cx)
@@ -255,7 +350,8 @@ impl Lab {
         self.on_disk = source.clone();
         self.presets = presets::load(&path);
         self.shader = Some(path);
-        self.compile(source, true);
+        self.pass = index;
+        self.compile(source, restart);
         cx.notify();
     }
 
@@ -266,10 +362,17 @@ impl Lab {
         cx.notify();
     }
 
+    /// Shows the chain, with `source` as the text of the shader being edited.
     fn compile(&mut self, source: String, restart: bool) {
+        // Every pass that uses the shader gets the edit.
+        for pass in &mut self.chain {
+            if Some(&pass.path) == self.shader.as_ref() {
+                pass.source = source.clone();
+            }
+        }
         self.compile_id += 1;
-        self.renderer.send(Command::Shader {
-            source,
+        self.renderer.send(Command::Chain {
+            sources: self.chain.iter().map(|pass| pass.source.clone()).collect(),
             id: self.compile_id,
             restart,
         });
@@ -317,16 +420,23 @@ impl Lab {
 
     fn on_render_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            Event::Shader { id, result } => {
+            Event::Chain { id, results } => {
                 if id != self.compile_id {
                     return;
                 }
-                match result {
-                    Ok(params) => {
+                self.chain_error = results
+                    .iter()
+                    .zip(&self.chain)
+                    .enumerate()
+                    .find(|(index, (result, _))| *index != self.pass && result.is_err())
+                    .map(|(_, (_, pass))| self.library.shader_name(&pass.path));
+                match results.into_iter().nth(self.pass) {
+                    Some(Ok(params)) => {
                         self.error = None;
                         self.set_params(params, window, cx);
                     }
-                    Err(error) => self.error = Some(error),
+                    Some(Err(error)) => self.error = Some(error),
+                    None => self.error = None,
                 }
                 let error = self.error.clone();
                 self.editor.update(cx, |editor, cx| {
@@ -510,8 +620,15 @@ impl Lab {
             .iter()
             .map(|(param, _)| param.clone())
             .collect::<Vec<_>>();
-        self.renderer
-            .send(Command::Params(shader::pack_params(&params)));
+        let bytes = shader::pack_params(&params);
+        for (pass, _) in self
+            .chain
+            .iter()
+            .enumerate()
+            .filter(|(_, pass)| Some(&pass.path) == self.shader.as_ref())
+        {
+            self.renderer.send(Command::Params { pass, bytes });
+        }
         cx.notify();
         true
     }
@@ -710,8 +827,28 @@ impl Lab {
     fn library_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.library.rescan();
 
-        match self.shader.clone() {
+        // Passes go with their files, and the others follow what is on disk.
+        let edited = self.shader.clone();
+        let passes = self.chain.len();
+        let kept_before = self.chain[..self.pass.min(passes)]
+            .iter()
+            .filter(|pass| pass.path.exists())
+            .count();
+        self.chain.retain(|pass| pass.path.exists());
+        let mut stale = self.chain.len() != passes;
+        for pass in &mut self.chain {
+            if Some(&pass.path) != edited.as_ref()
+                && let Ok(source) = std::fs::read_to_string(&pass.path)
+                && source != pass.source
+            {
+                pass.source = source;
+                stale = true;
+            }
+        }
+
+        match edited {
             Some(path) if path.exists() => {
+                self.pass = kept_before;
                 // An agent may have written presets too.
                 self.presets = presets::load(&path);
                 if let Ok(source) = std::fs::read_to_string(&path)
@@ -724,14 +861,21 @@ impl Lab {
                         editor.set_value(source.clone(), window, cx)
                     });
                     self.compile(source, false);
+                } else if stale {
+                    self.compile(self.editor.read(cx).value().to_string(), false);
                 }
             }
             _ => {
                 self.save = None;
                 self.unsaved = false;
                 self.shader = None;
-                if let Some(first) = self.library.shaders.first().cloned() {
+                self.pass = kept_before.min(self.chain.len().saturating_sub(1));
+                if !self.chain.is_empty() {
+                    self.edit_pass(self.pass, false, window, cx);
+                } else if let Some(first) = self.library.shaders.first().cloned() {
                     self.select_shader(first, window, cx);
+                } else {
+                    self.compile(String::new(), false);
                 }
             }
         }
@@ -819,9 +963,14 @@ impl Lab {
                     stem.to_string_lossy().into_owned()
                 })
         };
-        let shader = match self.original {
+        let shader = match self.original || self.chain.is_empty() {
             true => "original".to_string(),
-            false => stem(&self.shader, "original"),
+            false => self
+                .chain
+                .iter()
+                .map(|pass| stem(&Some(pass.path.clone()), "shader"))
+                .collect::<Vec<_>>()
+                .join("+"),
         };
         let name = format!("{}-{shader}", stem(&self.asset, "test-card"));
         let extension = if video { "mp4" } else { "png" };
@@ -1063,19 +1212,68 @@ impl Lab {
             .map(|(index, path)| {
                 let selected = self.shader.as_ref() == Some(path);
                 let name = self.library.shader_name(path);
-                let path = path.clone();
-                row(("shader", index), name, selected, cx).on_click(cx.listener(
-                    move |this, _, window, cx| {
+                let (path, added) = (path.clone(), path.clone());
+                row(("shader", index), name, selected, cx)
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_shader(path.clone(), window, cx);
-                    },
-                ))
+                    }))
+                    .child(
+                        Button::new(("add-pass", index))
+                            .label("+")
+                            .ghost()
+                            .xsmall()
+                            .tooltip("Add to the chain")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.add_pass(added.clone(), window, cx);
+                            })),
+                    )
             })
             .collect::<Vec<_>>();
+        // A chain of one is the shader on its own, which the list below already shows.
+        let passes = (self.chain.len() > 1)
+            .then(|| {
+                self.chain.iter().enumerate().map(|(index, pass)| {
+                    let name = format!("{}. {}", index + 1, self.library.shader_name(&pass.path));
+                    row(("pass", index), name, index == self.pass, cx)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_pass(index, window, cx);
+                        }))
+                        .when(index > 0, |this| {
+                            this.child(
+                                Button::new(("move-pass", index))
+                                    .label("↑")
+                                    .ghost()
+                                    .xsmall()
+                                    .tooltip("Move earlier")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.move_pass_up(index, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new(("remove-pass", index))
+                                .label("×")
+                                .ghost()
+                                .xsmall()
+                                .tooltip("Remove from the chain")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_pass(index, window, cx);
+                                })),
+                        )
+                })
+            })
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
 
-        let (status, status_color) = match (&self.shader, &self.error) {
-            (None, _) => ("No shader".to_string(), theme.muted_foreground),
-            (Some(_), None) => ("Compiled".to_string(), theme.success),
-            (Some(_), Some(error)) => (
+        let (status, status_color) = match (&self.shader, &self.error, &self.chain_error) {
+            (None, ..) => ("No shader".to_string(), theme.muted_foreground),
+            (Some(_), None, None) => ("Compiled".to_string(), theme.success),
+            (Some(_), None, Some(name)) => (format!("Error in {name}"), theme.danger),
+            (Some(_), Some(error), _) => (
                 match error.line {
                     Some(line) => format!("Error on line {line}"),
                     None => "Error".to_string(),
@@ -1208,6 +1406,9 @@ impl Lab {
             .child(
                 list("shaders", cx)
                     .border_l_1()
+                    .when(!passes.is_empty(), |this| {
+                        this.child(header("Chain", cx)).children(passes)
+                    })
                     .child(
                         header("Shader", cx).child(
                             Button::new("new-shader")
@@ -1356,17 +1557,19 @@ fn row(
     div()
         .id(id)
         .mx_1()
-        .px_2()
-        .py_1()
+        .pl_2()
+        .pr_1()
+        .h(px(26.))
         .flex_none()
+        .flex()
+        .items_center()
         .rounded_md()
         .text_xs()
-        .truncate()
         .cursor_pointer()
         .when(selected, |this| {
             this.bg(theme.list_active)
                 .text_color(theme.accent_foreground)
         })
         .when(!selected, |this| this.hover(move |style| style.bg(hover)))
-        .child(name)
+        .child(div().flex_1().min_w_0().truncate().child(name))
 }

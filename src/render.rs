@@ -38,15 +38,19 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
 pub enum Command {
     /// The size of the preview in physical pixels.
     Resize(u32, u32),
-    Shader {
-        source: String,
-        /// Echoed in the [`Event::Shader`] that reports how compiling went.
+    /// The shaders the asset is drawn through, each reading what the one before it drew.
+    Chain {
+        sources: Vec<String>,
+        /// Echoed in the [`Event::Chain`] that reports how compiling went.
         id: u64,
-        /// Whether this is a different shader rather than an edit, which restarts its clock.
+        /// Whether this is a different chain rather than an edit, which restarts its clock.
         restart: bool,
     },
-    /// The shader's parameters, packed by [`shader::pack_params`].
-    Params([u8; PARAMS_SIZE]),
+    /// The parameters of one shader of the chain, packed by [`shader::pack_params`].
+    Params {
+        pass: usize,
+        bytes: [u8; PARAMS_SIZE],
+    },
     /// `None` shows the built-in test card.
     Asset(Option<PathBuf>),
     Paused(bool),
@@ -60,10 +64,10 @@ pub enum Command {
 }
 
 pub enum Event {
-    Shader {
+    Chain {
         id: u64,
-        /// The parameters the shader declares, at their defaults.
-        result: Result<Vec<Param>, CompileError>,
+        /// For each shader of the chain, the parameters it declares at their defaults.
+        results: Vec<Result<Vec<Param>, CompileError>>,
     },
     Asset(Result<AssetInfo, String>),
     /// Frames drawn per second, sent when it changes. Zero while nothing is animating.
@@ -158,6 +162,29 @@ struct Uniforms {
     _padding: u32,
 }
 
+/// One shader of the chain.
+struct Pass {
+    source: String,
+    /// The last version of the source that compiled. Until one has, the pass draws what it
+    /// reads unchanged.
+    pipeline: Option<wgpu::RenderPipeline>,
+    animated: bool,
+    params: Vec<Param>,
+    /// Why the source as it is now does not compile.
+    error: Option<CompileError>,
+    uniform_buffer: wgpu::Buffer,
+    params_buffer: wgpu::Buffer,
+}
+
+/// What the chain draws through for an output of one size: a pair of textures that the passes
+/// between the first and the last take turns reading and writing.
+struct Targets {
+    size: (u32, u32),
+    textures: Vec<wgpu::Texture>,
+    /// What each pass reads.
+    bind_groups: Vec<wgpu::BindGroup>,
+}
+
 struct Playback {
     video: Video,
     /// The decoded frame that follows the one on screen.
@@ -179,15 +206,13 @@ struct State {
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     sampler: wgpu::Sampler,
-    uniform_buffer: wgpu::Buffer,
-    params_buffer: wgpu::Buffer,
     passthrough: wgpu::RenderPipeline,
-    /// The selected shader, once one has compiled.
-    pipeline: Option<wgpu::RenderPipeline>,
-    animated: bool,
+    /// The chain, which always has at least one pass.
+    passes: Vec<Pass>,
+    /// The preview's targets, made when it next draws.
+    targets: Option<Targets>,
 
     texture: wgpu::Texture,
-    bind_group: wgpu::BindGroup,
     playback: Option<Playback>,
     /// The file the video on screen comes from.
     video_path: Option<PathBuf>,
@@ -299,19 +324,6 @@ impl State {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: PARAMS_SIZE as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         let passthrough = shader::compile(shader::PASSTHROUGH)
             .map_err(|error| anyhow::anyhow!(error.message))
             .and_then(|compiled| {
@@ -323,14 +335,7 @@ impl State {
         let (width, height, pixels) = test_card();
         let texture = create_texture(&device, width, height, wgpu::TextureFormat::Rgba8Unorm);
         write_texture(&queue, &texture, &pixels, width * 4);
-        let bind_group = create_bind_group(
-            &device,
-            &bind_group_layout,
-            &uniform_buffer,
-            &params_buffer,
-            &texture,
-            &sampler,
-        );
+        let passes = vec![create_pass(&device)];
 
         Ok(Self {
             _instance: instance,
@@ -349,13 +354,10 @@ impl State {
             bind_group_layout,
             pipeline_layout,
             sampler,
-            uniform_buffer,
-            params_buffer,
             passthrough,
-            pipeline: None,
-            animated: false,
+            passes,
+            targets: None,
             texture,
-            bind_group,
             playback: None,
             video_path: None,
             paused: false,
@@ -431,7 +433,12 @@ impl State {
 
     /// Whether the picture changes over time without any command arriving.
     fn animates(&self) -> bool {
-        !self.paused && self.animated && !self.bypass && self.pipeline.is_some()
+        !self.paused
+            && !self.bypass
+            && self
+                .passes
+                .iter()
+                .any(|pass| pass.animated && pass.pipeline.is_some())
     }
 
     /// How long to wait for a command before drawing again. `None` waits indefinitely.
@@ -470,39 +477,35 @@ impl State {
                     self.surface.configure(&self.device, &self.config);
                 }
             }
-            Command::Shader {
-                source,
+            Command::Chain {
+                sources,
                 id,
                 restart,
             } => {
-                let result = shader::compile(&source).and_then(|mut compiled| {
-                    let animated = compiled.animated;
-                    let pipeline = create_pipeline(
-                        &self.device,
-                        &self.pipeline_layout,
-                        self.config.format,
-                        std::mem::take(&mut compiled.module),
-                    )
-                    .map_err(|message| CompileError {
-                        message,
-                        line: None,
-                        range: None,
-                    })?;
-                    self.pipeline = Some(pipeline);
-                    self.animated = animated;
-                    self.queue.write_buffer(
-                        &self.params_buffer,
-                        0,
-                        &shader::pack_params(&compiled.params),
-                    );
-                    Ok(compiled.params)
-                });
-                // A shader that fails to compile leaves the last working one on screen.
+                // A pass keeps its place's last working shader while its source has an error.
+                let mut previous = std::mem::take(&mut self.passes).into_iter();
+                let mut results = Vec::with_capacity(sources.len());
+                for source in sources {
+                    let mut pass = previous.next().unwrap_or_else(|| create_pass(&self.device));
+                    let compiled = pass.pipeline.is_some() || pass.error.is_some();
+                    if !compiled || pass.source != source {
+                        self.compile(&mut pass, source);
+                    }
+                    results.push(match &pass.error {
+                        Some(error) => Err(error.clone()),
+                        None => Ok(pass.params.clone()),
+                    });
+                    self.passes.push(pass);
+                }
+                if self.passes.is_empty() {
+                    self.passes.push(create_pass(&self.device));
+                }
+                self.targets = None;
                 if restart {
                     self.time = 0.0;
                     self.frame = 0;
                 }
-                self.events.send(Event::Shader { id, result }).ok();
+                self.events.send(Event::Chain { id, results }).ok();
             }
             Command::Asset(path) => {
                 let result = self.load_asset(path.as_deref());
@@ -510,7 +513,11 @@ impl State {
                     .send(Event::Asset(result.map_err(|error| format!("{error:#}"))))
                     .ok();
             }
-            Command::Params(bytes) => self.queue.write_buffer(&self.params_buffer, 0, &bytes),
+            Command::Params { pass, bytes } => {
+                if let Some(pass) = self.passes.get(pass) {
+                    self.queue.write_buffer(&pass.params_buffer, 0, &bytes);
+                }
+            }
             Command::Paused(paused) => self.paused = paused,
             Command::Bypass(bypass) => self.bypass = bypass,
             Command::Restart => {
@@ -539,10 +546,167 @@ impl State {
         }
     }
 
+    fn compile(&self, pass: &mut Pass, source: String) {
+        let result = shader::compile(&source).and_then(|compiled| {
+            let pipeline = create_pipeline(
+                &self.device,
+                &self.pipeline_layout,
+                self.config.format,
+                compiled.module,
+            )
+            .map_err(|message| CompileError {
+                message,
+                line: None,
+                range: None,
+            })?;
+            Ok((pipeline, compiled.animated, compiled.params))
+        });
+        pass.source = source;
+        match result {
+            Ok((pipeline, animated, params)) => {
+                self.queue
+                    .write_buffer(&pass.params_buffer, 0, &shader::pack_params(&params));
+                pass.pipeline = Some(pipeline);
+                pass.animated = animated;
+                pass.params = params;
+                pass.error = None;
+            }
+            Err(error) => pass.error = Some(error),
+        }
+    }
+
+    /// Makes what the chain needs to draw an output of the given size.
+    fn create_targets(&self, width: u32, height: u32) -> Targets {
+        let textures = match self.passes.len() {
+            0 | 1 => Vec::new(),
+            _ => (0..2)
+                .map(|_| {
+                    self.device.create_texture(&wgpu::TextureDescriptor {
+                        label: None,
+                        size: wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        // The format the shaders' pipelines were built for.
+                        format: self.config.format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                        texture_binding_view_dimension: None,
+                    })
+                })
+                .collect(),
+        };
+        let bind_groups = self
+            .passes
+            .iter()
+            .enumerate()
+            .map(|(index, pass)| {
+                let input = match index {
+                    0 => &self.texture,
+                    _ => &textures[(index - 1) % 2],
+                };
+                create_bind_group(
+                    &self.device,
+                    &self.bind_group_layout,
+                    &pass.uniform_buffer,
+                    &pass.params_buffer,
+                    input,
+                    &self.sampler,
+                )
+            })
+            .collect();
+        Targets {
+            size: (width, height),
+            textures,
+            bind_groups,
+        }
+    }
+
+    /// Draws the asset through the chain into `output`, which `targets` were made for.
+    /// `viewport` is where in the output the picture goes, or all of it.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_chain(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &Targets,
+        output: &wgpu::TextureView,
+        viewport: Option<[f32; 4]>,
+        clear: wgpu::Color,
+        time: f32,
+        delta: f32,
+        frame: u32,
+    ) {
+        let size = [targets.size.0 as f32, targets.size.1 as f32];
+        // Showing the original is the first pass alone, drawing what it reads.
+        let count = if self.bypass { 1 } else { self.passes.len() };
+        for (index, pass) in self.passes.iter().take(count).enumerate() {
+            self.queue.write_buffer(
+                &pass.uniform_buffer,
+                0,
+                bytemuck::bytes_of(&Uniforms {
+                    resolution: size,
+                    // What the pass reads: the asset, or the pass before it.
+                    asset_size: match index {
+                        0 => [self.texture.width() as f32, self.texture.height() as f32],
+                        _ => size,
+                    },
+                    time,
+                    delta,
+                    frame,
+                    _padding: 0,
+                }),
+            );
+
+            let last = index + 1 == count;
+            let between;
+            let view = match last {
+                true => output,
+                false => {
+                    between = targets.textures[index % 2].create_view(&Default::default());
+                    &between
+                }
+            };
+            let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(match last {
+                            true => clear,
+                            false => wgpu::Color::BLACK,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            render.set_pipeline(match &pass.pipeline {
+                Some(pipeline) if !self.bypass => pipeline,
+                _ => &self.passthrough,
+            });
+            render.set_bind_group(0, &targets.bind_groups[index], &[]);
+            if last && let Some([x, y, width, height]) = viewport {
+                render.set_viewport(x, y, width, height, 0.0, 1.0);
+            }
+            render.draw(0..3, 0..1);
+        }
+    }
+
     fn export_frame(&mut self, path: &Path) -> Result<()> {
         let (width, height) = (self.texture.width(), self.texture.height());
         let target = self.create_export_target(width, height);
-        let pixels = self.render_to(&target, self.time as f32, 0.0, self.frame)?;
+        let targets = self.create_targets(width, height);
+        let pixels = self.render_to(&target, &targets, self.time as f32, 0.0, self.frame)?;
         // The preview is opaque whatever alpha the shader returns, and so is the file.
         let rgb = pixels
             .chunks_exact(4)
@@ -567,6 +731,7 @@ impl State {
         // H.264 stores even sides.
         let (width, height) = (self.texture.width() & !1, self.texture.height() & !1);
         let target = self.create_export_target(width, height);
+        let targets = self.create_targets(width, height);
         let mut writer = Writer::create(path, width, height, video.frame_rate)?;
 
         let result = (|| {
@@ -580,8 +745,13 @@ impl State {
                 }
                 let time = frame.time - *start.get_or_insert(frame.time);
                 self.upload(&frame);
-                let mut pixels =
-                    self.render_to(&target, time as f32, (time - previous) as f32, index)?;
+                let mut pixels = self.render_to(
+                    &target,
+                    &targets,
+                    time as f32,
+                    (time - previous) as f32,
+                    index,
+                )?;
                 if self.config.format != wgpu::TextureFormat::Bgra8Unorm {
                     pixels
                         .chunks_exact_mut(4)
@@ -635,28 +805,17 @@ impl State {
         })
     }
 
-    /// Draws the asset through the shader into `target`, and returns its pixels as tightly
+    /// Draws the asset through the chain into `target`, and returns its pixels as tightly
     /// packed rows in the target's format.
     fn render_to(
         &mut self,
         target: &wgpu::Texture,
+        targets: &Targets,
         time: f32,
         delta: f32,
         frame: u32,
     ) -> Result<Vec<u8>> {
         let (width, height) = (target.width(), target.height());
-        self.queue.write_buffer(
-            &self.uniform_buffer,
-            0,
-            bytemuck::bytes_of(&Uniforms {
-                resolution: [width as f32, height as f32],
-                asset_size: [self.texture.width() as f32, self.texture.height() as f32],
-                time,
-                delta,
-                frame,
-                _padding: 0,
-            }),
-        );
         // The preview has to put its own values back.
         self.dirty = true;
 
@@ -670,27 +829,16 @@ impl State {
 
         let view = target.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(self.shown_pipeline());
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
+        self.draw_chain(
+            &mut encoder,
+            targets,
+            &view,
+            None,
+            wgpu::Color::BLACK,
+            time,
+            delta,
+            frame,
+        );
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -718,14 +866,6 @@ impl State {
             pixels.extend_from_slice(&row[..(width * 4) as usize]);
         }
         Ok(pixels)
-    }
-
-    /// The shader that draws the asset, which is the built-in one until a shader compiles.
-    fn shown_pipeline(&self) -> &wgpu::RenderPipeline {
-        match &self.pipeline {
-            Some(pipeline) if !self.bypass => pipeline,
-            _ => &self.passthrough,
-        }
     }
 
     fn load_asset(&mut self, path: Option<&Path>) -> Result<AssetInfo> {
@@ -788,14 +928,7 @@ impl State {
             return;
         }
         self.texture = create_texture(&self.device, width, height, format);
-        self.bind_group = create_bind_group(
-            &self.device,
-            &self.bind_group_layout,
-            &self.uniform_buffer,
-            &self.params_buffer,
-            &self.texture,
-            &self.sampler,
-        );
+        self.targets = None;
     }
 
     fn upload(&mut self, frame: &Frame) {
@@ -889,49 +1022,51 @@ impl State {
         let x = ((surface_width - width) / 2.0).floor();
         let y = ((surface_height - height) / 2.0).floor();
 
-        self.queue.write_buffer(
-            &self.uniform_buffer,
-            0,
-            bytemuck::bytes_of(&Uniforms {
-                resolution: [width, height],
-                asset_size: [asset_width, asset_height],
-                time: self.time as f32,
-                delta,
-                frame: self.frame,
-                _padding: 0,
-            }),
-        );
-
+        // The passes between the first and the last draw at the size the picture is shown.
+        let size = (width as u32, height as u32);
+        let targets = match self.targets.take() {
+            Some(targets) if targets.size == size => targets,
+            _ => self.create_targets(size.0, size.1),
+        };
         let view = target.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(self.background),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(self.shown_pipeline());
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_viewport(x, y, width, height, 0.0, 1.0);
-            pass.draw(0..3, 0..1);
-        }
+        self.draw_chain(
+            &mut encoder,
+            &targets,
+            &view,
+            Some([x, y, width, height]),
+            self.background,
+            self.time as f32,
+            delta,
+            self.frame,
+        );
+        self.targets = Some(targets);
         self.queue.submit([encoder.finish()]);
         self.queue.present(target);
 
         self.frame = self.frame.wrapping_add(1);
         self.dirty = false;
         true
+    }
+}
+
+fn create_pass(device: &wgpu::Device) -> Pass {
+    let buffer = |size: usize| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: size as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    };
+    Pass {
+        source: String::new(),
+        pipeline: None,
+        animated: false,
+        params: Vec::new(),
+        error: None,
+        uniform_buffer: buffer(size_of::<Uniforms>()),
+        params_buffer: buffer(PARAMS_SIZE),
     }
 }
 

@@ -44,6 +44,10 @@ agent, shows up in the app at once.
 - A shader's `// @param` lines become sliders under the code, its `// @color` lines color
   pickers, and its `// @toggle` lines switches. Changing one shows in the picture at once and is written back into the
   file.
+- **Chains** stack shaders, each reading the picture the one before it drew. The **+** beside
+  a shader adds it after the one being edited, and a Chain list appears above the shaders:
+  click a pass to edit it, **↑** moves it earlier, **×** removes it. Clicking a shader in the
+  list below swaps it into the pass being edited. Exports use the whole chain.
 - **Presets** keep named sets of a shader's parameter values. Type a name above the sliders
   and press Save, click a preset to apply it, and Delete removes the one that is applied.
   They live in a `.presets` file beside the shader.
