@@ -61,6 +61,11 @@ agent, shows up in the app at once.
 - **The preview shows what an export holds.** The shaders draw at the asset's own size and
   the finished picture is scaled to fit the window, so pixel-sized effects such as dither
   cells look the same in both. A picture shown smaller than it is is scaled down smoothly.
+- **Zoom and pan.** Scroll or pinch over the preview to zoom in around the pointer, up to 32
+  screen pixels for each pixel of the picture, and drag to move the picture. **1:1** (⌘1)
+  shows each pixel of the picture as one pixel of the screen, and **Fit** (⌘0) shows it
+  whole. From 1:1 up the picture's pixels are drawn as squares, unsmoothed. The status line
+  gives the size as a percentage.
 - **Feedback** shaders call `prev(uv)` to read their own output from the frame before, for
   trails and echoes (see `echo`). What they have built up starts again on Restart. They
   take a step for each frame of the video, or 30 times a second over an image, as an export
@@ -88,6 +93,7 @@ agent, shows up in the app at once.
 | ⌘B | Show the original |
 | ⌘P | Pause or play |
 | ⌘R | Restart the clock and the video |
+| ⌘0 / ⌘1 | Fit the picture in the preview / show it 1:1 |
 | ⌘N | New shader |
 | ⌘O | Open an asset |
 

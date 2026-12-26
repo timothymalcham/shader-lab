@@ -11,8 +11,8 @@ use crate::{
 use anyhow::{Context as _, Result};
 use gpui::{
     App, Context, Entity, ExternalPaths, FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, NativeView, PathPromptOptions, Pixels, Point, Rgba, SharedString, Stateful,
-    Subscription, Task, Window, actions, canvas, div, prelude::*, px,
+    MouseUpEvent, NativeView, PathPromptOptions, PinchEvent, Pixels, Point, Rgba, ScrollEvent,
+    SharedString, Stateful, Subscription, Task, Window, actions, canvas, div, prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
@@ -47,6 +47,8 @@ actions!(
         TogglePause,
         Restart,
         ToggleOriginal,
+        ZoomToFit,
+        ZoomToActualSize,
         ExportFrame,
         ExportVideo,
         Quit
@@ -160,6 +162,11 @@ pub struct Lab {
     asset_info: Option<AssetInfo>,
     asset_error: Option<String>,
     frame_rate: u32,
+    /// How many physical pixels the preview gives each pixel of the picture, and whether that
+    /// is the size at which the picture fits.
+    scale: (f32, bool),
+    /// Where the pointer was when a drag of the picture last moved it.
+    dragged_from: Option<Point<Pixels>>,
     /// Where exported pictures and videos go.
     exports_dir: PathBuf,
     /// How many seconds long the video of an image is.
@@ -303,6 +310,8 @@ impl Lab {
             asset_info: None,
             asset_error: None,
             frame_rate: 0,
+            scale: (1.0, true),
+            dragged_from: None,
             exports_dir: root.join("exports"),
             still_seconds: 5,
             export: Export::Idle,
@@ -397,15 +406,37 @@ impl Lab {
 
     /// Switches a pass off, or on again.
     /// Tells the renderer where the pointer is in the preview, for shaders that follow it.
-    fn point(&self, position: Point<Pixels>, down: bool, window: &Window) {
+    fn point(&mut self, position: Point<Pixels>, down: bool, window: &Window) {
+        // A drag moves the picture, which only goes anywhere when it is zoomed in.
+        if let (true, Some(from)) = (down, self.dragged_from) {
+            let scale = window.scale_factor();
+            self.renderer.send(Command::Pan(
+                f32::from(position.x - from.x) * scale,
+                f32::from(position.y - from.y) * scale,
+            ));
+        }
+        self.dragged_from = down.then_some(position);
+        self.renderer.send(Command::Mouse {
+            position: self.in_preview(position, window),
+            down,
+        });
+    }
+
+    /// A place in the window as physical pixels from the preview's top left corner.
+    fn in_preview(&self, position: Point<Pixels>, window: &Window) -> (f32, f32) {
         let scale = window.scale_factor();
         let origin = self.preview_origin.get();
-        self.renderer.send(Command::Mouse {
-            position: (
-                f32::from(position.x - origin.x) * scale,
-                f32::from(position.y - origin.y) * scale,
-            ),
-            down,
+        (
+            f32::from(position.x - origin.x) * scale,
+            f32::from(position.y - origin.y) * scale,
+        )
+    }
+
+    /// Makes the picture larger or smaller around a place in the window.
+    fn zoom(&self, factor: f32, position: Point<Pixels>, window: &Window) {
+        self.renderer.send(Command::Zoom {
+            factor,
+            at: self.in_preview(position, window),
         });
     }
 
@@ -563,6 +594,7 @@ impl Lab {
                 self.asset_error = Some(error);
             }
             Event::FrameRate(frame_rate) => self.frame_rate = frame_rate,
+            Event::Scale { scale, fits } => self.scale = (scale, fits),
             Event::ExportProgress(progress) => {
                 if let Export::Running {
                     progress: shown, ..
@@ -1370,6 +1402,7 @@ impl Lab {
             (Some(error), _) => error.clone(),
             (None, Some(info)) => {
                 let mut status = format!("{} × {}", info.width, info.height);
+                status.push_str(&format!(" · {:.0}%", self.scale.0 * 100.0));
                 if let Some(frame_rate) = info.video_frame_rate {
                     status.push_str(&format!(" · {frame_rate:.0} fps video"));
                 }
@@ -1482,7 +1515,24 @@ impl Lab {
                                         cx.listener(|this, event: &MouseUpEvent, window, _| {
                                             this.point(event.position, false, window);
                                         }),
-                                    ),
+                                    )
+                                    .on_scroll(cx.listener(
+                                        |this, event: &ScrollEvent, window, _| {
+                                            let delta = event.delta.pixel_delta(px(20.));
+                                            // A notch of a wheel is about a fifth larger.
+                                            let factor = (f32::from(delta.y) * 0.01).exp();
+                                            this.zoom(
+                                                factor.clamp(0.5, 2.0),
+                                                event.position,
+                                                window,
+                                            );
+                                        },
+                                    ))
+                                    .on_pinch(cx.listener(
+                                        |this, event: &PinchEvent, window, _| {
+                                            this.zoom(1.0 + event.delta, event.position, window);
+                                        },
+                                    )),
                             ),
                     )
                     .child(
@@ -1519,6 +1569,26 @@ impl Lab {
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.toggle_original(cx)),
                                     ),
+                            )
+                            .child(
+                                Button::new("zoom-to-fit")
+                                    .label("Fit")
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(self.scale.1)
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.renderer.send(Command::Scale(None));
+                                    })),
+                            )
+                            .child(
+                                Button::new("zoom-to-actual-size")
+                                    .label("1:1")
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(!self.scale.1 && self.scale.0 == 1.0)
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.renderer.send(Command::Scale(Some(1.0)));
+                                    })),
                             )
                             .child(
                                 Button::new("export-frame")
@@ -1925,6 +1995,12 @@ impl Render for Lab {
                 this.renderer.send(Command::Restart);
             }))
             .on_action(cx.listener(|this, _: &ToggleOriginal, _, cx| this.toggle_original(cx)))
+            .on_action(cx.listener(|this, _: &ZoomToFit, _, _| {
+                this.renderer.send(Command::Scale(None));
+            }))
+            .on_action(cx.listener(|this, _: &ZoomToActualSize, _, _| {
+                this.renderer.send(Command::Scale(Some(1.0)));
+            }))
             .on_action(cx.listener(|this, _: &ExportFrame, _, cx| this.export(false, cx)))
             .on_action(cx.listener(|this, _: &ExportVideo, _, cx| this.export(true, cx)))
             .on_action(cx.listener(|this, _: &Quit, _, cx| {

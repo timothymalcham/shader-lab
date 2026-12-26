@@ -65,6 +65,17 @@ pub enum Command {
         position: (f32, f32),
         down: bool,
     },
+    /// Makes the picture in the preview larger or smaller by `factor`, keeping in place what
+    /// is at `at`, in physical pixels from the preview's top left corner.
+    Zoom {
+        factor: f32,
+        at: (f32, f32),
+    },
+    /// Moves the picture in the preview by a distance in physical pixels.
+    Pan(f32, f32),
+    /// Shows the picture at a number of physical pixels for each of its own, or with `None`
+    /// as large as fits the preview.
+    Scale(Option<f32>),
     /// Shows the asset as it is, without the shader.
     Bypass(bool),
     Restart,
@@ -97,6 +108,12 @@ pub enum Event {
     Asset(Result<AssetInfo, String>),
     /// Frames drawn per second, sent when it changes. Zero while nothing is animating.
     FrameRate(u32),
+    /// How large the picture is in the preview, in physical pixels for each of its own, and
+    /// whether that is the size that fits. Sent when it changes.
+    Scale {
+        scale: f32,
+        fits: bool,
+    },
     /// How much of the video being exported is done, from 0 to 1.
     ExportProgress(f32),
     /// The file an export wrote, or `Ok(None)` if it was cancelled.
@@ -198,6 +215,9 @@ struct Uniforms {
     texture_size: [f32; 2],
 }
 
+/// The most physical pixels the preview gives a pixel of the picture.
+const MAX_ZOOM: f32 = 32.0;
+
 /// The frame rate of a video made from an asset that has none.
 const STILL_FRAME_RATE: f32 = 30.0;
 
@@ -271,6 +291,8 @@ struct Targets {
     /// The finished picture, which the preview keeps to show at whatever size it has.
     shown: wgpu::Texture,
     shows: wgpu::BindGroup,
+    /// The same, but showing each pixel of the picture as a square, for looking at closely.
+    shows_pixels: wgpu::BindGroup,
     texture_mips: Vec<Mips>,
     history_mips: Vec<Option<[Mips; 2]>>,
     shown_mips: Mips,
@@ -303,6 +325,8 @@ struct State {
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     sampler: wgpu::Sampler,
+    /// Reads the nearest pixel instead of mixing the ones around a place.
+    pixel_sampler: wgpu::Sampler,
     passthrough: wgpu::RenderPipeline,
     /// The chain, which always has at least one pass.
     passes: Vec<Pass>,
@@ -336,6 +360,13 @@ struct State {
     /// Where the pictures are that shaders name with `// @texture`.
     assets_dir: PathBuf,
     paused: bool,
+    /// How many physical pixels the preview gives each pixel of the picture. `None` is
+    /// however many make the picture fit.
+    zoom: Option<f32>,
+    /// The place on the picture, in the coordinates of `uv`, at the middle of the preview.
+    center: [f32; 2],
+    /// The last [`Event::Scale`] sent.
+    reported_scale: Option<(f32, bool)>,
     /// Where the pointer is over the picture, in the coordinates of `uv`.
     mouse: [f32; 2],
     mouse_down: bool,
@@ -483,6 +514,7 @@ impl State {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        let pixel_sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
         let passthrough = shader::compile(shader::PASSTHROUGH)
             .map_err(|error| anyhow::anyhow!(error.message))
             .and_then(|compiled| {
@@ -546,6 +578,7 @@ impl State {
             bind_group_layout,
             pipeline_layout,
             sampler,
+            pixel_sampler,
             passthrough,
             passes,
             parked: Vec::new(),
@@ -563,6 +596,9 @@ impl State {
             playback: None,
             video_path: None,
             assets_dir,
+            zoom: None,
+            center: [0.5; 2],
+            reported_scale: None,
             paused: false,
             mouse: [0.5; 2],
             mouse_down: false,
@@ -609,6 +645,13 @@ impl State {
                 };
                 for command in first.into_iter().chain(commands.try_iter()) {
                     self.handle(command);
+                }
+                let scale = Some((self.scale(), self.zoom.is_none()));
+                if scale != self.reported_scale {
+                    self.reported_scale = scale;
+                    if let Some((scale, fits)) = scale {
+                        self.events.send(Event::Scale { scale, fits }).ok();
+                    }
                 }
 
                 let now = Instant::now();
@@ -717,22 +760,70 @@ impl State {
         }
     }
 
+    /// The size of the preview and of the picture, in physical pixels and in its own.
+    fn sizes(&self) -> ([f32; 2], [f32; 2]) {
+        (
+            [
+                (self.config.width as f32).max(1.0),
+                (self.config.height as f32).max(1.0),
+            ],
+            [self.texture.width() as f32, self.texture.height() as f32],
+        )
+    }
+
+    /// How many physical pixels each pixel of the picture gets when the picture fits.
+    fn fitting_scale(&self) -> f32 {
+        let (surface, asset) = self.sizes();
+        (surface[0] / asset[0]).min(surface[1] / asset[1])
+    }
+
+    /// How many physical pixels each pixel of the picture gets in the preview.
+    fn scale(&self) -> f32 {
+        self.zoom.unwrap_or_else(|| self.fitting_scale())
+    }
+
     /// Where the picture is in the preview, in physical pixels: x, y, width and height. The
-    /// picture keeps its shape, centered.
+    /// picture keeps its shape, and is centered unless it is zoomed in and moved.
     fn picture_rect(&self) -> [f32; 4] {
-        let (surface_width, surface_height) = (self.config.width as f32, self.config.height as f32);
-        let (asset_width, asset_height) =
-            (self.texture.width() as f32, self.texture.height() as f32);
-        let scale = (surface_width / asset_width).min(surface_height / asset_height);
-        let width = (asset_width * scale)
-            .round()
-            .clamp(1.0, surface_width.max(1.0));
-        let height = (asset_height * scale)
-            .round()
-            .clamp(1.0, surface_height.max(1.0));
-        let x = ((surface_width - width) / 2.0).floor();
-        let y = ((surface_height - height) / 2.0).floor();
-        [x, y, width, height]
+        let (surface, asset) = self.sizes();
+        let scale = self.scale();
+        let mut rect = [0.0; 4];
+        for axis in 0..2 {
+            let mut length = (asset[axis] * scale).round().max(1.0);
+            if self.zoom.is_none() {
+                length = length.min(surface[axis]);
+            }
+            // Whole pixels, so that at 1:1 each pixel of the picture is one of the screen.
+            rect[axis] = (surface[axis] / 2.0 - self.center[axis] * length).round();
+            rect[axis + 2] = length;
+        }
+        rect
+    }
+
+    /// Shows the picture at a scale, with the place on it that is at `from` in the preview
+    /// moved to `at`, though no further aside than leaves the preview full.
+    fn place(&mut self, scale: Option<f32>, from: (f32, f32), at: (f32, f32)) {
+        let (surface, asset) = self.sizes();
+        let [x, y, width, height] = self.picture_rect();
+        let held = [(from.0 - x) / width, (from.1 - y) / height];
+        let at = [at.0, at.1];
+
+        let fitting = self.fitting_scale();
+        self.zoom = scale
+            .map(|scale| scale.clamp(fitting.min(1.0), MAX_ZOOM.max(fitting)))
+            // Zoomed out as far as it goes, a picture larger than the preview fits it again.
+            .filter(|&scale| scale > fitting || fitting > 1.0);
+        let scale = self.scale();
+        for axis in 0..2 {
+            let length = (asset[axis] * scale).round().max(1.0);
+            self.center[axis] = if self.zoom.is_none() || length <= surface[axis] {
+                0.5
+            } else {
+                let center = (surface[axis] / 2.0 - at[axis]) / length + held[axis];
+                let edge = surface[axis] / 2.0 / length;
+                center.clamp(edge, 1.0 - edge)
+            };
+        }
     }
 
     /// A place in the preview as a place on the picture, in the coordinates of `uv`. A place
@@ -749,6 +840,26 @@ impl State {
         // A new size only moves the picture that is already drawn.
         match command {
             Command::Resize(..) => self.unpresented = true,
+            // Nor does a new view of it draw it again.
+            Command::Zoom { factor, at } => {
+                self.place(Some(self.scale() * factor), at, at);
+                self.unpresented = true;
+                return;
+            }
+            Command::Pan(x, y) => {
+                let (surface, _) = self.sizes();
+                let middle = (surface[0] / 2.0, surface[1] / 2.0);
+                self.place(self.zoom, middle, (middle.0 + x, middle.1 + y));
+                self.unpresented = true;
+                return;
+            }
+            Command::Scale(scale) => {
+                let (surface, _) = self.sizes();
+                let middle = (surface[0] / 2.0, surface[1] / 2.0);
+                self.place(scale, middle, middle);
+                self.unpresented = true;
+                return;
+            }
             // The pointer only matters to a shader that reads it.
             Command::Mouse { position, down } => {
                 let mouse = self.over_picture(position);
@@ -872,7 +983,10 @@ impl State {
                 }
             }
             Command::Paused(paused) => self.paused = paused,
-            Command::Mouse { .. } => {}
+            Command::Mouse { .. }
+            | Command::Zoom { .. }
+            | Command::Pan(..)
+            | Command::Scale(..) => {}
             Command::Bypass(bypass) => self.bypass = bypass,
             Command::Restart => {
                 self.time = 0.0;
@@ -1066,6 +1180,16 @@ impl State {
             &self.blank,
             &self.sampler,
         );
+        let shows_pixels = create_bind_group(
+            &self.device,
+            &self.bind_group_layout,
+            &self.show_uniform_buffer,
+            &self.passes[0].params_buffer,
+            &shown,
+            &self.blank,
+            &self.blank,
+            &self.pixel_sampler,
+        );
         let texture_mips = textures
             .iter()
             .map(|texture| self.create_mips(texture))
@@ -1092,6 +1216,7 @@ impl State {
             copies,
             shown,
             shows,
+            shows_pixels,
             drawn: false,
         }
     }
@@ -1551,6 +1676,9 @@ impl State {
         self.texture_mips = self.create_mips(&self.texture);
         self.texture_mipped.set(false);
         self.targets = None;
+        // A picture of another size is seen whole first.
+        self.zoom = None;
+        self.center = [0.5; 2];
     }
 
     fn upload(&mut self, frame: &Frame) {
@@ -1738,6 +1866,10 @@ impl State {
         // The picture keeps its shape, centered in the preview.
         let (asset_width, asset_height) = (size.0 as f32, size.1 as f32);
         let [x, y, width, height] = self.picture_rect();
+        // Only the part of it that is in the preview is drawn, however far it is zoomed in.
+        let (left, top) = (x.max(0.0), y.max(0.0));
+        let right = (x + width).min(self.config.width as f32).max(left + 1.0);
+        let bottom = (y + height).min(self.config.height as f32).max(top + 1.0);
         // A picture shown smaller than it is reads its smaller copies.
         // Only the copies near the size it is shown at are read, so only those are made.
         let needed =
@@ -1760,8 +1892,8 @@ impl State {
                 delta: 0.0,
                 frame: 0,
                 mouse_down: 0.0,
-                mouse: [0.5; 2],
-                texture_size: [1.0; 2],
+                mouse: [(left - x) / width, (top - y) / height],
+                texture_size: [(right - left) / width, (bottom - top) / height],
             }),
         );
         {
@@ -1783,8 +1915,13 @@ impl State {
                 multiview_mask: None,
             });
             render.set_pipeline(&self.show);
-            render.set_bind_group(0, &targets.shows, &[]);
-            render.set_viewport(x, y, width, height, 0.0, 1.0);
+            // Zoomed in, the picture's own pixels are what there is to see.
+            let shows = match self.zoom {
+                Some(zoom) if zoom >= 1.0 => &targets.shows_pixels,
+                _ => &targets.shows,
+            };
+            render.set_bind_group(0, shows, &[]);
+            render.set_viewport(left, top, right - left, bottom - top, 0.0, 1.0);
             render.draw(0..3, 0..1);
         }
         self.targets = Some(targets);

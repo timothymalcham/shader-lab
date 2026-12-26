@@ -6,9 +6,11 @@ pub const PRELUDE: &str = include_str!("prelude.wgsl");
 pub const PASSTHROUGH: &str = "fn shade(uv: vec2f) -> vec4f { return src(uv); }";
 
 /// What puts the finished picture on screen: it reads the smaller copies of the picture when
-/// the picture is shown smaller than it is, which keeps fine detail from shimmering.
-pub const SHOW: &str =
-    "fn shade(uv: vec2f) -> vec4f { return textureSample(src_tex, src_smp, uv); }";
+/// the picture is shown smaller than it is, which keeps fine detail from shimmering. It draws
+/// the part of the picture that is in view, which starts at `u.mouse` and is `u.tex_size` of
+/// the whole: this shader has no pointer and no second picture to need those for.
+pub const SHOW: &str = "fn shade(uv: vec2f) -> vec4f { \
+     return textureSample(src_tex, src_smp, u.mouse + uv * u.tex_size); }";
 
 pub const TEMPLATE: &str = "\
 // The asset at this pixel, unchanged. See shaders/README.md for what's available.

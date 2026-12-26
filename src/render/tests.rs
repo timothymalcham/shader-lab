@@ -380,3 +380,50 @@ fn a_missing_texture_is_an_error_on_its_line() {
     assert!(result(&events).is_ok());
     assert!(state.passes[0].second.is_none());
 }
+
+/// Zooming keeps in place what is under the pointer, a drag moves the picture no further
+/// than its edge, and neither draws the shaders again.
+#[test]
+fn the_picture_is_zoomed_and_moved_in_the_preview() {
+    let (mut state, _events) = headless();
+    state.handle(Command::Asset(Some(
+        root().join("tests/fixtures/picture.png"),
+    )));
+    // The picture is 480 by 300, so it fits a preview of 240 by 200 at half its size.
+    state.handle(Command::Resize(240, 200));
+    assert_eq!(state.picture_rect(), [0.0, 25.0, 240.0, 150.0]);
+    assert_eq!((state.scale(), state.zoom), (0.5, None));
+    state.dirty = false;
+
+    state.handle(Command::Scale(Some(1.0)));
+    assert_eq!(state.picture_rect(), [-120.0, -50.0, 480.0, 300.0]);
+    state.handle(Command::Pan(-1000.0, 20.0));
+    assert_eq!(state.picture_rect(), [-240.0, -30.0, 480.0, 300.0]);
+
+    // The corner of the preview shows the same place on the picture before and after.
+    let before = state.over_picture((0.0, 0.0));
+    state.handle(Command::Zoom {
+        factor: 2.0,
+        at: (0.0, 0.0),
+    });
+    assert_eq!(state.picture_rect(), [-480.0, -60.0, 960.0, 600.0]);
+    assert_eq!(state.over_picture((0.0, 0.0)), before);
+    assert_eq!(state.mouse, [0.5; 2]);
+
+    state.handle(Command::Zoom {
+        factor: 1000.0,
+        at: (120.0, 100.0),
+    });
+    assert_eq!(state.scale(), MAX_ZOOM);
+    assert!(!state.dirty);
+
+    // Zoomed out as far as it goes, the picture fits again, in the middle.
+    state.handle(Command::Zoom {
+        factor: 0.0001,
+        at: (0.0, 0.0),
+    });
+    assert_eq!(state.zoom, None);
+    assert_eq!(state.picture_rect(), [0.0, 25.0, 240.0, 150.0]);
+    state.handle(Command::Pan(50.0, 50.0));
+    assert_eq!(state.picture_rect(), [0.0, 25.0, 240.0, 150.0]);
+}
