@@ -195,6 +195,7 @@ impl Lab {
                     f64::from(background.g),
                     f64::from(background.b),
                 ],
+                library.assets_dir.clone(),
             )?
         };
 

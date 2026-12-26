@@ -120,7 +120,8 @@ pub struct Renderer {
 impl Renderer {
     /// Starts drawing into `view`, an `NSView` that outlives the returned handle's thread.
     ///
-    /// Must be called on the main thread. `background` is the color around the asset.
+    /// Must be called on the main thread. `background` is the color around the asset, and
+    /// `assets_dir` the folder of the pictures that shaders name with `// @texture`.
     ///
     /// # Safety
     ///
@@ -128,6 +129,7 @@ impl Renderer {
     pub unsafe fn new(
         view: NonNull<c_void>,
         background: [f64; 3],
+        assets_dir: PathBuf,
     ) -> Result<(Self, flume::Receiver<Event>)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         // SAFETY: The caller keeps the view alive.
@@ -150,7 +152,14 @@ impl Renderer {
         std::thread::Builder::new()
             .name("preview".into())
             .spawn(move || {
-                match State::new(instance, Some(surface), background, events.clone(), cancel) {
+                match State::new(
+                    instance,
+                    Some(surface),
+                    background,
+                    events.clone(),
+                    cancel,
+                    assets_dir,
+                ) {
                     Ok(mut state) => state.run(command_receiver),
                     Err(error) => {
                         events.send(Event::Asset(Err(format!("{error:#}")))).ok();
@@ -186,6 +195,7 @@ struct Uniforms {
     frame: u32,
     mouse_down: f32,
     mouse: [f32; 2],
+    texture_size: [f32; 2],
 }
 
 /// The frame rate of a video made from an asset that has none.
@@ -213,6 +223,15 @@ fn level_view(texture: &wgpu::Texture, level: u32) -> wgpu::TextureView {
     })
 }
 
+/// A picture a shader names with `// @texture`.
+#[derive(Clone)]
+struct Second {
+    path: PathBuf,
+    /// When the file was last written, to tell when it has to be read again.
+    modified: Option<std::time::SystemTime>,
+    texture: wgpu::Texture,
+}
+
 /// One shader of the chain.
 struct Pass {
     source: String,
@@ -226,6 +245,8 @@ struct Pass {
     blurs: bool,
     /// Whether the shader reads where the pointer is.
     pointed: bool,
+    /// The picture the shader reads beside what it is drawn over.
+    second: Option<Second>,
     params: Vec<Param>,
     /// Why the source as it is now does not compile.
     error: Option<CompileError>,
@@ -312,6 +333,8 @@ struct State {
     /// The file the video on screen comes from.
     video_path: Option<PathBuf>,
 
+    /// Where the pictures are that shaders name with `// @texture`.
+    assets_dir: PathBuf,
     paused: bool,
     /// Where the pointer is over the picture, in the coordinates of `uv`.
     mouse: [f32; 2],
@@ -341,6 +364,7 @@ impl State {
         background: [f64; 3],
         events: flume::Sender<Event>,
         cancel_export: Arc<AtomicBool>,
+        assets_dir: PathBuf,
     ) -> Result<Self> {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             // Shaders are small work for either GPU, and the integrated one draws less power.
@@ -418,6 +442,16 @@ impl State {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -528,6 +562,7 @@ impl State {
             blank,
             playback: None,
             video_path: None,
+            assets_dir,
             paused: false,
             mouse: [0.5; 2],
             mouse_down: false,
@@ -749,9 +784,21 @@ impl State {
                 restart,
             } => {
                 // A pass keeps its place's last working shader while its source has an error.
-                let feedback =
-                    |passes: &[Pass]| passes.iter().map(|pass| pass.feedback).collect::<Vec<_>>();
-                let shape = feedback(&self.passes);
+                // What the passes are tied to when they are drawn: their own earlier frames,
+                // and the pictures they name.
+                let shape_of = |passes: &[Pass]| {
+                    passes
+                        .iter()
+                        .map(|pass| {
+                            let second = pass.second.as_ref();
+                            (
+                                pass.feedback,
+                                second.map(|second| (second.path.clone(), second.modified)),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let shape = shape_of(&self.passes);
                 let mut drawn = std::mem::take(&mut self.passes).into_iter();
                 let mut parked = std::mem::take(&mut self.parked).into_iter();
                 let mut previous =
@@ -802,7 +849,7 @@ impl State {
                     self.passes.push(create_pass(&self.device));
                 }
                 // What the shaders have drawn so far outlives an edit to them.
-                if restart || feedback(&self.passes) != shape {
+                if restart || shape_of(&self.passes) != shape {
                     self.targets = None;
                 }
                 if restart {
@@ -856,6 +903,10 @@ impl State {
 
     fn compile(&self, pass: &mut Pass, source: String) {
         let result = shader::compile(&source).and_then(|compiled| {
+            let second = match &compiled.texture {
+                Some(name) => Some(self.load_second(pass.second.as_ref(), name)?),
+                None => None,
+            };
             let pipeline = create_pipeline(
                 &self.device,
                 &self.pipeline_layout,
@@ -873,22 +924,58 @@ impl State {
                 compiled.feedback,
                 compiled.blurs,
                 compiled.pointed,
+                second,
                 compiled.params,
             ))
         });
         pass.source = source;
         match result {
-            Ok((pipeline, animated, feedback, blurs, pointed, params)) => {
+            Ok((pipeline, animated, feedback, blurs, pointed, second, params)) => {
                 pass.pipeline = Some(pipeline);
                 pass.animated = animated;
                 pass.feedback = feedback;
                 pass.blurs = blurs;
                 pass.pointed = pointed;
+                pass.second = second;
                 pass.params = params;
                 pass.error = None;
             }
             Err(error) => pass.error = Some(error),
         }
+    }
+
+    /// Reads the picture a shader names, unless `loaded` is that picture as the file is now.
+    fn load_second(
+        &self,
+        loaded: Option<&Second>,
+        name: &shader::TextureName,
+    ) -> Result<Second, CompileError> {
+        let path = self.assets_dir.join(&name.name);
+        let modified = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        if let Some(loaded) = loaded
+            && (&loaded.path, loaded.modified) == (&path, modified)
+        {
+            return Ok(loaded.clone());
+        }
+        let limit = self.device.limits().max_texture_dimension_2d;
+        let image = decode_image(&path, limit).map_err(|error| CompileError {
+            message: format!(
+                "error: the texture assets/{} cannot be read: {error:#}",
+                name.name
+            ),
+            line: Some(name.line),
+            range: Some(name.range.clone()),
+        })?;
+        let (width, height) = image.dimensions();
+        let texture = create_texture(&self.device, width, height, wgpu::TextureFormat::Rgba8Unorm);
+        write_texture(&self.queue, &texture, &image, width * 4);
+        Ok(Second {
+            path,
+            modified,
+            texture,
+        })
     }
 
     /// Makes what the chain needs to draw an output of the given size.
@@ -945,6 +1032,10 @@ impl State {
                             Some(history) => &history[1 - turn],
                             None => &self.blank,
                         },
+                        match &pass.second {
+                            Some(second) => &second.texture,
+                            None => &self.blank,
+                        },
                         &self.sampler,
                     )
                 })
@@ -960,6 +1051,7 @@ impl State {
                 &self.passes[last].params_buffer,
                 &history[turn],
                 &self.blank,
+                &self.blank,
                 &self.sampler,
             ))
         });
@@ -970,6 +1062,7 @@ impl State {
             &self.show_uniform_buffer,
             &self.passes[0].params_buffer,
             &shown,
+            &self.blank,
             &self.blank,
             &self.sampler,
         );
@@ -1013,6 +1106,7 @@ impl State {
                         &self.show_uniform_buffer,
                         &self.mip_params_buffer,
                         &level_view(texture, level - 1),
+                        &self.blank.create_view(&Default::default()),
                         &self.blank.create_view(&Default::default()),
                         &self.sampler,
                     );
@@ -1137,6 +1231,12 @@ impl State {
                     frame,
                     mouse_down: f32::from(self.mouse_down),
                     mouse: self.mouse,
+                    texture_size: pass.second.as_ref().map_or([1.0; 2], |second| {
+                        [
+                            second.texture.width() as f32,
+                            second.texture.height() as f32,
+                        ]
+                    }),
                 }),
             );
 
@@ -1661,6 +1761,7 @@ impl State {
                 frame: 0,
                 mouse_down: 0.0,
                 mouse: [0.5; 2],
+                texture_size: [1.0; 2],
             }),
         );
         {
@@ -1708,6 +1809,7 @@ fn create_pass(device: &wgpu::Device) -> Pass {
         pipeline: None,
         animated: false,
         pointed: false,
+        second: None,
         feedback: false,
         blurs: false,
         params: Vec::new(),
@@ -1800,6 +1902,7 @@ fn create_bind_group(
     params: &wgpu::Buffer,
     texture: &wgpu::Texture,
     previous: &wgpu::Texture,
+    second: &wgpu::Texture,
     sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     create_bind_group_of_views(
@@ -1809,6 +1912,7 @@ fn create_bind_group(
         params,
         &texture.create_view(&Default::default()),
         &previous.create_view(&Default::default()),
+        &second.create_view(&Default::default()),
         sampler,
     )
 }
@@ -1820,6 +1924,7 @@ fn create_bind_group_of_views(
     params: &wgpu::Buffer,
     texture: &wgpu::TextureView,
     previous: &wgpu::TextureView,
+    second: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1845,6 +1950,10 @@ fn create_bind_group_of_views(
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: wgpu::BindingResource::TextureView(previous),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(second),
             },
         ],
     })

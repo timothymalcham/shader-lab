@@ -170,6 +170,20 @@ pub struct Compiled {
     pub blurs: bool,
     /// Whether the shader reads where the pointer is, so has to be drawn again when it moves.
     pub pointed: bool,
+    /// The second picture the shader reads, with `tex`.
+    pub texture: Option<TextureName>,
+}
+
+/// A shader's `// @texture` line: a picture in `assets/` for the shader to read beside the
+/// asset it is drawn over.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextureName {
+    /// The picture's path in `assets/`.
+    pub name: String,
+    /// 1-based line of the declaration in the shader file.
+    pub line: u32,
+    /// Byte range of the declaration in the shader file.
+    pub range: std::ops::Range<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -183,6 +197,7 @@ pub struct CompileError {
 
 pub fn compile(source: &str) -> Result<Compiled, CompileError> {
     let params = parse_params(source)?;
+    let texture = parse_texture(source)?;
     // The prelude goes after the file so that line numbers in errors are the file's own.
     let full = format!("{source}\n{PRELUDE}\n{}", params_declaration(&params));
     let error = |message: String, location: Option<naga::SourceLocation>| {
@@ -223,7 +238,50 @@ pub fn compile(source: &str) -> Result<Compiled, CompileError> {
         feedback: calls(source, "prev"),
         blurs: calls(source, "src_blur"),
         pointed: code_lines(source).any(|line| line.contains("u.mouse")),
+        texture,
     })
+}
+
+/// Reads the `// @texture` line of a shader, if it has one.
+pub fn parse_texture(source: &str) -> Result<Option<TextureName>, CompileError> {
+    let mut texture = None;
+    let mut offset = 0;
+    for (index, line) in source.split_inclusive('\n').enumerate() {
+        let line_start = offset;
+        offset += line.len();
+        let Some(name) = line
+            .trim_start()
+            .strip_prefix("//")
+            .and_then(|comment| comment.trim_start().strip_prefix("@texture"))
+        else {
+            continue;
+        };
+        let (line, range) = (
+            index as u32 + 1,
+            line_start..line_start + line.trim_end().len(),
+        );
+        let error = |message: &str| CompileError {
+            message: format!(
+                "error: {message}\n\nA texture is declared as:\n\n    \
+                 // @texture textures/noise.png\n\nwith the path of a picture in assets/."
+            ),
+            line: Some(line),
+            range: Some(range.clone()),
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(error("the texture line names no picture"));
+        }
+        if texture.is_some() {
+            return Err(error("a shader reads one texture, and this is a second"));
+        }
+        texture = Some(TextureName {
+            name: name.to_string(),
+            line,
+            range: range.clone(),
+        });
+    }
+    Ok(texture)
 }
 
 /// Reads the `// @param`, `// @color` and `// @toggle` lines of a shader.
@@ -522,6 +580,26 @@ mod tests {
                       fn shade(uv: vec2f) -> vec4f { return my_prev(uv); }";
         let compiled = compile(source).unwrap();
         assert!(!compiled.feedback && !compiled.animated);
+    }
+
+    #[test]
+    fn a_texture_line_names_a_picture() {
+        let source = "// Grade.\n// @texture textures/teal orange.png\n\
+                      fn shade(uv: vec2f) -> vec4f { return tex(uv) + tex_px(vec2i(0)); }";
+        let texture = compile(source).unwrap().texture.unwrap();
+        assert_eq!(texture.name, "textures/teal orange.png");
+        assert_eq!(texture.line, 2);
+        assert_eq!(
+            &source[texture.range],
+            "// @texture textures/teal orange.png"
+        );
+        assert_eq!(compile(PASSTHROUGH).unwrap().texture, None);
+
+        let twice = "// @texture a.png\n// @texture b.png\n\
+                     fn shade(uv: vec2f) -> vec4f { return tex(uv); }";
+        assert_eq!(compile(twice).err().unwrap().line, Some(2));
+        let unnamed = "// @texture\nfn shade(uv: vec2f) -> vec4f { return tex(uv); }";
+        assert_eq!(compile(unnamed).err().unwrap().line, Some(1));
     }
 
     #[test]

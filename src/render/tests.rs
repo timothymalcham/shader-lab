@@ -41,6 +41,7 @@ fn headless() -> (State, flume::Receiver<Event>) {
         [0.0; 3],
         events,
         Arc::new(AtomicBool::new(false)),
+        root().join("assets"),
     )
     .expect("no GPU to draw with");
     (state, received)
@@ -328,4 +329,54 @@ fn the_pointer_is_placed_on_the_picture() {
         down: false,
     });
     assert!(!state.dirty);
+}
+
+/// A texture line that names no picture in `assets/` is an error on that line, and the
+/// shader goes on drawing as it last compiled.
+#[test]
+fn a_missing_texture_is_an_error_on_its_line() {
+    let (mut state, events) = headless();
+    let chain = |source: &str| Command::Chain {
+        passes: vec![PassSource {
+            source: source.to_string(),
+            values: Vec::new(),
+            off: false,
+        }],
+        id: 0,
+        restart: false,
+    };
+    let result = |events: &flume::Receiver<Event>| {
+        events
+            .try_iter()
+            .find_map(|event| match event {
+                Event::Chain { mut results, .. } => results.pop(),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let shade = "fn shade(uv: vec2f) -> vec4f { return tex(uv); }";
+
+    state.handle(chain(&format!("// @texture textures/noise.png\n{shade}")));
+    assert!(result(&events).is_ok());
+    let loaded = state.passes[0].second.as_ref().unwrap();
+    assert_eq!(
+        (loaded.texture.width(), loaded.texture.height()),
+        (256, 256)
+    );
+
+    state.handle(chain(&format!(
+        "// Gone.\n// @texture textures/gone.png\n{shade}"
+    )));
+    let error = result(&events).err().unwrap();
+    assert_eq!(error.line, Some(2));
+    assert!(
+        error.message.contains("assets/textures/gone.png"),
+        "{}",
+        error.message
+    );
+    assert!(state.passes[0].second.is_some());
+
+    state.handle(chain(shade));
+    assert!(result(&events).is_ok());
+    assert!(state.passes[0].second.is_none());
 }

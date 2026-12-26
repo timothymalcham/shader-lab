@@ -16,6 +16,8 @@ struct Uniforms {
     // Where the pointer is over the picture, in the same coordinates as `uv`. It stays where
     // the pointer left the preview, and starts in the middle.
     mouse: vec2f,
+    // Size in pixels of the picture named by the shader's `// @texture` line, or 1 by 1.
+    tex_size: vec2f,
 }
 
 // Binding 3 is `params`, generated from the shader's `// @param`, `// @color` and `// @toggle` lines.
@@ -23,6 +25,7 @@ struct Uniforms {
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var src_smp: sampler;
 @group(0) @binding(4) var prev_tex: texture_2d<f32>;
+@group(0) @binding(5) var tex_tex: texture_2d<f32>;
 
 // The asset at `uv` (0,0 = top left, 1,1 = bottom right), bilinear, clamped at the edges.
 fn src(uv: vec2f) -> vec4f {
@@ -39,6 +42,18 @@ fn src_blur(uv: vec2f, pixels: f32) -> vec4f {
 fn src_px(px: vec2i) -> vec4f {
     let size = vec2i(textureDimensions(src_tex));
     return textureLoad(src_tex, clamp(px, vec2i(0), size - vec2i(1)), 0);
+}
+
+// The picture named by the shader's `// @texture` line at `uv`, bilinear, clamped at the
+// edges. All zeros, alpha included, in a shader without that line.
+fn tex(uv: vec2f) -> vec4f {
+    return textureSampleLevel(tex_tex, src_smp, uv, 0.0);
+}
+
+// That picture's texel at integer pixel coordinates, unfiltered.
+fn tex_px(px: vec2i) -> vec4f {
+    let size = vec2i(textureDimensions(tex_tex));
+    return textureLoad(tex_tex, clamp(px, vec2i(0), size - vec2i(1)), 0);
 }
 
 // What this shader drew at `uv` in the frame before. All zeros, alpha included, until it has

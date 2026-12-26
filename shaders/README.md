@@ -138,6 +138,30 @@ fn shade(uv: vec2f) -> vec4f {
 - In a chain, each shader has its own history: `prev` is that shader's output, not the
   chain's.
 
+## A second picture
+
+A shader can read one more picture beside the asset it is drawn over: a lookup table, noise,
+a mask, or another asset to blend in. A comment line names it, by its path in `assets/`:
+
+```wgsl
+// @texture textures/noise.png
+
+fn shade(uv: vec2f) -> vec4f {
+    return vec4f(src(uv).rgb + (tex(uv).rgb - 0.5) * 0.2, 1.0);
+}
+```
+
+- `tex(uv)` stretches the picture over the whole of `uv`. To repeat it at its own size
+  instead, read it with `tex_px` and wrap the coordinates with `%` (see `grain`).
+- `assets/textures/` holds pictures made for this: `noise.png`, 256 pixels square with
+  different noise in each channel, and `teal-orange.png`, a color lookup table (see `lut`
+  for how a table is read and how to make another).
+- Any image in `assets/` can be named, and changing the name swaps the picture (see `blend`).
+  A video cannot.
+- The picture is read when the shader is compiled. After changing the picture's file, edit
+  the shader, or select another and come back.
+- A line that names no picture is an error on that line. A shader has at most one.
+
 ## What a shader can use
 
 Everything below comes from [`src/prelude.wgsl`](../src/prelude.wgsl), which is appended to
@@ -149,12 +173,15 @@ every shader. Don't declare bindings, uniforms, or `@vertex` / `@fragment` entry
 | `src_blur(uv: vec2f, pixels: f32) -> vec4f` | The asset at `uv`, blurred to about `pixels` of its own pixels across. |
 | `src_px(px: vec2i) -> vec4f` | The asset's texel at integer pixel coordinates, unfiltered. |
 | `prev(uv: vec2f) -> vec4f` | What this shader drew at `uv` in the frame before, see Feedback. |
+| `tex(uv: vec2f) -> vec4f` | The shader's second picture at `uv`, bilinear, clamped at the edges, see A second picture. |
+| `tex_px(px: vec2i) -> vec4f` | The second picture's texel at integer pixel coordinates, unfiltered. |
 | `u.resolution: vec2f` | Size in pixels of the picture being drawn, which is the asset's size, in the preview as in an export. |
 | `u.asset_size: vec2f` | Size in pixels of what `src` reads: the image or video frame, or in a chain the picture from the shader before. |
 | `u.time: f32` | Seconds since the shader was selected. Stops while paused. |
 | `u.delta: f32` | Seconds since the previous frame. |
 | `u.frame: u32` | Frames drawn since the shader was selected. |
 | `u.mouse: vec2f` | Where the pointer is over the picture in the preview, in the coordinates of `uv`. It stays where the pointer left, and starts at the middle. |
+| `u.tex_size: vec2f` | Size in pixels of the second picture, or 1 by 1 without one. |
 | `u.mouse_down: f32` | 1 while the mouse button is held down over the preview, otherwise 0. |
 | `params.<name>` | An `f32` declared with `// @param` or `// @toggle`, or a `vec3f` declared with `// @color`, see above. |
 | `luma(c: vec3f) -> f32` | Brightness of a color. |
