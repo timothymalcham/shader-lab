@@ -1,0 +1,38 @@
+src/prelude.wgsl
+  s_490e4a64191cd7::t_3cdc1e4ffdc037 20,33-36
+  s_490e4a64191cd7::t_660cd1cbf5a006 37-38
+src/shader.rs
+  s_490e4a64191cd7::t_3cdc1e4ffdc037 149-150,199-201,345-353,490-498
+  s_490e4a64191cd7::t_11cc977989ef69 499-500
+shaders/echo.wgsl
+  s_490e4a64191cd7::t_5602a0af498872 16
+  s_490e4a64191cd7::t_19d9cf6c97b525 3,22,25
+  s_490e4a64191cd7::t_6bb00f6e6e3572 1-2,4-5,7-15,17-18,26
+  s_490e4a64191cd7::t_c6d7654981f8c7 19-21,23-24
+  s_490e4a64191cd7::t_7ceed08b0dfff2 6
+README.md
+  s_490e4a64191cd7::t_6bb00f6e6e3572 51-54
+src/render.rs
+  s_490e4a64191cd7::t_6bb00f6e6e3572 509-510,592-597
+  s_490e4a64191cd7::t_3cdc1e4ffdc037 172-173,181,184,186-194,225-226,316-325,359,383,511,529-532,555,601,606,616-634,637,639,642-685,689-690,692,702,711,714-745,765,768-783,785-787,792-802,804-808,833,849,912,1126,1134,1165,1253,1278-1282
+  s_490e4a64191cd7::t_a06457cdc2de3c 1283
+shaders/README.md
+  s_490e4a64191cd7::t_c6d7654981f8c7 108
+  s_490e4a64191cd7::t_6bb00f6e6e3572 94-107,109-114,124,141-142,145-146
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b75684584ba8d827b2c5f2825529bcfe9b447d13",
+  "prompts": {},
+  "sessions": {
+    "s_490e4a64191cd7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8800f54f-5cd4-47f7-9b87-5fb7f45a4559",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
