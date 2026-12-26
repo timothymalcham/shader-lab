@@ -1,0 +1,4 @@
+[bloom]
+threshold = 0.18
+strength = 0.9
+size = 24

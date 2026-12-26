@@ -102,6 +102,7 @@ agent, shows up in the app at once.
 | `src/main.rs` | Starts the app, binds keys, opens the window. |
 | `src/lab.rs` | The window: lists, editor, preview, and what ties them together. |
 | `src/render.rs` | The preview thread: wgpu, asset loading, the draw loop, export. |
+| `src/render/tests.rs` | Draws the cases in `tests/renders/` without a window and compares them with their saved pictures. |
 | `src/shader.rs` | Compiles a shader file with naga and reports errors by line. |
 | `src/prelude.wgsl` | The WGSL appended to every shader. |
 | `src/presets.rs` | The `.presets` file format. |

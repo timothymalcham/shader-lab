@@ -1,0 +1,12 @@
+[ripple]
+strength = 0.004
+scale = 1
+speed = 1
+
+[chromatic-aberration]
+strength = 0.05
+
+[ripple]
+strength = 0.004
+scale = 1
+speed = 1

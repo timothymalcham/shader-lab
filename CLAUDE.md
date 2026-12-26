@@ -10,6 +10,11 @@ Most work here is adding or changing a file in `shaders/`. Read
 which compiles every shader in the folder and prints errors with line numbers. If the app is
 running, it picks up the file as soon as it is written.
 
+`cargo test` also draws every shader and holds the result against a saved picture in
+`tests/renders/`. It fails for a new shader, and for one whose code now draws something else.
+When that is what you meant, run `UPDATE_RENDERS=1 cargo test renders`, then open the
+pictures it wrote and check that they show what the shader should do before keeping them.
+
 ## Changing the app
 
 - `cargo test` and `cargo build --release` must pass. `./scripts/bundle.sh` builds the app.

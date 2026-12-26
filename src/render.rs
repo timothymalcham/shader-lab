@@ -139,7 +139,7 @@ impl Renderer {
         std::thread::Builder::new()
             .name("preview".into())
             .spawn(move || {
-                match State::new(instance, surface, background, events.clone(), cancel) {
+                match State::new(instance, Some(surface), background, events.clone(), cancel) {
                     Ok(mut state) => state.run(command_receiver),
                     Err(error) => {
                         events.send(Event::Asset(Err(format!("{error:#}")))).ok();
@@ -255,7 +255,8 @@ struct Playback {
 
 struct State {
     _instance: wgpu::Instance,
-    surface: wgpu::Surface<'static>,
+    /// Where the preview is shown. `None` draws to files only, as the tests do.
+    surface: Option<wgpu::Surface<'static>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -312,7 +313,7 @@ struct State {
 impl State {
     fn new(
         instance: wgpu::Instance,
-        surface: wgpu::Surface<'static>,
+        surface: Option<wgpu::Surface<'static>>,
         background: [f64; 3],
         events: flume::Sender<Event>,
         cancel_export: Arc<AtomicBool>,
@@ -320,7 +321,7 @@ impl State {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             // Shaders are small work for either GPU, and the integrated one draws less power.
             power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(&surface),
+            compatible_surface: surface.as_ref(),
             force_fallback_adapter: false,
             apply_limit_buckets: false,
         }))
@@ -334,16 +335,22 @@ impl State {
         // A mistake in a shader must never take the app down.
         device.on_uncaptured_error(Arc::new(|error| eprintln!("wgpu: {error}")));
 
-        let capabilities = surface.get_capabilities(&adapter);
         // Shaders work on the gamma-encoded values that files store, so nothing may convert
         // them on the way in or out.
-        let format = capabilities
-            .formats
-            .iter()
-            .copied()
-            .find(|format| format.remove_srgb_suffix() == *format)
-            .or(capabilities.formats.first().copied())
-            .context("the preview surface supports no format")?;
+        let format = match &surface {
+            Some(surface) => {
+                let capabilities = surface.get_capabilities(&adapter);
+                capabilities
+                    .formats
+                    .iter()
+                    .copied()
+                    .find(|format| format.remove_srgb_suffix() == *format)
+                    .or(capabilities.formats.first().copied())
+                    .context("the preview surface supports no format")?
+            }
+            // What a window on a Mac has.
+            None => wgpu::TextureFormat::Bgra8Unorm,
+        };
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -659,8 +666,11 @@ impl State {
                 }
                 self.config.width = width;
                 self.config.height = height;
-                if width > 0 && height > 0 {
-                    self.surface.configure(&self.device, &self.config);
+                if width > 0
+                    && height > 0
+                    && let Some(surface) = &self.surface
+                {
+                    surface.configure(&self.device, &self.config);
                 }
             }
             Command::Chain {
@@ -1419,11 +1429,14 @@ impl State {
             self.unpresented = false;
             return true;
         }
-        let target = match self.surface.get_current_texture() {
+        let Some(surface) = &self.surface else {
+            return false;
+        };
+        let target = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(target)
             | wgpu::CurrentSurfaceTexture::Suboptimal(target) => target,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
+                surface.configure(&self.device, &self.config);
                 return false;
             }
             _ => return false,
@@ -1713,3 +1726,6 @@ fn test_card() -> (u32, u32, Vec<u8>) {
     }
     (WIDTH, HEIGHT, pixels)
 }
+
+#[cfg(test)]
+mod tests;

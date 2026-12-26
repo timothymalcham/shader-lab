@@ -180,4 +180,8 @@ Names starting with `sl_` or `Sl`, the names in the table, and `params` are take
   reads divide by `u.asset_size`. The two are the same size, so either works.
 - Start the file with a comment that says what the effect is.
 
-Run `cargo test` to check that every shader in this folder compiles.
+Run `cargo test` to check that every shader in this folder compiles. It also draws each one
+over a small picture and compares the result with the picture saved in `tests/renders/`, so a
+new shader, or one that now draws something else, fails until you run
+`UPDATE_RENDERS=1 cargo test renders` and have looked at what it wrote. Each case there is a
+look with values of its own: changing a parameter's default does not change its picture.

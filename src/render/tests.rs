@@ -1,0 +1,229 @@
+//! Renders compared with saved pictures, without a window.
+//!
+//! Every `.look` in `tests/renders/` is a case: its chain is drawn over a small picture for
+//! a few frames, and the last one has to match the `.png` of the same name. A look holds its
+//! own values, so moving a slider in the app, which rewrites a shader's defaults, does not
+//! change what a case draws. Changing what a shader computes does.
+//!
+//! Every shader in `shaders/` has to have a case of its own. To make the cases that are
+//! missing, and to save again the pictures of the ones that are there, run
+//!
+//! ```text
+//! UPDATE_RENDERS=1 cargo test renders
+//! ```
+//!
+//! and look at the pictures before keeping them. A picture that does not match is written
+//! to `target/render-failures/`, to be held against the saved one.
+
+use super::*;
+use crate::looks;
+
+/// How many frames a case draws, a thirtieth of a second apart: enough for a shader that
+/// builds on its own output to have built something.
+const FRAMES: u32 = 6;
+/// The time on the shaders' clock at the first frame, away from zero where much is still.
+const START: f32 = 1.0;
+/// How far a channel may be off before a pixel counts as different. GPUs round differently.
+const CHANNEL_TOLERANCE: u8 = 8;
+/// The share of a picture's pixels that may be different.
+const PIXEL_TOLERANCE: f64 = 0.001;
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn headless() -> (State, flume::Receiver<Event>) {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let (events, received) = flume::unbounded();
+    let state = State::new(
+        instance,
+        None,
+        [0.0; 3],
+        events,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("no GPU to draw with");
+    (state, received)
+}
+
+/// Draws a chain over the picture in `tests/fixtures/` and returns the last frame as rows of RGB.
+fn render(
+    state: &mut State,
+    events: &flume::Receiver<Event>,
+    passes: &[looks::Pass],
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let sources = passes
+        .iter()
+        .map(|pass| {
+            let path = root().join("shaders").join(format!("{}.wgsl", pass.shader));
+            Ok(PassSource {
+                source: std::fs::read_to_string(&path)
+                    .map_err(|error| format!("{}: {error}", path.display()))?,
+                values: pass.values.clone().unwrap_or_default(),
+                off: pass.off,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    state.handle(Command::Asset(Some(
+        root().join("tests/fixtures/picture.png"),
+    )));
+    state.handle(Command::Chain {
+        passes: sources,
+        id: 0,
+        restart: true,
+    });
+    for event in events.try_iter() {
+        if let Event::Chain { results, .. } = event {
+            for (result, pass) in results.iter().zip(passes) {
+                if let Err(error) = result {
+                    return Err(format!(
+                        "{} does not compile: {}",
+                        pass.shader, error.message
+                    ));
+                }
+            }
+        }
+    }
+
+    let (width, height) = (state.texture.width(), state.texture.height());
+    let target = state.create_export_target(width, height);
+    let mut targets = state.create_targets(width, height);
+    let mut pixels = Vec::new();
+    for frame in 0..FRAMES {
+        let time = START + frame as f32 / STILL_FRAME_RATE;
+        pixels = state
+            .render_to(&target, &mut targets, time, 1.0 / STILL_FRAME_RATE, frame)
+            .map_err(|error| format!("{error:#}"))?;
+    }
+    let rgb = pixels
+        .chunks_exact(4)
+        .flat_map(|pixel| match state.config.format {
+            wgpu::TextureFormat::Bgra8Unorm => [pixel[2], pixel[1], pixel[0]],
+            _ => [pixel[0], pixel[1], pixel[2]],
+        })
+        .collect();
+    Ok((width, height, rgb))
+}
+
+/// The share of pixels that are different, or why the pictures cannot be compared.
+fn difference(saved: &Path, (width, height, rgb): &(u32, u32, Vec<u8>)) -> Result<f64, String> {
+    let saved = image::open(saved)
+        .map_err(|error| format!("the saved picture cannot be read: {error}"))?
+        .to_rgb8();
+    if saved.dimensions() != (*width, *height) {
+        return Err(format!(
+            "the saved picture is {} × {}, not {width} × {height}",
+            saved.width(),
+            saved.height()
+        ));
+    }
+    let different = saved
+        .as_raw()
+        .chunks_exact(3)
+        .zip(rgb.chunks_exact(3))
+        .filter(|(saved, drawn)| {
+            saved
+                .iter()
+                .zip(*drawn)
+                .any(|(saved, drawn)| saved.abs_diff(*drawn) > CHANNEL_TOLERANCE)
+        })
+        .count();
+    Ok(different as f64 / f64::from(width * height))
+}
+
+fn save(path: &Path, (width, height, rgb): &(u32, u32, Vec<u8>)) {
+    std::fs::create_dir_all(path.parent().expect("the picture is in a folder")).unwrap();
+    image::save_buffer(path, rgb, *width, *height, image::ColorType::Rgb8).unwrap();
+}
+
+#[test]
+fn renders_match_the_saved_pictures() {
+    let dir = root().join("tests/renders");
+    let failures_dir = root().join("target/render-failures");
+    let update = std::env::var_os("UPDATE_RENDERS").is_some();
+    let (mut state, events) = headless();
+
+    // A shader without a case gets one that holds the values it has now.
+    let shaders = crate::library::Library::open(&root());
+    let mut problems = Vec::new();
+    for path in &shaders.shaders {
+        let name = shaders.shader_name(path);
+        let case = looks::path(&dir, &name.replace('/', " - "));
+        if case.exists() {
+            continue;
+        }
+        if !update {
+            problems.push(format!("{name}: the shader has no case in tests/renders/"));
+            continue;
+        }
+        let pass = looks::Pass {
+            shader: name,
+            off: false,
+            values: None,
+        };
+        std::fs::write(case, looks::format(&[pass])).unwrap();
+    }
+    // Every case holds a value for every parameter, so that none follows a shader's default.
+    if update {
+        for mut case in looks::load_all(&dir) {
+            for pass in &mut case.passes {
+                let path = root().join("shaders").join(format!("{}.wgsl", pass.shader));
+                let Ok(source) = std::fs::read_to_string(path) else {
+                    continue;
+                };
+                let mut params = shader::parse_params(&source).unwrap_or_default();
+                shader::set_values(&mut params, pass.values.as_deref().unwrap_or_default());
+                pass.values = Some(
+                    params
+                        .into_iter()
+                        .map(|param| (param.name, param.kind.text()))
+                        .collect(),
+                );
+            }
+            looks::save(&dir, &case).unwrap();
+        }
+    }
+
+    let cases = looks::load_all(&dir);
+    assert!(
+        !cases.is_empty() || !problems.is_empty(),
+        "there are no cases"
+    );
+    for case in cases {
+        let saved = dir.join(format!("{}.png", case.name));
+        let drawn = match render(&mut state, &events, &case.passes) {
+            Ok(drawn) => drawn,
+            Err(error) => {
+                problems.push(format!("{}: {error}", case.name));
+                continue;
+            }
+        };
+        if update {
+            save(&saved, &drawn);
+            continue;
+        }
+        let problem = match saved.exists() {
+            false => Some("it has no saved picture".to_string()),
+            true => match difference(&saved, &drawn) {
+                Ok(share) if share <= PIXEL_TOLERANCE => None,
+                Ok(share) => Some(format!("{:.2}% of its pixels are different", share * 100.0)),
+                Err(error) => Some(error),
+            },
+        };
+        if let Some(problem) = problem {
+            let failed = failures_dir.join(format!("{}.png", case.name));
+            save(&failed, &drawn);
+            problems.push(format!(
+                "{}: {problem} (drawn: {})",
+                case.name,
+                failed.display()
+            ));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "\n{}\n\nIf the change is meant, run `UPDATE_RENDERS=1 cargo test renders` and look at \
+         the pictures in tests/renders/.\n",
+        problems.join("\n")
+    );
+}
