@@ -1,0 +1,40 @@
+src/shader.rs
+  s_490e4a64191cd7::t_a11a5c3a977fa5 171-172,225
+shaders/README.md
+  s_490e4a64191cd7::t_8ae726a1a121cb 157-158,172-173
+README.md
+  s_490e4a64191cd7::t_e1393a18fef8a0 68-70
+src/render/tests.rs
+  s_490e4a64191cd7::t_33ffc00032b60b 286-331
+src/render.rs
+  s_490e4a64191cd7::t_a11a5c3a977fa5 62-67,187-188,227-228,532-533,685-691,698-712,717-729,875,881,886,1138-1139,1640,1662-1663,1710
+  s_490e4a64191cd7::t_793476c83f78aa 316-318,828
+  s_490e4a64191cd7::t_8ae726a1a121cb 692-697
+tests/renders/spotlight.look
+  s_490e4a64191cd7::t_8ae726a1a121cb 1-5
+shaders/spotlight.wgsl
+  s_490e4a64191cd7::t_6ac3891307aea0 1-19
+src/lab.rs
+  s_490e4a64191cd7::t_6ac3891307aea0 13-15
+  s_490e4a64191cd7::t_c7cabaa43eecfe 1457-1461,1464-1485
+  s_490e4a64191cd7::t_793476c83f78aa 138-139,289,398-410,1407,1412
+  s_490e4a64191cd7::t_e16fd8ecb49d10 1462-1463
+src/prelude.wgsl
+  s_490e4a64191cd7::t_a11a5c3a977fa5 14-18
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9d3569cfce26e035d46f865ec3c18f132a63eae5",
+  "prompts": {},
+  "sessions": {
+    "s_490e4a64191cd7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8800f54f-5cd4-47f7-9b87-5fb7f45a4559",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
