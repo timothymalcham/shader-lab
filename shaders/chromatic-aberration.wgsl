@@ -1,5 +1,5 @@
 // Splits the color channels apart, more strongly toward the edges, like a cheap lens.
-// @param strength 0.015 0 0.1
+// @param strength 0 0 0.1
 
 fn shade(uv: vec2f) -> vec4f {
     let from_center = uv - vec2f(0.5);

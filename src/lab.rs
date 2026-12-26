@@ -2,6 +2,7 @@
 
 use crate::{
     library::Library,
+    presets::{self, Preset},
     render::{self, AssetInfo, Command, Event, Renderer},
     shader::{self, CompileError, Param, ParamKind},
 };
@@ -14,7 +15,7 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
-    input::{Editor, EditorState, InputEvent, Position, TabSize},
+    input::{Editor, EditorState, Input, InputEvent, InputState, Position, TabSize},
     resizable::{h_resizable, resizable_panel},
     slider::{Slider, SliderEvent, SliderState},
     switch::Switch,
@@ -98,6 +99,10 @@ pub struct Lab {
     error: Option<CompileError>,
     /// The parameters of the shader on screen, each with the control that sets it.
     params: Vec<(Param, Control)>,
+    /// The saved sets of parameter values of the shader on screen.
+    presets: Vec<Preset>,
+    /// Where the name of a preset to save is typed.
+    preset_name: Entity<InputState>,
     _param_subscriptions: Vec<Subscription>,
     asset_info: Option<AssetInfo>,
     asset_error: Option<String>,
@@ -138,6 +143,7 @@ impl Lab {
             )?
         };
 
+        let preset_name = cx.new(|cx| InputState::new(window, cx).placeholder("Preset name"));
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("wgsl")
@@ -148,7 +154,18 @@ impl Lab {
                 })
                 .soft_wrap(false)
         });
-        let subscriptions = vec![cx.subscribe_in(&editor, window, Self::on_editor_event)];
+        let subscriptions = vec![
+            cx.subscribe_in(&editor, window, Self::on_editor_event),
+            cx.subscribe_in(
+                &preset_name,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.save_preset(window, cx);
+                    }
+                },
+            ),
+        ];
 
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv_async().await {
@@ -203,6 +220,8 @@ impl Lab {
             compile_id: 0,
             error: None,
             params: Vec::new(),
+            presets: Vec::new(),
+            preset_name,
             _param_subscriptions: Vec::new(),
             asset_info: None,
             asset_error: None,
@@ -234,6 +253,7 @@ impl Lab {
             editor.set_value(source.clone(), window, cx)
         });
         self.on_disk = source.clone();
+        self.presets = presets::load(&path);
         self.shader = Some(path);
         self.compile(source, true);
         cx.notify();
@@ -535,12 +555,165 @@ impl Lab {
         self.source_changed(cx);
     }
 
+    /// Whether every parameter has the value the preset gives it.
+    fn preset_is_active(&self, preset: &Preset) -> bool {
+        self.params.iter().all(|(param, _)| {
+            preset
+                .value(&param.name)
+                .and_then(|text| param.kind.with_text(text))
+                == Some(param.kind)
+        })
+    }
+
+    /// Gives every parameter the preset names the value it holds for it.
+    fn apply_preset(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(preset) = self.presets.get(index).cloned() else {
+            return;
+        };
+        for index in 0..self.params.len() {
+            let (param, control) = &self.params[index];
+            let Some(kind) = preset
+                .value(&param.name)
+                .and_then(|text| param.kind.with_text(text))
+            else {
+                continue;
+            };
+            match (control, kind) {
+                (Control::Slider(slider), ParamKind::Number { value, .. }) => {
+                    slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
+                }
+                (Control::Color(picker), ParamKind::Color(color)) => {
+                    picker.update(cx, |picker, cx| picker.set_value(hsla(color), window, cx));
+                }
+                _ => {}
+            }
+            self.set_kind(index, kind, cx);
+            self.write_param(index, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Saves the parameters as they are under the name typed, replacing a preset of that name.
+    fn save_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shader) = self.shader.clone() else {
+            return;
+        };
+        if self.params.is_empty() {
+            return;
+        }
+        let mut name = presets::clean_name(&self.preset_name.read(cx).value());
+        if name.is_empty() {
+            name = (1..)
+                .map(|number| format!("Preset {number}"))
+                .find(|name| self.presets.iter().all(|preset| preset.name != *name))
+                .expect("an unused name exists");
+        }
+        let preset = Preset {
+            name,
+            values: self
+                .params
+                .iter()
+                .map(|(param, _)| (param.name.clone(), param.kind.text()))
+                .collect(),
+        };
+        match self
+            .presets
+            .iter_mut()
+            .find(|saved| saved.name == preset.name)
+        {
+            Some(saved) => *saved = preset,
+            None => self.presets.push(preset),
+        }
+        self.store_presets(&shader);
+        self.preset_name
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn delete_preset(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(shader) = self.shader.clone() else {
+            return;
+        };
+        if index < self.presets.len() {
+            self.presets.remove(index);
+            self.store_presets(&shader);
+            cx.notify();
+        }
+    }
+
+    fn store_presets(&mut self, shader: &Path) {
+        if let Err(error) = presets::save(shader, &self.presets) {
+            eprintln!("presets could not be saved: {error}");
+        }
+    }
+
+    fn render_presets(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let active = self
+            .presets
+            .iter()
+            .position(|preset| self.preset_is_active(preset));
+        div()
+            .flex_none()
+            .pb_1()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .id("presets")
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .overflow_x_scroll()
+                    .when(self.presets.is_empty(), |this| {
+                        this.child(div().text_color(theme.muted_foreground).child("No presets"))
+                    })
+                    .children(self.presets.iter().enumerate().map(|(index, preset)| {
+                        Button::new(("preset", index))
+                            .label(preset.name.clone())
+                            .ghost()
+                            .xsmall()
+                            .selected(active == Some(index))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.apply_preset(index, window, cx);
+                            }))
+                    })),
+            )
+            .when_some(active, |this, index| {
+                this.child(
+                    Button::new("delete-preset")
+                        .label("Delete")
+                        .ghost()
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, _, cx| this.delete_preset(index, cx))),
+                )
+            })
+            .child(
+                div()
+                    .w(px(130.))
+                    .flex_none()
+                    .child(Input::new(&self.preset_name).xsmall()),
+            )
+            .child(
+                Button::new("save-preset")
+                    .label("Save")
+                    .ghost()
+                    .xsmall()
+                    .on_click(cx.listener(|this, _, window, cx| this.save_preset(window, cx))),
+            )
+    }
+
     /// Picks up what changed in `shaders/` and `assets/`, such as a shader an agent rewrote.
     fn library_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.library.rescan();
 
         match self.shader.clone() {
             Some(path) if path.exists() => {
+                // An agent may have written presets too.
+                self.presets = presets::load(&path);
                 if let Ok(source) = std::fs::read_to_string(&path)
                     && source != self.on_disk
                 {
@@ -964,6 +1137,7 @@ impl Lab {
                                 .border_t_1()
                                 .border_color(theme.border)
                                 .text_xs()
+                                .child(self.render_presets(cx))
                                 .children(self.params.iter().enumerate().map(
                                     |(index, (param, control))| {
                                         div()

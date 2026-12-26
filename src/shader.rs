@@ -73,6 +73,26 @@ impl ParamKind {
         }
     }
 
+    /// This kind of parameter holding the value that `text` spells, if it spells one.
+    pub fn with_text(&self, text: &str) -> Option<Self> {
+        match *self {
+            Self::Number { min, max, .. } => {
+                let value = text.parse::<f32>().ok().filter(|value| value.is_finite())?;
+                Some(Self::Number {
+                    value: value.clamp(min, max),
+                    min,
+                    max,
+                })
+            }
+            Self::Color(_) => parse_hex(text).map(Self::Color),
+            Self::Toggle(_) => match text {
+                "on" => Some(Self::Toggle(true)),
+                "off" => Some(Self::Toggle(false)),
+                _ => None,
+            },
+        }
+    }
+
     fn wgsl_type(&self) -> &'static str {
         match self {
             Self::Number { .. } | Self::Toggle(_) => "f32",
@@ -386,6 +406,28 @@ mod tests {
         assert_eq!(error.line, Some(1));
         let error = compile("// @toggle flip yes\n").err().unwrap();
         assert_eq!(error.line, Some(1));
+    }
+
+    #[test]
+    fn values_are_read_from_text_by_kind() {
+        let number = ParamKind::Number {
+            value: 0.0,
+            min: 0.0,
+            max: 1.0,
+        };
+        assert_eq!(
+            number.with_text("5").map(|kind| kind.text()),
+            Some("1".into())
+        );
+        assert_eq!(number.with_text("on"), None);
+        assert_eq!(
+            ParamKind::Color([0; 3]).with_text("#ff0080"),
+            Some(ParamKind::Color([255, 0, 128]))
+        );
+        assert_eq!(
+            ParamKind::Toggle(false).with_text("on"),
+            Some(ParamKind::Toggle(true))
+        );
     }
 
     #[test]

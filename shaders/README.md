@@ -65,6 +65,25 @@ writes `on` or `off` into the comment.
 A shader can declare up to 16 parameters of any kind. Prefer one over a `const` for
 anything worth tuning by eye.
 
+## Presets
+
+A file beside the shader with the same name and the extension `.presets` holds named sets of
+parameter values, which the app shows as buttons above the sliders:
+
+```text
+[soft glow]
+curvature = 0.12
+tint = #ffcc88
+roll = on
+
+[flat]
+curvature = 0
+```
+
+Each value is written as it would be in the shader's own comment. A preset may leave
+parameters out, and those keep their values when it is applied. The app writes this file when
+a preset is saved or deleted, and picks up edits made to it by hand.
+
 ## What a shader can use
 
 Everything below comes from [`src/prelude.wgsl`](../src/prelude.wgsl), which is appended to
