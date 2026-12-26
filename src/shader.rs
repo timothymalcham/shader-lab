@@ -15,43 +15,105 @@ fn shade(uv: vec2f) -> vec4f {
 /// How many parameters a shader can declare.
 pub const MAX_PARAMS: usize = 16;
 
-/// A number a shader declares with `// @param name default min max`, which the app shows as a
-/// slider and the shader reads as `params.name`.
+/// The size in bytes of the uniform that holds the parameters: room for the most there can be
+/// of the largest kind.
+pub const PARAMS_SIZE: usize = MAX_PARAMS * 16;
+
+/// A value a shader declares in a comment, which the app shows as a control and the shader
+/// reads as `params.name`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Param {
     pub name: String,
-    pub value: f32,
-    pub min: f32,
-    pub max: f32,
-    /// Byte range of the default in the shader file, which is where a new value is written.
+    pub kind: ParamKind,
+    /// Byte range of the value in the shader file, which is where a new value is written.
     pub value_range: std::ops::Range<usize>,
 }
 
-impl Param {
-    /// The distance between two positions of the slider: a round number near a hundredth of
-    /// the range.
-    pub fn step(&self) -> f32 {
-        let range = self.max - self.min;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ParamKind {
+    /// `// @param name default min max`: an `f32` set with a slider.
+    Number { value: f32, min: f32, max: f32 },
+    /// `// @color name #rrggbb`: a `vec3f` set with a color picker.
+    Color([u8; 3]),
+}
+
+impl ParamKind {
+    /// The distance between two positions of a number's slider: a round number near a
+    /// hundredth of its range.
+    pub fn step(min: f32, max: f32) -> f32 {
+        let range = max - min;
         if range <= 0.0 {
             return 1.0;
         }
         10f32.powf((range / 100.0).log10().floor())
     }
 
-    /// `value` as it is shown and written to the file, with the digits the step calls for.
-    pub fn format(&self, value: f32) -> String {
-        let decimals = (-self.step().log10().floor()).clamp(0.0, 6.0) as usize;
-        let text = format!("{value:.decimals$}");
-        let text = match text.contains('.') {
-            true => text.trim_end_matches('0').trim_end_matches('.'),
-            false => text.as_str(),
-        };
-        // No "-0".
-        text.strip_prefix('-')
-            .filter(|digits| digits.parse() == Ok(0.0f32))
-            .unwrap_or(text)
-            .to_string()
+    /// The value as it is shown and written to the file.
+    pub fn text(&self) -> String {
+        match *self {
+            Self::Color([r, g, b]) => format!("#{r:02x}{g:02x}{b:02x}"),
+            Self::Number { value, min, max } => {
+                // As many digits as the step calls for.
+                let decimals = (-Self::step(min, max).log10().floor()).clamp(0.0, 6.0) as usize;
+                let text = format!("{value:.decimals$}");
+                let text = match text.contains('.') {
+                    true => text.trim_end_matches('0').trim_end_matches('.'),
+                    false => text.as_str(),
+                };
+                // No "-0".
+                text.strip_prefix('-')
+                    .filter(|digits| digits.parse() == Ok(0.0f32))
+                    .unwrap_or(text)
+                    .to_string()
+            }
+        }
     }
+
+    fn wgsl_type(&self) -> &'static str {
+        match self {
+            Self::Number { .. } => "f32",
+            Self::Color(_) => "vec3f",
+        }
+    }
+
+    /// The alignment and size in bytes that WGSL gives the kind's type in a uniform.
+    fn layout(&self) -> (usize, usize) {
+        match self {
+            Self::Number { .. } => (4, 4),
+            Self::Color(_) => (16, 12),
+        }
+    }
+}
+
+/// The byte offset of each parameter in the uniform, by WGSL's layout rules.
+fn param_offsets(params: &[Param]) -> Vec<usize> {
+    let mut end = 0usize;
+    params
+        .iter()
+        .map(|param| {
+            let (alignment, size) = param.kind.layout();
+            let offset = end.next_multiple_of(alignment);
+            end = offset + size;
+            offset
+        })
+        .collect()
+}
+
+/// The contents of the uniform that holds `params`.
+pub fn pack_params(params: &[Param]) -> [u8; PARAMS_SIZE] {
+    let mut bytes = [0; PARAMS_SIZE];
+    for (param, offset) in params.iter().zip(param_offsets(params)) {
+        let values = match param.kind {
+            ParamKind::Number { value, .. } => vec![value],
+            // Colors are gamma-encoded, like the asset's.
+            ParamKind::Color(color) => color.map(|channel| f32::from(channel) / 255.0).to_vec(),
+        };
+        for (index, value) in values.into_iter().enumerate() {
+            let start = offset + index * 4;
+            bytes[start..start + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+    }
+    bytes
 }
 
 pub struct Compiled {
@@ -102,24 +164,27 @@ pub fn compile(source: &str) -> Result<Compiled, CompileError> {
     })
 }
 
-/// Reads the `// @param name default min max` lines of a shader.
+/// Reads the `// @param` and `// @color` lines of a shader.
 pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
     let mut params: Vec<Param> = Vec::new();
     let mut offset = 0;
     for (index, line) in source.split_inclusive('\n').enumerate() {
         let line_start = offset;
         offset += line.len();
-        let Some(declaration) = line
-            .trim_start()
-            .strip_prefix("//")
-            .and_then(|comment| comment.trim_start().strip_prefix("@param"))
-        else {
+        let Some(comment) = line.trim_start().strip_prefix("//").map(str::trim_start) else {
+            continue;
+        };
+        let (is_color, declaration) = if let Some(rest) = comment.strip_prefix("@param") {
+            (false, rest)
+        } else if let Some(rest) = comment.strip_prefix("@color") {
+            (true, rest)
+        } else {
             continue;
         };
         let error = |message: &str| CompileError {
             message: format!(
-                "error: {message}\n\n    {}\n\nA parameter is declared as:\n\n    \
-                 // @param name default min max",
+                "error: {message}\n\n    {}\n\nParameters are declared as:\n\n    \
+                 // @param name default min max\n    // @color name #rrggbb",
                 line.trim()
             ),
             line: Some(index as u32 + 1),
@@ -127,9 +192,37 @@ pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
         };
 
         let tokens = declaration.split_whitespace().collect::<Vec<_>>();
-        let &[name, value, min, max] = tokens.as_slice() else {
-            return Err(error("a parameter needs a name and three numbers"));
+        let (name, value, kind) = match (is_color, tokens.as_slice()) {
+            (false, &[name, value, min, max]) => {
+                let (Ok(default), Ok(min), Ok(max)) =
+                    (value.parse::<f32>(), min.parse::<f32>(), max.parse::<f32>())
+                else {
+                    return Err(error("the default, minimum and maximum must be numbers"));
+                };
+                if !(min < max) || !default.is_finite() {
+                    return Err(error("the minimum must be less than the maximum"));
+                }
+                let value_clamped = default.clamp(min, max);
+                (
+                    name,
+                    value,
+                    ParamKind::Number {
+                        value: value_clamped,
+                        min,
+                        max,
+                    },
+                )
+            }
+            (true, &[name, value]) => {
+                let Some(color) = parse_hex(value) else {
+                    return Err(error("a color is written as #rrggbb"));
+                };
+                (name, value, ParamKind::Color(color))
+            }
+            (false, _) => return Err(error("a parameter needs a name and three numbers")),
+            (true, _) => return Err(error("a color needs a name and a value")),
         };
+
         let is_identifier = name.starts_with(|c: char| c.is_ascii_alphabetic())
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if !is_identifier {
@@ -141,36 +234,35 @@ pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
         if params.len() == MAX_PARAMS {
             return Err(error("a shader can declare at most 16 parameters"));
         }
-        let (Ok(default), Ok(min), Ok(max)) =
-            (value.parse::<f32>(), min.parse::<f32>(), max.parse::<f32>())
-        else {
-            return Err(error("the default, minimum and maximum must be numbers"));
-        };
-        if !(min < max) || !default.is_finite() {
-            return Err(error("the minimum must be less than the maximum"));
-        }
         // `value` is a slice of `source`, so its address gives its position.
         let value_start = value.as_ptr() as usize - source.as_ptr() as usize;
         params.push(Param {
             name: name.to_string(),
-            value: default.clamp(min, max),
-            min,
-            max,
+            kind,
             value_range: value_start..value_start + value.len(),
         });
     }
     Ok(params)
 }
 
-/// The uniform that holds the parameters. It always has [`MAX_PARAMS`] fields, so that every
-/// shader binds the same buffer.
+fn parse_hex(text: &str) -> Option<[u8; 3]> {
+    let digits = text.strip_prefix('#')?;
+    if digits.len() != 6 || !digits.is_ascii() {
+        return None;
+    }
+    let channel = |index: usize| u8::from_str_radix(&digits[index * 2..index * 2 + 2], 16).ok();
+    Some([channel(0)?, channel(1)?, channel(2)?])
+}
+
+/// The uniform that holds the parameters.
 fn params_declaration(params: &[Param]) -> String {
     let mut declaration = String::from("struct SlParams {\n");
-    for index in 0..MAX_PARAMS {
-        match params.get(index) {
-            Some(param) => declaration.push_str(&format!("    {}: f32,\n", param.name)),
-            None => declaration.push_str(&format!("    sl_unused_{index}: f32,\n")),
-        }
+    for param in params {
+        declaration.push_str(&format!("    {}: {},\n", param.name, param.kind.wgsl_type()));
+    }
+    if params.is_empty() {
+        // A struct needs a member.
+        declaration.push_str("    sl_unused: f32,\n");
     }
     declaration.push_str("}\n@group(0) @binding(3) var<uniform> params: SlParams;\n");
     declaration
@@ -233,12 +325,24 @@ mod tests {
 
     #[test]
     fn params_are_read_and_usable() {
-        let source = "// @param amount 0.25 0 1\n\
-                      fn shade(uv: vec2f) -> vec4f { return src(uv) * params.amount; }";
+        let source = "// @param amount 0.25 0 1\n// @color tint #ff8000\n\
+                      fn shade(uv: vec2f) -> vec4f {\n\
+                          return vec4f(src(uv).rgb * params.tint * params.amount, 1.0);\n\
+                      }";
         let params = compile(source).unwrap().params;
-        assert_eq!(params.len(), 1);
-        assert_eq!((params[0].value, params[0].min, params[0].max), (0.25, 0.0, 1.0));
+        assert_eq!(params.len(), 2);
+        assert_eq!(
+            params[0].kind,
+            ParamKind::Number {
+                value: 0.25,
+                min: 0.0,
+                max: 1.0
+            }
+        );
         assert_eq!(&source[params[0].value_range.clone()], "0.25");
+        assert_eq!(params[1].kind, ParamKind::Color([255, 128, 0]));
+        assert_eq!(&source[params[1].value_range.clone()], "#ff8000");
+        assert_eq!(params[1].kind.text(), "#ff8000");
     }
 
     #[test]
@@ -247,25 +351,44 @@ mod tests {
         assert_eq!(error.line, Some(2));
         let error = compile("// @param amount 0 1 0\n").err().unwrap();
         assert_eq!(error.line, Some(1));
+        let error = compile("// @color tint red\n").err().unwrap();
+        assert_eq!(error.line, Some(1));
     }
 
     #[test]
-    fn values_are_formatted_to_the_step() {
-        let param = |min, max| Param {
-            name: String::new(),
-            value: 0.0,
-            min,
-            max,
-            value_range: 0..0,
+    fn numbers_are_written_to_the_step() {
+        let text = |value, min, max| ParamKind::Number { value, min, max }.text();
+        assert_eq!(text(0.25, 0.0, 1.0), "0.25");
+        assert_eq!(text(0.0123, 0.0, 0.05), "0.0123");
+        assert_eq!(text(9.0, 1.0, 64.0), "9");
+        assert_eq!(text(9.5, 1.0, 64.0), "9.5");
+        assert_eq!(text(240.2, 0.0, 1000.0), "240");
+        assert_eq!(text(100.0, 0.0, 1000.0), "100");
+        assert_eq!(text(-0.001, -1.0, 1.0), "0");
+        assert_eq!(text(-0.5, -1.0, 1.0), "-0.5");
+    }
+
+    #[test]
+    fn packed_params_are_where_the_shader_reads_them() {
+        let source = "// @param a 1 0 2\n// @color b #ffffff\n// @param c 1 0 2\n\
+                      // @param d 1 0 2\n// @color e #000000\n// @color f #000000\n\
+                      fn shade(uv: vec2f) -> vec4f { return src(uv); }";
+        let compiled = compile(source).unwrap();
+        let (_, uniform) = compiled
+            .module
+            .types
+            .iter()
+            .find(|(_, ty)| ty.name.as_deref() == Some("SlParams"))
+            .unwrap();
+        let naga::TypeInner::Struct { members, span } = &uniform.inner else {
+            panic!("the parameters are not a struct");
         };
-        assert_eq!(param(0.0, 1.0).format(0.25), "0.25");
-        assert_eq!(param(0.0, 0.05).format(0.0123), "0.0123");
-        assert_eq!(param(1.0, 64.0).format(9.0), "9");
-        assert_eq!(param(1.0, 64.0).format(9.5), "9.5");
-        assert_eq!(param(0.0, 1000.0).format(240.2), "240");
-        assert_eq!(param(0.0, 1000.0).format(100.0), "100");
-        assert_eq!(param(-1.0, 1.0).format(-0.001), "0");
-        assert_eq!(param(-1.0, 1.0).format(-0.5), "-0.5");
+        let expected = members
+            .iter()
+            .map(|member| member.offset as usize)
+            .collect::<Vec<_>>();
+        assert_eq!(param_offsets(&compiled.params), expected);
+        assert!(*span as usize <= PARAMS_SIZE);
     }
 
     #[test]

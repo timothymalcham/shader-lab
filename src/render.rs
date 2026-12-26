@@ -2,7 +2,7 @@
 //! straight into the Metal layer of a native view, and only when something changed.
 
 use crate::{
-    shader::{self, CompileError, MAX_PARAMS, Param},
+    shader::{self, CompileError, PARAMS_SIZE, Param},
     video::{Frame, Video},
 };
 use anyhow::{Context as _, Result};
@@ -42,8 +42,8 @@ pub enum Command {
         /// Whether this is a different shader rather than an edit, which restarts its clock.
         restart: bool,
     },
-    /// The values of the shader's parameters, in the order it declares them.
-    Params([f32; MAX_PARAMS]),
+    /// The shader's parameters, packed by [`shader::pack_params`].
+    Params([u8; PARAMS_SIZE]),
     /// `None` shows the built-in test card.
     Asset(Option<PathBuf>),
     Paused(bool),
@@ -277,7 +277,7 @@ impl State {
         });
         let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: size_of::<[f32; MAX_PARAMS]>() as u64,
+            size: PARAMS_SIZE as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -458,12 +458,11 @@ impl State {
                     })?;
                     self.pipeline = Some(pipeline);
                     self.animated = animated;
-                    let mut values = [0.0; MAX_PARAMS];
-                    for (value, param) in values.iter_mut().zip(&compiled.params) {
-                        *value = param.value;
-                    }
-                    self.queue
-                        .write_buffer(&self.params_buffer, 0, bytemuck::cast_slice(&values));
+                    self.queue.write_buffer(
+                        &self.params_buffer,
+                        0,
+                        &shader::pack_params(&compiled.params),
+                    );
                     Ok(compiled.params)
                 });
                 // A shader that fails to compile leaves the last working one on screen.
@@ -479,10 +478,7 @@ impl State {
                     .send(Event::Asset(result.map_err(|error| format!("{error:#}"))))
                     .ok();
             }
-            Command::Params(values) => {
-                self.queue
-                    .write_buffer(&self.params_buffer, 0, bytemuck::cast_slice(&values));
-            }
+            Command::Params(bytes) => self.queue.write_buffer(&self.params_buffer, 0, &bytes),
             Command::Paused(paused) => self.paused = paused,
             Command::Bypass(bypass) => self.bypass = bypass,
             Command::Restart => {

@@ -1,6 +1,6 @@
 // Digital breakup: bands of the picture slip sideways and the channels drift apart.
-// @param rate 9 1 30
-// @param slip 0.18 0 0.6
+// @param rate 12 1 30
+// @param slip 0.415 0 0.6
 // @param split 0.012 0 0.05
 // @param noise 0.08 0 0.4
 

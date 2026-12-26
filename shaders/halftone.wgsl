@@ -1,9 +1,9 @@
 // Newsprint halftone: a rotated grid of ink dots whose size follows the darkness.
-// @param cell 9 3 40
-// @param angle 0.6 0 1.57
-// @param dot_size 0.72 0.3 1
-const PAPER: vec3f = vec3f(0.96, 0.94, 0.88);
-const INK: vec3f = vec3f(0.08, 0.07, 0.10);
+// @param cell 10.1 3 40
+// @param angle 0.34 0 1.57
+// @param dot_size 0.639 0.3 1
+// @color paper #fde047
+// @color ink #ec4899
 
 fn shade(uv: vec2f) -> vec4f {
     let rotation = mat2x2f(
@@ -22,5 +22,5 @@ fn shade(uv: vec2f) -> vec4f {
 
     let edge = 1.0 / size;
     let ink = 1.0 - smoothstep(radius - edge, radius + edge, length(in_cell));
-    return vec4f(mix(PAPER, INK, ink), 1.0);
+    return vec4f(mix(params.paper, params.ink, ink), 1.0);
 }

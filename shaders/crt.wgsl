@@ -1,8 +1,8 @@
 // An old tube television: curved glass, scanlines, an aperture grille, and a slow roll.
-// @param curvature 0.12 0 0.5
-// @param scanlines 240 60 600
-// @param grille 0.25 0 0.6
-// @param vignette 0.3 0 1
+// @param curvature 0 0 0.5
+// @param scanlines 600 60 600
+// @param grille 0.251 0 0.6
+// @param vignette 0.23 0 1
 
 fn curve(uv: vec2f) -> vec2f {
     let centered = uv * 2.0 - vec2f(1.0);

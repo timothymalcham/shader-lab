@@ -3,7 +3,7 @@
 use crate::{
     library::Library,
     render::{self, AssetInfo, Command, Event, Renderer},
-    shader::{self, CompileError, MAX_PARAMS, Param},
+    shader::{self, CompileError, Param, ParamKind},
 };
 use anyhow::{Context as _, Result};
 use gpui::{
@@ -13,6 +13,7 @@ use gpui::{
 use gpui_component::{
     ActiveTheme as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
+    color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
     input::{Editor, EditorState, InputEvent, Position, TabSize},
     resizable::{h_resizable, resizable_panel},
     slider::{Slider, SliderEvent, SliderState},
@@ -49,6 +50,12 @@ actions!(
 const SAVE_DELAY: Duration = Duration::from_millis(400);
 const LIST_WIDTH: f32 = 168.;
 
+/// What sets a parameter.
+enum Control {
+    Slider(Entity<SliderState>),
+    Color(Entity<ColorPickerState>),
+}
+
 pub struct Lab {
     library: Library,
     /// Assets opened from outside `assets/`, which last until the app quits.
@@ -72,8 +79,8 @@ pub struct Lab {
     /// The id of the newest compile request, whose result is the one to show.
     compile_id: u64,
     error: Option<CompileError>,
-    /// The parameters of the shader on screen, each with the slider that sets it.
-    params: Vec<(Param, Entity<SliderState>)>,
+    /// The parameters of the shader on screen, each with the control that sets it.
+    params: Vec<(Param, Control)>,
     _param_subscriptions: Vec<Subscription>,
     asset_info: Option<AssetInfo>,
     asset_error: Option<String>,
@@ -308,17 +315,39 @@ impl Lab {
         cx.notify();
     }
 
-    /// Shows a slider for each parameter, keeping the sliders of parameters that are still
+    /// Shows a control for each parameter, keeping the controls of parameters that are still
     /// there so that one being dragged is not replaced under the pointer.
     fn set_params(&mut self, params: Vec<Param>, window: &mut Window, cx: &mut Context<Self>) {
-        let same_sliders = self.params.len() == params.len()
+        let same_controls = self.params.len() == params.len()
             && self.params.iter().zip(&params).all(|((old, _), new)| {
-                (&old.name, old.min, old.max) == (&new.name, new.min, new.max)
+                old.name == new.name
+                    && match (old.kind, new.kind) {
+                        (
+                            ParamKind::Number { min, max, .. },
+                            ParamKind::Number {
+                                min: new_min,
+                                max: new_max,
+                                ..
+                            },
+                        ) => (min, max) == (new_min, new_max),
+                        (ParamKind::Color(_), ParamKind::Color(_)) => true,
+                        _ => false,
+                    }
             });
-        if same_sliders {
-            for ((old, slider), new) in self.params.iter_mut().zip(params) {
-                if old.value != new.value {
-                    slider.update(cx, |slider, cx| slider.set_value(new.value, window, cx));
+        if same_controls {
+            for ((old, control), new) in self.params.iter_mut().zip(params) {
+                if old.kind != new.kind {
+                    match (control, new.kind) {
+                        (Control::Slider(slider), ParamKind::Number { value, .. }) => {
+                            slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
+                        }
+                        (Control::Color(picker), ParamKind::Color(color)) => {
+                            picker.update(cx, |picker, cx| {
+                                picker.set_value(hsla(color), window, cx)
+                            });
+                        }
+                        _ => {}
+                    }
                 }
                 *old = new;
             }
@@ -330,41 +359,93 @@ impl Lab {
             .into_iter()
             .enumerate()
             .map(|(index, param)| {
-                let slider = cx.new(|_| {
-                    SliderState::new()
-                        .min(param.min)
-                        .max(param.max)
-                        .step(param.step())
-                        .default_value(param.value)
-                });
-                self._param_subscriptions.push(cx.subscribe_in(
-                    &slider,
-                    window,
-                    move |this, _, event: &SliderEvent, window, cx| match event {
-                        SliderEvent::Change(value) => this.set_param(index, value.end(), cx),
-                        SliderEvent::Release(value) => {
-                            this.set_param(index, value.end(), cx);
-                            this.write_param(index, window, cx);
-                        }
-                    },
-                ));
-                (param, slider)
+                let control = match param.kind {
+                    ParamKind::Number { value, min, max } => {
+                        let slider = cx.new(|_| {
+                            SliderState::new()
+                                .min(min)
+                                .max(max)
+                                .step(ParamKind::step(min, max))
+                                .default_value(value)
+                        });
+                        self._param_subscriptions.push(cx.subscribe_in(
+                            &slider,
+                            window,
+                            move |this, _, event: &SliderEvent, window, cx| match event {
+                                SliderEvent::Change(value) => {
+                                    this.set_number(index, value.end(), cx)
+                                }
+                                // The text is only edited once the drag is over.
+                                SliderEvent::Release(value) => {
+                                    this.set_number(index, value.end(), cx);
+                                    this.write_param(index, window, cx);
+                                }
+                            },
+                        ));
+                        Control::Slider(slider)
+                    }
+                    ParamKind::Color(color) => {
+                        let picker = cx.new(|cx| {
+                            ColorPickerState::new(window, cx).default_value(hsla(color))
+                        });
+                        // The picker is drawn by this view, so opening it has to redraw it.
+                        self._param_subscriptions
+                            .push(cx.observe(&picker, |_, _, cx| cx.notify()));
+                        self._param_subscriptions.push(cx.subscribe_in(
+                            &picker,
+                            window,
+                            move |this, _, event: &ColorPickerEvent, window, cx| {
+                                let ColorPickerEvent::Change(Some(color)) = event else {
+                                    return;
+                                };
+                                let color = Rgba::from(*color);
+                                let color = [color.r, color.g, color.b]
+                                    .map(|channel| (channel * 255.0).round() as u8);
+                                if this.set_kind(index, ParamKind::Color(color), cx) {
+                                    this.write_param(index, window, cx);
+                                }
+                            },
+                        ));
+                        Control::Color(picker)
+                    }
+                };
+                (param, control)
             })
             .collect();
     }
 
-    /// Shows a parameter's new value in the preview, without touching the shader's text.
-    fn set_param(&mut self, index: usize, value: f32, cx: &mut Context<Self>) {
-        let Some((param, _)) = self.params.get_mut(index) else {
-            return;
-        };
-        param.value = value;
-        let mut values = [0.0; MAX_PARAMS];
-        for (value, (param, _)) in values.iter_mut().zip(&self.params) {
-            *value = param.value;
+    fn set_number(&mut self, index: usize, value: f32, cx: &mut Context<Self>) {
+        if let Some((
+            Param {
+                kind: ParamKind::Number { min, max, .. },
+                ..
+            },
+            _,
+        )) = self.params.get(index)
+        {
+            self.set_kind(index, ParamKind::Number { value, min: *min, max: *max }, cx);
         }
-        self.renderer.send(Command::Params(values));
+    }
+
+    /// Shows a parameter's new value in the preview, without touching the shader's text.
+    /// Returns whether the value is a new one.
+    fn set_kind(&mut self, index: usize, kind: ParamKind, cx: &mut Context<Self>) -> bool {
+        let Some((param, _)) = self.params.get_mut(index) else {
+            return false;
+        };
+        if param.kind == kind {
+            return false;
+        }
+        param.kind = kind;
+        let params = self
+            .params
+            .iter()
+            .map(|(param, _)| param.clone())
+            .collect::<Vec<_>>();
+        self.renderer
+            .send(Command::Params(shader::pack_params(&params)));
         cx.notify();
+        true
     }
 
     /// Makes a parameter's value its default in the shader's text, which is what saves it.
@@ -380,7 +461,7 @@ impl Lab {
         else {
             return;
         };
-        let text = param.format(param.value);
+        let text = param.kind.text();
         if source[declared.value_range.clone()] == text {
             return;
         }
@@ -723,7 +804,7 @@ impl Lab {
                                 .border_t_1()
                                 .border_color(theme.border)
                                 .text_xs()
-                                .children(self.params.iter().map(|(param, slider)| {
+                                .children(self.params.iter().map(|(param, control)| {
                                     div()
                                         .h(px(22.))
                                         .flex_none()
@@ -738,7 +819,14 @@ impl Lab {
                                                 .text_color(theme.muted_foreground)
                                                 .child(param.name.clone()),
                                         )
-                                        .child(div().flex_1().child(Slider::new(slider)))
+                                        .child(match control {
+                                            Control::Slider(slider) => {
+                                                div().flex_1().child(Slider::new(slider))
+                                            }
+                                            Control::Color(picker) => div()
+                                                .flex_1()
+                                                .child(ColorPicker::new(picker).xsmall()),
+                                        })
                                         .child(
                                             div()
                                                 .w(px(64.))
@@ -746,7 +834,7 @@ impl Lab {
                                                 .flex()
                                                 .justify_end()
                                                 .font_family(theme.mono_font_family.clone())
-                                                .child(param.format(param.value)),
+                                                .child(param.kind.text()),
                                         )
                                 })),
                         )
@@ -824,6 +912,17 @@ impl Render for Lab {
                     .child(resizable_panel().child(self.render_shader_side(cx))),
             )
     }
+}
+
+/// A parameter's color as the color picker takes it.
+fn hsla(color: [u8; 3]) -> gpui::Hsla {
+    gpui::Rgba {
+        r: f32::from(color[0]) / 255.0,
+        g: f32::from(color[1]) / 255.0,
+        b: f32::from(color[2]) / 255.0,
+        a: 1.0,
+    }
+    .into()
 }
 
 /// The item `step` places after `current` in `items`, wrapping around.

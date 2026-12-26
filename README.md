@@ -41,8 +41,9 @@ agent, shows up in the app at once.
   **Open…** join the asset list until the app quits; put a file in `assets/` to keep it.
 - The code is editable. Every keystroke recompiles, and the file is saved when typing
   pauses. Errors are underlined and explained below the code.
-- A shader's `// @param` lines become sliders under the code. Dragging one changes the
-  picture live, and letting go writes the value back into the file.
+- A shader's `// @param` lines become sliders under the code, and its `// @color` lines
+  color pickers. Changing one shows in the picture at once and is written back into the
+  file.
 - **Original** shows the asset without the shader.
 
 | Key | Action |

@@ -31,10 +31,24 @@ fn shade(uv: vec2f) -> vec4f {
 
 The shader reads it as `params.strength`, an `f32`. Dragging the slider changes the picture
 without recompiling, and letting go writes the new value into the comment as the default, so
-the file always holds what is on screen. A shader can declare up to 16 parameters. For a whole
-number, wrap it: `i32(round(params.radius))`.
+the file always holds what is on screen. For a whole number, wrap it:
+`i32(round(params.radius))`.
 
-Prefer a parameter over a `const` for anything worth tuning by eye.
+A color is declared with `@color` and a hex value, and shows as a color picker:
+
+```wgsl
+// @color ink #14121a
+
+fn shade(uv: vec2f) -> vec4f {
+    return vec4f(mix(params.ink, vec3f(1.0), luma(src(uv).rgb)), 1.0);
+}
+```
+
+The shader reads it as `params.ink`, a `vec3f` from 0 to 1, gamma-encoded like the asset.
+Picking a color writes the new hex value into the comment.
+
+A shader can declare up to 16 parameters of either kind. Prefer one over a `const` for
+anything worth tuning by eye.
 
 ## What a shader can use
 
@@ -50,7 +64,7 @@ every shader. Don't declare bindings, uniforms, or `@vertex` / `@fragment` entry
 | `u.time: f32` | Seconds since the shader was selected. Stops while paused. |
 | `u.delta: f32` | Seconds since the previous frame. |
 | `u.frame: u32` | Frames drawn since the shader was selected. |
-| `params.<name>: f32` | A parameter declared with `// @param`, see above. |
+| `params.<name>` | An `f32` declared with `// @param` or a `vec3f` declared with `// @color`, see above. |
 | `luma(c: vec3f) -> f32` | Brightness of a color. |
 | `to_linear(c)`, `to_srgb(c)` | Gamma conversion, see below. |
 

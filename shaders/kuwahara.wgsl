@@ -1,6 +1,6 @@
 // Kuwahara filter: flattens texture into brush-like patches while keeping edges, which
 // reads as an oil painting. Each pixel takes the mean of its least varied quadrant.
-// @param radius 4 1 10
+// @param radius 5.52 1 10
 
 fn shade(uv: vec2f) -> vec4f {
     let radius = i32(round(params.radius));
