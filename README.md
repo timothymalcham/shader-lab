@@ -79,6 +79,9 @@ agent, shows up in the app at once.
   and press Save, click a preset to apply it, and Delete removes the one that is applied.
   They live in a `.presets` file beside the shader.
 - **Original** shows the asset without the shader.
+- **The timeline** under a video shows where the preview is in it. Click or drag along it
+  to go to a frame, playing or paused. The two shorter marks are the ends of the part that
+  is kept; drag one and the preview shows the frame it is on.
 - **Export**, the row under the preview. **PNG** (⌘E) saves the picture as it is now.
   **MP4** (⇧⌘E) renders the video through the shader, and **GIF** (⇧⌘G) does the same into
   a GIF that loops, at 20 frames a second or fewer. An image becomes a video too, 30 frames
@@ -89,10 +92,10 @@ agent, shows up in the app at once.
     brought down to 1080, 720, 480 or 360 pixels. Nothing is made larger than it is. The
     shaders still draw at the asset's size and the picture is made smaller afterwards, so
     a look is the same at every size.
-  - **Trim.** Over a video, **In** starts it at the frame on screen and **Out** ends it
-    with the frame on screen; pause first to pick the frame. The preview then plays that
-    part over, an MP4 or GIF holds only it, and **Whole** brings the rest back. Another
-    asset starts whole.
+  - **Trim.** Over a video, drag the ends of the timeline inwards, or press **In** to
+    start it at the frame on screen and **Out** to end it with that frame. The preview
+    then plays that part over, an MP4 or GIF holds only it, and **Whole** brings the rest
+    back. Another asset starts whole.
   - **Sound.** An MP4 keeps the sound of the video it was made from, copied as it is: AAC,
     Apple Lossless, AC-3 or MP3. Sound of another kind is left out, and the line that names
     the saved file says so.

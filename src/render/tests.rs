@@ -608,3 +608,92 @@ fn sound_that_cannot_be_copied_is_reported() {
     assert_eq!(video::audio_seconds(&path), None);
     std::fs::remove_file(&path).ok();
 }
+
+/// Going to a place in a video shows the frame that is on screen at that time, however
+/// many places were asked for on the way there.
+#[test]
+fn a_video_is_gone_through_by_hand() {
+    let path = root().join("tests/fixtures/tone.mp4");
+    let (mut state, events) = headless();
+    state.handle(Command::Asset(Some(path.clone())));
+    show_as_it_is(&mut state);
+    events.try_iter().count();
+
+    state.handle(Command::Seek(3.0));
+    state.handle(Command::Seek(1.0));
+    state.handle(Command::Seek(2.0));
+    assert!(state.seek());
+    assert!(!state.seek(), "one place is gone to, once");
+    state.report_position(true);
+    let reported = events
+        .try_iter()
+        .filter_map(|event| match event {
+            Event::Position(position) => Some(position),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reported, [2.0]);
+
+    // What is drawn is the sixty-first frame, as reading from the start comes to it.
+    let (width, height) = (state.texture.width(), state.texture.height());
+    let target = state.create_export_target(width, height);
+    let mut targets = state.create_targets(width, height);
+    let drawn = state.render_to(&target, &mut targets, 0.0, 0.0, 0).unwrap();
+    let mut video = Video::open(&path).unwrap();
+    let frames = std::iter::from_fn(|| video.next_frame())
+        .take(61)
+        .collect::<Vec<_>>();
+    let pixels = |frame: &Frame| {
+        frame
+            .with_bytes(|bytes, stride| {
+                bytes
+                    .chunks(stride as usize)
+                    .flat_map(|row| row[..width as usize * 4].to_vec())
+                    .collect::<Vec<u8>>()
+            })
+            .unwrap()
+    };
+    let swapped = state.config.format != wgpu::TextureFormat::Bgra8Unorm;
+    let different = |decoded: &[u8]| {
+        drawn
+            .chunks_exact(4)
+            .zip(decoded.chunks_exact(4))
+            .filter(|(drawn, decoded)| {
+                let drawn = match swapped {
+                    true => [drawn[2], drawn[1], drawn[0]],
+                    false => [drawn[0], drawn[1], drawn[2]],
+                };
+                (0..3).any(|channel| drawn[channel].abs_diff(decoded[channel]) > CHANNEL_TOLERANCE)
+            })
+            .count()
+    };
+    assert_eq!(frames[60].time, 2.0);
+    assert_eq!(different(&pixels(&frames[60])), 0);
+    assert!(different(&pixels(&frames[59])) > 0, "the frames are alike");
+
+    // The video plays on from there.
+    state.advance_video(1.0 / 30.0);
+    let shown = state.playback.as_ref().unwrap().shown;
+    assert!((shown - (2.0 + 1.0 / 30.0)).abs() < 0.001, "{shown}");
+
+    // With a part kept, a place past its end can be looked at, and a place within it
+    // plays to its end and no further.
+    state.handle(Command::Trim(Trim::Set((Some(1.0), Some(1.5)))));
+    assert_eq!(state.trim, (Some(1.0), Some(1.5)));
+    state.handle(Command::Seek(3.0));
+    state.seek();
+    assert_eq!(state.playback.as_ref().unwrap().shown, 3.0);
+    state.handle(Command::Seek(1.4));
+    state.seek();
+    for _ in 0..20 {
+        state.advance_video(1.0 / 30.0);
+        let shown = state.playback.as_ref().unwrap().shown;
+        assert!(
+            (1.0..=1.501).contains(&shown),
+            "{shown} is outside the part"
+        );
+    }
+    // A part that would end before it starts is not taken.
+    state.handle(Command::Trim(Trim::Set((Some(2.0), Some(1.0)))));
+    assert_eq!(state.trim, (Some(1.0), Some(1.5)));
+}

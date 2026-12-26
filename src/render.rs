@@ -98,6 +98,8 @@ pub enum Command {
     },
     /// Keeps a part of the video: the preview plays it over and an export holds only it.
     Trim(Trim),
+    /// Shows the frame of the video that is on screen this many seconds into it.
+    Seek(f64),
 }
 
 /// A change to which part of a video is kept.
@@ -109,6 +111,8 @@ pub enum Trim {
     End,
     /// All of it is kept.
     Clear,
+    /// It is this part.
+    Set(Range),
 }
 
 /// A file an export wrote.
@@ -169,6 +173,9 @@ pub enum Event {
     Exported(Result<Option<Exported>, String>),
     /// The part of the video that is kept.
     Trim(Range),
+    /// The time of the frame of video on screen, in seconds. It comes a few times a second
+    /// while the video plays, since each one has the window drawn again, and at once when the video is gone through by hand.
+    Position(f64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -177,6 +184,8 @@ pub struct AssetInfo {
     pub height: u32,
     /// The video's own frame rate, or `None` for an image.
     pub video_frame_rate: Option<f32>,
+    /// How long the video is, in seconds.
+    pub video_seconds: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -424,6 +433,11 @@ struct State {
     trim: Range,
     /// The last [`Event::Trim`] sent.
     reported_trim: Range,
+    /// Where in the video to go to once the commands that have come are all read, so that
+    /// dragging along the video decodes one frame and not one for every move of the pointer.
+    sought: Option<f64>,
+    /// The last [`Event::Position`] sent, and when.
+    reported_position: (f64, Instant),
     /// Where the pointer is over the picture, in the coordinates of `uv`.
     mouse: [f32; 2],
     mouse_down: bool,
@@ -658,6 +672,8 @@ impl State {
             reported_scale: None,
             trim: (None, None),
             reported_trim: (None, None),
+            sought: None,
+            reported_position: (-1.0, Instant::now()),
             paused: false,
             mouse: [0.5; 2],
             mouse_down: false,
@@ -716,6 +732,8 @@ impl State {
                     self.reported_trim = self.trim;
                     self.events.send(Event::Trim(self.trim)).ok();
                 }
+                let sought = self.seek();
+                self.report_position(sought);
 
                 let now = Instant::now();
                 // A stall, such as the window being hidden, must not jump the animation.
@@ -940,6 +958,14 @@ impl State {
                         self.trim = (start, Some(now));
                     }
                     Trim::Clear => self.trim = (None, None),
+                    Trim::Set((start, end)) => {
+                        if let (Some(start), Some(end)) = (start, end)
+                            && start >= end
+                        {
+                            return;
+                        }
+                        self.trim = (start, end);
+                    }
                 }
                 playback.video.set_range(self.trim);
                 // The frame after the one on screen is already decoded, and may be past
@@ -949,6 +975,10 @@ impl State {
                 {
                     playback.next = None;
                 }
+                return;
+            }
+            Command::Seek(time) => {
+                self.sought = Some(time);
                 return;
             }
             // The pointer only matters to a shader that reads it.
@@ -1078,7 +1108,8 @@ impl State {
             | Command::Zoom { .. }
             | Command::Pan(..)
             | Command::Scale(..)
-            | Command::Trim(..) => {}
+            | Command::Trim(..)
+            | Command::Seek(..) => {}
             Command::Bypass(bypass) => self.bypass = bypass,
             Command::Restart => {
                 self.time = 0.0;
@@ -1800,6 +1831,7 @@ impl State {
                 width,
                 height,
                 video_frame_rate: None,
+                video_seconds: None,
             });
         };
 
@@ -1814,6 +1846,7 @@ impl State {
                 width,
                 height,
                 video_frame_rate: Some(video.frame_rate),
+                video_seconds: Some(video.duration),
             };
             let next = video.next_frame();
             self.video_path = Some(path.to_path_buf());
@@ -1837,6 +1870,7 @@ impl State {
             width,
             height,
             video_frame_rate: None,
+            video_seconds: None,
         })
     }
 
@@ -1978,6 +2012,43 @@ impl State {
             playback.shown = frame.time;
         }
         self.playback = Some(playback);
+    }
+
+    /// Goes to the place in the video that was last asked for, and returns whether there
+    /// was one.
+    fn seek(&mut self) -> bool {
+        let Some(time) = self.sought.take() else {
+            return false;
+        };
+        let Some(mut playback) = self.playback.take() else {
+            return false;
+        };
+        if playback.video.seek(time.max(0.0)).is_ok()
+            && let Some(first) = playback.video.next_frame()
+        {
+            self.upload(&first);
+            playback.clock = first.time;
+            playback.shown = first.time;
+            playback.next = playback.video.next_frame();
+            self.dirty = true;
+        }
+        self.playback = Some(playback);
+        true
+    }
+
+    /// Tells the window where in the video the preview is. While the video plays that is
+    /// only for a mark to follow, so it is told a few times a second; `now` tells it at once.
+    fn report_position(&mut self, now: bool) {
+        let Some(playback) = &self.playback else {
+            return;
+        };
+        let (reported, at) = self.reported_position;
+        if playback.shown != reported
+            && (now || self.paused || at.elapsed() >= Duration::from_millis(250))
+        {
+            self.reported_position = (playback.shown, Instant::now());
+            self.events.send(Event::Position(playback.shown)).ok();
+        }
     }
 
     fn rewind_video(&mut self) {

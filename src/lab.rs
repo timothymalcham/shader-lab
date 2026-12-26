@@ -11,9 +11,10 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use gpui::{
-    App, Context, Entity, ExternalPaths, FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, NativeView, PathPromptOptions, PinchEvent, Pixels, Point, Rgba, ScrollEvent,
-    SharedString, Stateful, Subscription, Task, Window, actions, canvas, div, prelude::*, px,
+    App, Bounds, Context, DispatchPhase, Entity, ExternalPaths, FocusHandle, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NativeView, PathPromptOptions, PinchEvent,
+    Pixels, Point, Rgba, ScrollEvent, SharedString, Stateful, Subscription, Task, Window, actions,
+    canvas, div, fill, point, prelude::*, px, size,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
@@ -108,6 +109,27 @@ enum Export {
     Failed(String),
 }
 
+/// A part of the timeline that can be dragged.
+#[derive(Clone, Copy, PartialEq)]
+enum Grip {
+    /// The mark at the frame in the preview.
+    Playhead,
+    /// The start of the part of the video that is kept.
+    In,
+    /// The end of it.
+    Out,
+}
+
+/// Where the line of the timeline is in the window: its left end and its length.
+#[derive(Clone, Copy)]
+struct Track {
+    left: Pixels,
+    width: Pixels,
+}
+
+/// How near the pointer has to be to an end of the kept part to take hold of it.
+const GRIP_REACH: f32 = 6.0;
+
 /// A kind of file an export writes.
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -188,6 +210,10 @@ pub struct Lab {
     export_size: Option<u32>,
     /// The part of the video that is kept.
     trim: Range,
+    /// The time of the frame of video in the preview, in seconds.
+    position: f64,
+    /// What on the timeline is being dragged.
+    grip: Option<Grip>,
     export: Export,
     paused: bool,
     original: bool,
@@ -333,6 +359,8 @@ impl Lab {
             still_seconds: 5,
             export_size: None,
             trim: (None, None),
+            position: 0.0,
+            grip: None,
             export: Export::Idle,
             paused: false,
             original: false,
@@ -606,6 +634,8 @@ impl Lab {
             }
             Event::Asset(Ok(info)) => {
                 self.asset_info = Some(info);
+                self.position = 0.0;
+                self.grip = None;
                 self.asset_error = None;
             }
             Event::Asset(Err(error)) => {
@@ -615,6 +645,7 @@ impl Lab {
             Event::FrameRate(frame_rate) => self.frame_rate = frame_rate,
             Event::Scale { scale, fits } => self.scale = (scale, fits),
             Event::Trim(trim) => self.trim = trim,
+            Event::Position(position) => self.position = position,
             Event::ExportProgress(progress) => {
                 if let Export::Running {
                     progress: shown, ..
@@ -1392,6 +1423,162 @@ impl Lab {
         cx.notify();
     }
 
+    /// The video's frame rate, and the time of its last frame in seconds.
+    fn video_times(&self) -> Option<(f64, f64)> {
+        let info = self.asset_info?;
+        let frame_rate = f64::from(info.video_frame_rate?.max(1.0));
+        let last = (info.video_seconds? - 1.0 / frame_rate).max(1.0 / frame_rate);
+        Some((frame_rate, last))
+    }
+
+    /// Takes hold of what is on the timeline at `x`: an end of the kept part, or else the
+    /// playhead, which comes to the pointer.
+    fn grab_timeline(&mut self, x: Pixels, track: Track, cx: &mut Context<Self>) {
+        let Some((_, last)) = self.video_times() else {
+            return;
+        };
+        let at = |time: f64| track.left + track.width * (time / last).clamp(0.0, 1.0) as f32;
+        let near = |time: f64| f32::from(x - at(time)).abs() <= GRIP_REACH;
+        let (start, end) = (self.trim.0.unwrap_or(0.0), self.trim.1.unwrap_or(last));
+        // Where the ends are close together, the one on the pointer's side is taken.
+        self.grip = Some(match (near(start), near(end)) {
+            (true, true) if x > at((start + end) / 2.0) => Grip::Out,
+            (true, _) => Grip::In,
+            (false, true) => Grip::Out,
+            (false, false) => Grip::Playhead,
+        });
+        self.drag_timeline(x, track, cx);
+    }
+
+    /// Moves what is held on the timeline to `x`, and shows the frame there.
+    fn drag_timeline(&mut self, x: Pixels, track: Track, cx: &mut Context<Self>) {
+        let (Some(grip), Some((frame_rate, last))) = (self.grip, self.video_times()) else {
+            return;
+        };
+        let along = (f32::from(x - track.left) / f32::from(track.width).max(1.0)).clamp(0.0, 1.0);
+        // Only the times of frames can be gone to.
+        let frame = 1.0 / frame_rate;
+        let time = ((f64::from(along) * last * frame_rate).round() * frame).min(last);
+        let time = match grip {
+            Grip::Playhead => time,
+            Grip::In => time.min(self.trim.1.unwrap_or(last) - frame).max(0.0),
+            Grip::Out => time.max(self.trim.0.unwrap_or(0.0) + frame).min(last),
+        };
+        // An end at the video's own end is no end.
+        let trim = match grip {
+            Grip::Playhead => self.trim,
+            Grip::In => ((time > frame / 2.0).then_some(time), self.trim.1),
+            Grip::Out => (self.trim.0, (time < last - frame / 2.0).then_some(time)),
+        };
+        if trim == self.trim && time == self.position {
+            return;
+        }
+        if trim != self.trim {
+            self.trim = trim;
+            self.renderer.send(Command::Trim(Trim::Set(trim)));
+        }
+        self.position = time;
+        self.renderer.send(Command::Seek(time));
+        cx.notify();
+    }
+
+    /// The video's place in time under the preview: a line with a mark at the frame on
+    /// screen and the part that is kept. `None` when the asset is not a video.
+    fn render_timeline(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (_, last) = self.video_times()?;
+        let theme = cx.theme();
+        let (line, kept, mark) = (theme.border, theme.muted_foreground, theme.foreground);
+        let (trim, position, grip) = (self.trim, self.position, self.grip);
+        let lab = cx.entity();
+        let seconds = self.asset_info?.video_seconds?;
+
+        let bar = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let inset = px(GRIP_REACH);
+                let track = Track {
+                    left: bounds.origin.x + inset,
+                    width: (bounds.size.width - inset * 2.0).max(px(1.)),
+                };
+                let middle = bounds.origin.y + bounds.size.height / 2.0;
+                let at =
+                    |time: f64| track.left + track.width * (time / last).clamp(0.0, 1.0) as f32;
+                let bar = |left: Pixels, right: Pixels, height: f32| Bounds {
+                    origin: point(left, middle - px(height / 2.0)),
+                    size: size(right - left, px(height)),
+                };
+                window.paint_quad(fill(bar(track.left, track.left + track.width, 2.0), line));
+                // The part that is kept, with an end to hold at each side.
+                let (start, end) = (at(trim.0.unwrap_or(0.0)), at(trim.1.unwrap_or(last)));
+                if trim != (None, None) {
+                    window.paint_quad(fill(bar(start, end, 2.0), kept));
+                }
+                for (edge, held) in [(start, Grip::In), (end, Grip::Out)] {
+                    let color = if grip == Some(held) { mark } else { kept };
+                    window.paint_quad(fill(bar(edge - px(1.5), edge + px(1.5), 10.0), color));
+                }
+                let here = at(position);
+                window.paint_quad(fill(bar(here - px(1.), here + px(1.), 16.0), mark));
+
+                window.on_mouse_event({
+                    let lab = lab.clone();
+                    move |event: &MouseDownEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Bubble
+                            && event.button == MouseButton::Left
+                            && bounds.contains(&event.position)
+                        {
+                            lab.update(cx, |this, cx| {
+                                this.grab_timeline(event.position.x, track, cx)
+                            });
+                        }
+                    }
+                });
+                // The pointer is followed wherever it goes in the window while it holds on.
+                if grip.is_some() {
+                    window.on_mouse_event({
+                        let lab = lab.clone();
+                        move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                lab.update(cx, |this, cx| {
+                                    this.drag_timeline(event.position.x, track, cx)
+                                });
+                            }
+                        }
+                    });
+                    window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Bubble {
+                            lab.update(cx, |this, cx| {
+                                this.grip = None;
+                                cx.notify();
+                            });
+                        }
+                    });
+                }
+            },
+        )
+        .flex_1()
+        .h_full();
+
+        Some(
+            div()
+                .h(px(24.))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .border_t_1()
+                .border_color(theme.border)
+                .child(bar)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .pr_1()
+                        .child(format!("{position:.2} / {seconds:.2} s")),
+                ),
+        )
+    }
+
     /// Moves on to the next size an export can have.
     fn step_export_size(&mut self, cx: &mut Context<Self>) {
         const CHOICES: [Option<u32>; 5] = [None, Some(1080), Some(720), Some(480), Some(360)];
@@ -1496,6 +1683,7 @@ impl Lab {
         };
         let trimmed = self.trim != (None, None);
 
+        let timeline = self.render_timeline(cx);
         let renderer = self.renderer.clone();
         let preview_size = self.preview_size.clone();
         let preview_origin = self.preview_origin.clone();
@@ -1595,6 +1783,7 @@ impl Lab {
                                     )),
                             ),
                     )
+                    .children(timeline)
                     .child(
                         div()
                             .h(px(36.))

@@ -87,6 +87,11 @@ pub struct Video {
     /// Seconds.
     pub duration: f64,
     range: Range,
+    /// Where reading last started, if not at the video's first frame.
+    from: Option<f64>,
+    /// Whether reading stops at the end of the range. It does not after going to a place
+    /// past that end, which reads on to the end of the video.
+    bounded: bool,
 }
 
 /// A part of a video: the times in seconds of its first frame and of its last. `None` is the
@@ -127,6 +132,8 @@ impl Video {
             let (reader, output) = start_reading(&asset, &track, composition.as_deref(), range.0)?;
             Ok(Self {
                 range,
+                from: range.0,
+                bounded: true,
                 frame_rate: track.nominalFrameRate(),
                 #[allow(deprecated)]
                 duration: asset.duration().seconds(),
@@ -142,6 +149,26 @@ impl Video {
     /// Which part of the video is read. A later start is gone to at the next [`Self::rewind`].
     pub fn set_range(&mut self, range: Range) {
         self.range = range;
+        self.bounded = true;
+    }
+
+    /// Starts decoding from the frame on screen `time` seconds into the video.
+    pub fn seek(&mut self, time: f64) -> Result<()> {
+        // SAFETY: As in `open`.
+        unsafe {
+            self.reader.cancelReading();
+            let (reader, output) = start_reading(
+                &self.asset,
+                &self.track,
+                self.composition.as_deref(),
+                Some(time),
+            )?;
+            self.reader = reader;
+            self.output = output;
+        }
+        self.from = Some(time);
+        self.bounded = self.range.1.is_none_or(|end| time <= end + SLACK);
+        Ok(())
     }
 
     /// Starts decoding from the first frame again.
@@ -158,6 +185,8 @@ impl Video {
             self.reader = reader;
             self.output = output;
         }
+        self.from = self.range.0;
+        self.bounded = true;
         Ok(())
     }
 
@@ -173,7 +202,7 @@ impl Video {
                 // Some samples carry no image, such as markers at edit boundaries.
                 if let Some(buffer) = sample.image_buffer() {
                     let mut time = sample.presentation_time_stamp().seconds();
-                    if let Some(start) = self.range.0 {
+                    if let Some(start) = self.from {
                         if time < start - SLACK {
                             continue;
                         }
@@ -182,7 +211,7 @@ impl Video {
                             time = start;
                         }
                     }
-                    if self.range.1.is_some_and(|end| time > end + SLACK) {
+                    if self.bounded && self.range.1.is_some_and(|end| time > end + SLACK) {
                         return None;
                     }
                     return Some(Frame { time, buffer });
