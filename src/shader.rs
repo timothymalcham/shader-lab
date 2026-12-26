@@ -8,9 +8,23 @@ pub const PASSTHROUGH: &str = "fn shade(uv: vec2f) -> vec4f { return src(uv); }"
 /// What puts the finished picture on screen: it reads the smaller copies of the picture when
 /// the picture is shown smaller than it is, which keeps fine detail from shimmering. It draws
 /// the part of the picture that is in view, which starts at `u.mouse` and is `u.tex_size` of
-/// the whole: this shader has no pointer and no second picture to need those for.
-pub const SHOW: &str = "fn shade(uv: vec2f) -> vec4f { \
-     return textureSample(src_tex, src_smp, u.mouse + uv * u.tex_size); }";
+/// the whole: this shader has no pointer and no second picture to need those for. Its second
+/// picture is the asset as it is, shown left of a line `u.time` of the way across the
+/// picture, and nowhere when that is below zero.
+pub const SHOW: &str = "fn shade(uv: vec2f) -> vec4f {
+    let at = u.mouse + uv * u.tex_size;
+    let shaded = textureSample(src_tex, src_smp, at);
+    let original = textureSample(tex_tex, src_smp, at);
+    // How far right of the line this is, in pixels of the screen.
+    let right = (at.x - u.time) * u.resolution.x;
+    if u.time < 0.0 {
+        return shaded;
+    }
+    if abs(right) < 0.75 {
+        return vec4f(1.0);
+    }
+    return select(shaded, original, right < 0.0);
+}";
 
 pub const TEMPLATE: &str = "\
 // The asset at this pixel, unchanged. See shaders/README.md for what's available.

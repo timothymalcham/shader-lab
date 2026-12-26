@@ -79,6 +79,9 @@ agent, shows up in the app at once.
   and press Save, click a preset to apply it, and Delete removes the one that is applied.
   They live in a `.presets` file beside the shader.
 - **Original** shows the asset without the shader.
+- **Split** (⇧⌘B) shows the asset as it is on the left of a line down the picture, and the
+  shaded picture on its right. Drag the line to move it; it stays with the picture when
+  you zoom or pan. Exports are not split.
 - **The timeline** under a video shows where the preview is in it. Click or drag along it
   to go to a frame, playing or paused. The two shorter marks are the ends of the part that
   is kept; drag one and the preview shows the frame it is on.
@@ -105,6 +108,7 @@ agent, shows up in the app at once.
 | ⌘J / ⌘K | Next / previous shader |
 | ⇧⌘J / ⇧⌘K | Next / previous asset |
 | ⌘B | Show the original |
+| ⇧⌘B | Split view: the original beside the shaded picture |
 | ⌘P | Pause or play |
 | ⌘R | Restart the clock and the video |
 | ⌘0 / ⌘1 | Fit the picture in the preview / show it 1:1 |

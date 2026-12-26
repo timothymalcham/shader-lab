@@ -49,6 +49,7 @@ actions!(
         TogglePause,
         Restart,
         ToggleOriginal,
+        ToggleSplit,
         ZoomToFit,
         ZoomToActualSize,
         ExportFrame,
@@ -217,6 +218,8 @@ pub struct Lab {
     export: Export,
     paused: bool,
     original: bool,
+    /// Whether the asset as it is is shown beside the picture.
+    split: bool,
 
     focus_handle: FocusHandle,
     _watcher: Option<notify::RecommendedWatcher>,
@@ -364,6 +367,7 @@ impl Lab {
             export: Export::Idle,
             paused: false,
             original: false,
+            split: false,
             focus_handle: cx.focus_handle(),
             _watcher: watcher,
             _subscriptions: subscriptions,
@@ -1359,6 +1363,13 @@ impl Lab {
         cx.notify();
     }
 
+    /// Shows the asset as it is beside the picture, or the picture alone again.
+    fn toggle_split(&mut self, cx: &mut Context<Self>) {
+        self.split = !self.split;
+        self.renderer.send(Command::Split(self.split));
+        cx.notify();
+    }
+
     fn toggle_original(&mut self, cx: &mut Context<Self>) {
         self.original = !self.original;
         self.renderer.send(Command::Bypass(self.original));
@@ -1818,6 +1829,17 @@ impl Lab {
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.toggle_original(cx)),
                                     ),
+                            )
+                            .child(
+                                Button::new("split")
+                                    .label("Split")
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(self.split)
+                                    .tooltip(
+                                        "The asset as it is on the left of a line. Drag the line.",
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_split(cx))),
                             )
                             .child(
                                 Button::new("zoom-to-fit")
@@ -2333,6 +2355,7 @@ impl Render for Lab {
                 this.renderer.send(Command::Restart);
             }))
             .on_action(cx.listener(|this, _: &ToggleOriginal, _, cx| this.toggle_original(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSplit, _, cx| this.toggle_split(cx)))
             .on_action(cx.listener(|this, _: &ZoomToFit, _, _| {
                 this.renderer.send(Command::Scale(None));
             }))

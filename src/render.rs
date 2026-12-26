@@ -79,6 +79,8 @@ pub enum Command {
     Scale(Option<f32>),
     /// Shows the asset as it is, without the shader.
     Bypass(bool),
+    /// Shows the asset as it is left of a line down the picture, which a drag moves.
+    Split(bool),
     Restart,
     /// Saves the picture as it is now to a PNG file.
     ExportFrame {
@@ -277,6 +279,9 @@ struct Uniforms {
 
 /// The most physical pixels the preview gives a pixel of the picture.
 const MAX_ZOOM: f32 = 32.0;
+/// How near the line of the split view a press has to be to take hold of it, in physical
+/// pixels.
+const SPLIT_REACH: f32 = 12.0;
 
 /// The frame rate of a video made from an asset that has none.
 const STILL_FRAME_RATE: f32 = 30.0;
@@ -429,6 +434,10 @@ struct State {
     center: [f32; 2],
     /// The last [`Event::Scale`] sent.
     reported_scale: Option<(f32, bool)>,
+    /// How far across the picture the line is that has the asset as it is on its left.
+    split: Option<f32>,
+    /// Whether the pointer took hold of that line when its button went down.
+    holds_split: bool,
     /// The part of the video that the preview plays and an export holds.
     trim: Range,
     /// The last [`Event::Trim`] sent.
@@ -670,6 +679,8 @@ impl State {
             zoom: None,
             center: [0.5; 2],
             reported_scale: None,
+            split: None,
+            holds_split: false,
             trim: (None, None),
             reported_trim: (None, None),
             sought: None,
@@ -927,6 +938,14 @@ impl State {
                 self.unpresented = true;
                 return;
             }
+            Command::Pan(..) if self.holds_split => return,
+            Command::Split(on) => {
+                // The line starts in the middle of what is in view.
+                self.split = on.then_some(self.center[0]);
+                self.holds_split = false;
+                self.unpresented = true;
+                return;
+            }
             Command::Pan(x, y) => {
                 let (surface, _) = self.sizes();
                 let middle = (surface[0] / 2.0, surface[1] / 2.0);
@@ -983,6 +1002,23 @@ impl State {
             }
             // The pointer only matters to a shader that reads it.
             Command::Mouse { position, down } => {
+                // A press on the line takes hold of it, and it follows the pointer until
+                // the button is let go. Shaders are not told of that drag.
+                if down && !self.mouse_down && !self.holds_split {
+                    let [x, _, width, _] = self.picture_rect();
+                    self.holds_split = self
+                        .split
+                        .is_some_and(|split| (x + split * width - position.0).abs() <= SPLIT_REACH);
+                }
+                if self.holds_split {
+                    if down {
+                        self.split = Some(self.over_picture(position)[0]);
+                        self.unpresented = true;
+                    } else {
+                        self.holds_split = false;
+                    }
+                    return;
+                }
                 let mouse = self.over_picture(position);
                 let moved = (mouse, down) != (self.mouse, self.mouse_down);
                 self.mouse = mouse;
@@ -1109,7 +1145,8 @@ impl State {
             | Command::Pan(..)
             | Command::Scale(..)
             | Command::Trim(..)
-            | Command::Seek(..) => {}
+            | Command::Seek(..)
+            | Command::Split(..) => {}
             Command::Bypass(bypass) => self.bypass = bypass,
             Command::Restart => {
                 self.time = 0.0;
@@ -1304,7 +1341,7 @@ impl State {
             &self.passes[0].params_buffer,
             &shown,
             &self.blank,
-            &self.blank,
+            &self.texture,
             &self.sampler,
         );
         let shows_pixels = create_bind_group(
@@ -1314,7 +1351,7 @@ impl State {
             &self.passes[0].params_buffer,
             &shown,
             &self.blank,
-            &self.blank,
+            &self.texture,
             &self.pixel_sampler,
         );
         let texture_mips = textures
@@ -1749,14 +1786,6 @@ impl State {
         // The preview has to put its own values back.
         self.dirty = true;
 
-        let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: u64::from(stride) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
         let view = target.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
         // A file of another size than the chain draws at gets what the chain drew made
@@ -1786,8 +1815,27 @@ impl State {
                 [0.0, 0.0, width as f32, height as f32],
                 (width, height),
                 false,
+                None,
             );
         }
+        self.read_back(encoder, target)
+    }
+
+    /// Runs what `encoder` holds, and returns the pixels of `target` as tightly packed rows
+    /// in its format.
+    fn read_back(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+        target: &wgpu::Texture,
+    ) -> Result<Vec<u8>> {
+        let (width, height) = (target.width(), target.height());
+        let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(stride) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -1814,6 +1862,7 @@ impl State {
         for row in padded.chunks_exact(stride as usize) {
             pixels.extend_from_slice(&row[..(width * 4) as usize]);
         }
+        drop(padded);
         Ok(pixels)
     }
 
@@ -2078,6 +2127,7 @@ impl State {
         [x, y, width, height]: [f32; 4],
         bounds: (u32, u32),
         pixels: bool,
+        split: Option<f32>,
     ) {
         let (asset_width, asset_height) = (targets.size.0 as f32, targets.size.1 as f32);
         // Only the part of it that is in view is drawn, however far it is zoomed in.
@@ -2092,13 +2142,17 @@ impl State {
             self.draw_mips(encoder, self.config.format, &targets.shown_mips.0[..needed]);
             targets.mipped = needed;
         }
+        // The asset as it is, beside the picture, is made smaller the same way.
+        if split.is_some() && needed > 0 && !self.texture_mipped.replace(true) {
+            self.draw_mips(encoder, self.texture.format(), &self.texture_mips.0);
+        }
         self.queue.write_buffer(
             &self.show_uniform_buffer,
             0,
             bytemuck::bytes_of(&Uniforms {
                 resolution: [width, height],
                 asset_size: [asset_width, asset_height],
-                time: 0.0,
+                time: split.unwrap_or(-1.0),
                 delta: 0.0,
                 frame: 0,
                 mouse_down: 0.0,
@@ -2190,6 +2244,8 @@ impl State {
             (self.config.width, self.config.height),
             // Zoomed in, the picture's own pixels are what there is to see.
             self.zoom.is_some_and(|zoom| zoom >= 1.0),
+            // Beside the asset as it is, there is nothing to see of the asset as it is.
+            self.split.filter(|_| !self.bypass),
         );
         self.targets = Some(targets);
         self.queue.submit([encoder.finish()]);

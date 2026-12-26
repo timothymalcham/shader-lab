@@ -697,3 +697,98 @@ fn a_video_is_gone_through_by_hand() {
     state.handle(Command::Trim(Trim::Set((Some(2.0), Some(1.0)))));
     assert_eq!(state.trim, (Some(1.0), Some(1.5)));
 }
+
+/// In the split view the asset as it is is left of a line and the picture right of it. A
+/// drag that starts on the line moves it, and none of that draws the shaders again.
+#[test]
+fn the_asset_is_shown_beside_the_picture() {
+    let (mut state, _events) = headless();
+    let picture = root().join("tests/fixtures/picture.png");
+    state.handle(Command::Asset(Some(picture.clone())));
+    state.handle(Command::Chain {
+        passes: vec![PassSource {
+            source: "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0 - src(uv).rgb, 1.0); }"
+                .to_string(),
+            values: Vec::new(),
+            off: false,
+        }],
+        id: 0,
+        restart: true,
+    });
+
+    let (width, height) = (480, 300);
+    let target = state.create_export_target(width, height);
+    let mut targets = state.create_targets(width, height);
+    let mut encoder = state.device.create_command_encoder(&Default::default());
+    let shown = base_view(&targets.shown);
+    state.draw_chain(
+        &mut encoder,
+        &mut targets,
+        &shown,
+        None,
+        wgpu::Color::BLACK,
+        0.0,
+        0.0,
+        0,
+    );
+    state.show_picture(
+        &mut encoder,
+        &mut targets,
+        &target.create_view(&Default::default()),
+        wgpu::Color::BLACK,
+        [0.0, 0.0, width as f32, height as f32],
+        (width, height),
+        false,
+        Some(0.25),
+    );
+    let drawn = state.read_back(encoder, &target).unwrap();
+    let swapped = state.config.format == wgpu::TextureFormat::Bgra8Unorm;
+    let drawn_at = |x: u32, y: u32| {
+        let at = ((y * width + x) * 4) as usize;
+        match swapped {
+            true => [drawn[at + 2], drawn[at + 1], drawn[at]],
+            false => [drawn[at], drawn[at + 1], drawn[at + 2]],
+        }
+    };
+    let asset = image::open(&picture).unwrap().to_rgb8();
+    let near = |a: [u8; 3], b: [u8; 3]| (0..3).all(|channel| a[channel].abs_diff(b[channel]) <= 4);
+    for y in [20, 150, 280] {
+        for x in [10, 60, 110] {
+            assert!(
+                near(drawn_at(x, y), asset.get_pixel(x, y).0),
+                "left of the line"
+            );
+        }
+        for x in [130, 300, 470] {
+            let turned = asset.get_pixel(x, y).0.map(|channel| 255 - channel);
+            assert!(near(drawn_at(x, y), turned), "right of the line");
+        }
+        assert_eq!(drawn_at(120, y), [255; 3], "the line");
+    }
+
+    // The picture fills a preview of its own size.
+    state.handle(Command::Resize(480, 300));
+    state.handle(Command::Split(true));
+    assert_eq!(state.split, Some(0.5));
+    state.dirty = false;
+    let mouse = state.mouse;
+    let at = |x: f32, down: bool| Command::Mouse {
+        position: (x, 100.0),
+        down,
+    };
+    state.handle(at(244.0, true));
+    state.handle(Command::Pan(50.0, 0.0));
+    state.handle(at(120.0, true));
+    assert_eq!(state.split, Some(0.25));
+    state.handle(at(120.0, false));
+    assert_eq!((state.mouse, state.dirty), (mouse, false));
+    assert_eq!(state.picture_rect(), [0.0, 0.0, 480.0, 300.0]);
+
+    // A press away from the line is the shaders' to read, and leaves the line alone.
+    state.handle(at(400.0, true));
+    state.handle(at(300.0, true));
+    assert_eq!(state.split, Some(0.25));
+    assert_ne!(state.mouse, mouse);
+    state.handle(Command::Split(false));
+    assert_eq!(state.split, None);
+}
