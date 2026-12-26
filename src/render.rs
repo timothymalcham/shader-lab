@@ -6,8 +6,13 @@ use crate::{
     video::{Frame, Video, Writer},
 };
 use anyhow::{Context as _, Result};
+use objc2_metal::{
+    MTLDevice as _, MTLPixelFormat, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+};
 use std::{
     borrow::Cow,
+    cell::RefCell,
+    collections::VecDeque,
     ffi::c_void,
     path::{Path, PathBuf},
     ptr::NonNull,
@@ -240,7 +245,8 @@ struct Targets {
     history_mips: Vec<Option<[Mips; 2]>>,
     shown_mips: Mips,
     /// Whether `shown` has its smaller copies.
-    mipped: bool,
+    /// How many of the shown picture's smaller copies hold the picture it has now.
+    mipped: usize,
     /// Whether `shown` has a picture yet.
     drawn: bool,
 }
@@ -280,6 +286,12 @@ struct State {
 
     texture: wgpu::Texture,
     texture_mips: Mips,
+    /// Whether the asset's smaller copies hold the picture the asset has now.
+    texture_mipped: std::cell::Cell<bool>,
+    /// A frame of video still where the decoder left it, on its way into `texture`.
+    incoming: RefCell<Option<(wgpu::Texture, Frame)>>,
+    /// The frames the GPU may not have finished reading, kept from being decoded over.
+    in_flight: RefCell<VecDeque<(wgpu::Texture, Frame)>>,
     /// What draws a texture of each format into its next smaller copy.
     mip_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     /// What puts the finished picture on screen.
@@ -495,6 +507,9 @@ impl State {
             targets: None,
             texture,
             texture_mips: Mips(Vec::new()),
+            texture_mipped: Default::default(),
+            incoming: Default::default(),
+            in_flight: Default::default(),
             mip_pipelines,
             show,
             mip_params_buffer,
@@ -917,7 +932,7 @@ impl State {
             texture_mips,
             history_mips,
             shown_mips,
-            mipped: false,
+            mipped: 0,
             size: (width, height),
             textures,
             history,
@@ -954,13 +969,13 @@ impl State {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         format: wgpu::TextureFormat,
-        mips: &Mips,
+        mips: &[(wgpu::BindGroup, wgpu::TextureView)],
     ) {
         let Some((_, pipeline)) = self.mip_pipelines.iter().find(|(made, _)| *made == format)
         else {
             return;
         };
-        for (reads, level) in &mips.0 {
+        for (reads, level) in mips {
             let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -997,6 +1012,21 @@ impl State {
         delta: f32,
         frame: u32,
     ) {
+        // A frame of video goes from the decoder's memory to the asset's on the GPU.
+        if let Some((frame, held)) = self.incoming.borrow_mut().take() {
+            if frame.size() == self.texture.size() && frame.format() == self.texture.format() {
+                encoder.copy_texture_to_texture(
+                    frame.as_image_copy(),
+                    self.texture.as_image_copy(),
+                    frame.size(),
+                );
+            }
+            let mut in_flight = self.in_flight.borrow_mut();
+            in_flight.push_back((frame, held));
+            while in_flight.len() > 3 {
+                in_flight.pop_front();
+            }
+        }
         let size = [targets.size.0 as f32, targets.size.1 as f32];
         let turn = targets.turn;
         // Showing the original is the first pass alone, drawing what it reads.
@@ -1054,13 +1084,18 @@ impl State {
             // A pass that reads its input blurred needs the input's smaller copies.
             if pass.blurs && pass.pipeline.is_some() && !self.bypass {
                 match index {
-                    0 => self.draw_mips(encoder, self.texture.format(), &self.texture_mips),
+                    // The asset's copies last until the asset changes.
+                    0 => {
+                        if !self.texture_mipped.replace(true) {
+                            self.draw_mips(encoder, self.texture.format(), &self.texture_mips.0);
+                        }
+                    }
                     _ => {
                         let mips = match &targets.history_mips[index - 1] {
                             Some(history) => &history[turn],
                             None => &targets.texture_mips[(index - 1) % 2],
                         };
-                        self.draw_mips(encoder, self.config.format, mips);
+                        self.draw_mips(encoder, self.config.format, &mips.0);
                     }
                 }
             }
@@ -1293,6 +1328,8 @@ impl State {
     }
 
     fn load_asset(&mut self, path: Option<&Path>) -> Result<AssetInfo> {
+        self.incoming.borrow_mut().take();
+        self.texture_mipped.set(false);
         let Some(path) = path else {
             let (width, height, pixels) = test_card();
             self.playback = None;
@@ -1353,6 +1390,7 @@ impl State {
         }
         self.texture = create_texture(&self.device, width, height, format);
         self.texture_mips = self.create_mips(&self.texture);
+        self.texture_mipped.set(false);
         self.targets = None;
     }
 
@@ -1360,8 +1398,78 @@ impl State {
         if frame.size() != (self.texture.width(), self.texture.height()) {
             return;
         }
-        frame.with_bytes(|bytes, stride| write_texture(&self.queue, &self.texture, bytes, stride));
+        // The GPU reads the frame from where the decoder left it when it can. Copying it
+        // through this process costs more than everything else a frame takes.
+        let adopted = self.adopt(frame).map(|texture| (texture, frame.clone()));
+        if adopted.is_none() {
+            frame.with_bytes(|bytes, stride| {
+                write_texture(&self.queue, &self.texture, bytes, stride)
+            });
+        }
+        *self.incoming.borrow_mut() = adopted;
+        self.texture_mipped.set(false);
         self.dirty = true;
+    }
+
+    /// Wraps a frame's memory as a texture, without copying it.
+    fn adopt(&self, frame: &Frame) -> Option<wgpu::Texture> {
+        let surface = frame.surface()?;
+        let (width, height) = frame.size();
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        // SAFETY: The texture is made by the device it is given to, with the format, size
+        // and levels it is described as. Metal keeps the surface for as long as the texture.
+        unsafe {
+            let raw = {
+                let device = self.device.as_hal::<wgpu::hal::api::Metal>()?;
+                let descriptor =
+                    MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                        MTLPixelFormat::BGRA8Unorm,
+                        width as usize,
+                        height as usize,
+                        false,
+                    );
+                descriptor.setUsage(MTLTextureUsage::ShaderRead);
+                device
+                    .raw_device()
+                    .newTextureWithDescriptor_iosurface_plane(&descriptor, &surface, 0)?
+            };
+            let texture = wgpu::hal::metal::Device::texture_from_raw(
+                raw,
+                format,
+                MTLTextureType::Type2D,
+                1,
+                1,
+                wgpu::hal::CopyExtent {
+                    width,
+                    height,
+                    depth: 1,
+                },
+                None,
+            );
+            Some(
+                self.device
+                    .create_texture_from_hal::<wgpu::hal::api::Metal>(
+                        texture,
+                        &wgpu::TextureDescriptor {
+                            label: None,
+                            size: wgpu::Extent3d {
+                                width,
+                                height,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format,
+                            usage: wgpu::TextureUsages::COPY_SRC,
+                            view_formats: &[],
+                            texture_binding_view_dimension: None,
+                        },
+                        wgpu::TextureUses::COPY_SRC,
+                        true,
+                    ),
+            )
+        }
     }
 
     fn advance_video(&mut self, delta: f64) {
@@ -1463,7 +1571,7 @@ impl State {
                 self.frame,
             );
             targets.drawn = true;
-            targets.mipped = false;
+            targets.mipped = 0;
             self.frame = self.frame.wrapping_add(1);
             self.dirty = false;
         }
@@ -1477,9 +1585,16 @@ impl State {
         let x = ((surface_width - width) / 2.0).floor();
         let y = ((surface_height - height) / 2.0).floor();
         // A picture shown smaller than it is reads its smaller copies.
-        if width < asset_width && !targets.mipped {
-            self.draw_mips(&mut encoder, self.config.format, &targets.shown_mips);
-            targets.mipped = true;
+        // Only the copies near the size it is shown at are read, so only those are made.
+        let needed =
+            ((asset_width / width).log2().ceil().max(0.0) as usize).min(targets.shown_mips.0.len());
+        if targets.mipped < needed {
+            self.draw_mips(
+                &mut encoder,
+                self.config.format,
+                &targets.shown_mips.0[..needed],
+            );
+            targets.mipped = needed;
         }
         self.queue.write_buffer(
             &self.show_uniform_buffer,

@@ -93,7 +93,8 @@ agent, shows up in the app at once.
 - Nothing is drawn unless something changed. A still image under a shader that doesn't use
   time is drawn once and then left alone. A video is drawn at the video's
   frame rate, and only a shader that uses time is drawn at the display's.
-- Video is decoded by the system's hardware decoder.
+- Video is decoded by the system's hardware decoder. The GPU reads each frame from the
+  memory the decoder left it in, so no frame is copied through the app.
 
 ## Layout of the code
 

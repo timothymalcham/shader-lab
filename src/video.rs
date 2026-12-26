@@ -17,17 +17,20 @@ use objc2_core_foundation::{CFRetained, CFString};
 use objc2_core_media::{CMFormatDescription, CMSampleBuffer, CMTime};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
-    CVPixelBufferGetHeight, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress,
-    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey,
+    CVPixelBufferGetHeight, CVPixelBufferGetIOSurface, CVPixelBufferGetWidth,
+    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
     kCVPixelFormatType_32BGRA,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSURL};
+use objc2_io_surface::IOSurfaceRef;
 use std::{
     path::Path,
     ptr::NonNull,
     time::{Duration, Instant},
 };
 
+#[derive(Clone)]
 pub struct Frame {
     /// Seconds from the start of the video.
     pub time: f64,
@@ -40,6 +43,12 @@ impl Frame {
             CVPixelBufferGetWidth(&self.buffer) as u32,
             CVPixelBufferGetHeight(&self.buffer) as u32,
         )
+    }
+
+    /// The memory the decoder left the frame in, which the GPU can read where it is. `None`
+    /// for a frame that is in ordinary memory.
+    pub fn surface(&self) -> Option<CFRetained<IOSurfaceRef>> {
+        CVPixelBufferGetIOSurface(Some(&self.buffer))
     }
 
     /// Calls `f` with the frame's BGRA bytes and the length of a row in bytes.
@@ -161,7 +170,12 @@ unsafe fn start_reading(
         let format_key = &*(kCVPixelBufferPixelFormatTypeKey as *const CFString as *const NSString);
         let format = NSNumber::new_u32(kCVPixelFormatType_32BGRA);
         let format: &AnyObject = &format;
-        let settings = NSDictionary::from_slices(&[format_key], &[format]);
+        // Frames the GPU can read where they are, without a copy through this process.
+        let metal_key =
+            &*(kCVPixelBufferMetalCompatibilityKey as *const CFString as *const NSString);
+        let metal = NSNumber::new_bool(true);
+        let metal: &AnyObject = &metal;
+        let settings = NSDictionary::from_slices(&[format_key, metal_key], &[format, metal]);
 
         let output: Retained<AVAssetReaderOutput> = match composition {
             Some(composition) => {

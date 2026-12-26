@@ -227,3 +227,59 @@ fn renders_match_the_saved_pictures() {
         problems.join("\n")
     );
 }
+
+/// A frame of video is handed to the GPU where the decoder left it. What is drawn from it
+/// has to be what the decoder wrote.
+#[test]
+fn video_frames_are_drawn_as_decoded() {
+    let path = root().join("tests/fixtures/tone.mp4");
+    let (mut state, _events) = headless();
+    state.handle(Command::Asset(Some(path.clone())));
+    state.handle(Command::Chain {
+        passes: vec![PassSource {
+            source: std::fs::read_to_string(root().join("shaders/passthrough.wgsl")).unwrap(),
+            values: Vec::new(),
+            off: false,
+        }],
+        id: 0,
+        restart: true,
+    });
+    assert!(
+        state.incoming.borrow().is_some(),
+        "the frame was copied instead of handed over"
+    );
+
+    let (width, height) = (state.texture.width(), state.texture.height());
+    let target = state.create_export_target(width, height);
+    let mut targets = state.create_targets(width, height);
+    let drawn = state
+        .render_to(&target, &mut targets, 0.0, 1.0 / 30.0, 0)
+        .unwrap();
+
+    let decoded = Video::open(&path)
+        .unwrap()
+        .next_frame()
+        .unwrap()
+        .with_bytes(|bytes, stride| {
+            bytes
+                .chunks(stride as usize)
+                .flat_map(|row| row[..width as usize * 4].to_vec())
+                .collect::<Vec<u8>>()
+        })
+        .unwrap();
+    assert_eq!(drawn.len(), decoded.len());
+    let swapped = state.config.format != wgpu::TextureFormat::Bgra8Unorm;
+    let different = drawn
+        .chunks_exact(4)
+        .zip(decoded.chunks_exact(4))
+        .filter(|(drawn, decoded)| {
+            let drawn = match swapped {
+                true => [drawn[2], drawn[1], drawn[0]],
+                false => [drawn[0], drawn[1], drawn[2]],
+            };
+            (0..3).any(|channel| drawn[channel].abs_diff(decoded[channel]) > CHANNEL_TOLERANCE)
+        })
+        .count();
+    assert_eq!(different, 0, "of {} pixels", drawn.len() / 4);
+    assert!(decoded.iter().any(|&byte| byte > 32), "the frame is blank");
+}
