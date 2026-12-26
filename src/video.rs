@@ -1,19 +1,20 @@
 //! Hardware video decoding and encoding through AVFoundation. Frames are BGRA pixel buffers.
+//! Sound is not decoded: an export copies it from its source as it is.
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use objc2::{rc::Retained, runtime::AnyObject};
 use objc2_av_foundation::{
     AVAssetReader, AVAssetReaderOutput, AVAssetReaderStatus, AVAssetReaderTrackOutput,
     AVAssetReaderVideoCompositionOutput, AVAssetTrack, AVAssetWriter, AVAssetWriterInput,
-    AVAssetWriterInputPixelBufferAdaptor, AVFileTypeMPEG4, AVMediaTypeVideo, AVURLAsset,
-    AVVideoAverageBitRateKey, AVVideoCodecKey, AVVideoCodecTypeH264,
+    AVAssetWriterInputPixelBufferAdaptor, AVFileTypeMPEG4, AVMediaTypeAudio, AVMediaTypeVideo,
+    AVURLAsset, AVVideoAverageBitRateKey, AVVideoCodecKey, AVVideoCodecTypeH264,
     AVVideoColorPrimaries_ITU_R_709_2, AVVideoColorPrimariesKey, AVVideoColorPropertiesKey,
     AVVideoComposition, AVVideoCompressionPropertiesKey, AVVideoHeightKey,
     AVVideoTransferFunction_ITU_R_709_2, AVVideoTransferFunctionKey, AVVideoWidthKey,
     AVVideoYCbCrMatrix_ITU_R_709_2, AVVideoYCbCrMatrixKey,
 };
 use objc2_core_foundation::{CFRetained, CFString};
-use objc2_core_media::CMTime;
+use objc2_core_media::{CMFormatDescription, CMSampleBuffer, CMTime};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
     CVPixelBufferGetHeight, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress,
@@ -21,7 +22,11 @@ use objc2_core_video::{
     kCVPixelFormatType_32BGRA,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSURL};
-use std::{path::Path, ptr::NonNull, time::Duration};
+use std::{
+    path::Path,
+    ptr::NonNull,
+    time::{Duration, Instant},
+};
 
 pub struct Frame {
     /// Seconds from the start of the video.
@@ -193,8 +198,71 @@ unsafe fn start_reading(
     }
 }
 
+/// The sound of a video on its way into another file, still encoded as it was.
+struct Audio {
+    reader: Retained<AVAssetReader>,
+    output: Retained<AVAssetReaderTrackOutput>,
+    input: Retained<AVAssetWriterInput>,
+    /// The sample that is next to be written.
+    pending: Option<Retained<CMSampleBuffer>>,
+    /// Whether all of it has been written.
+    finished: bool,
+}
+
+/// The kinds of sound an MP4 file can hold as they are.
+const COPIED_AUDIO: [&[u8; 4]; 4] = [b"aac ", b"alac", b"ac-3", b".mp3"];
+
+impl Audio {
+    /// Starts reading the first audio track of the file at `source`. `None` when it has no
+    /// sound, or sound of a kind that an MP4 file cannot hold without encoding it again.
+    unsafe fn open(source: &Path) -> Option<Self> {
+        unsafe {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(source.to_str()?));
+            let asset = AVURLAsset::URLAssetWithURL_options(&url, None);
+            #[allow(deprecated)]
+            let track = asset.tracksWithMediaType(AVMediaTypeAudio?).firstObject()?;
+            let description = track.formatDescriptions().firstObject()?;
+            // SAFETY: A track's format descriptions are CMFormatDescriptions.
+            let description = &*(Retained::as_ptr(&description) as *const CMFormatDescription);
+            let kind = description.media_sub_type().to_be_bytes();
+            if !COPIED_AUDIO.contains(&&kind) {
+                return None;
+            }
+
+            let reader = AVAssetReader::assetReaderWithAsset_error(&asset).ok()?;
+            // No settings: the samples come out as the file holds them.
+            let output = AVAssetReaderTrackOutput::assetReaderTrackOutputWithTrack_outputSettings(
+                &track, None,
+            );
+            output.setAlwaysCopiesSampleData(false);
+            if !reader.canAddOutput(&output) {
+                return None;
+            }
+            reader.addOutput(&output);
+            if !reader.startReading() {
+                return None;
+            }
+            let input =
+                AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings_sourceFormatHint(
+                    AVMediaTypeAudio?,
+                    None,
+                    Some(description),
+                );
+            input.setExpectsMediaDataInRealTime(false);
+            Some(Self {
+                reader,
+                output,
+                input,
+                pending: None,
+                finished: false,
+            })
+        }
+    }
+}
+
 /// Encodes BGRA frames into an H.264 MP4 file.
 pub struct Writer {
+    audio: Option<Audio>,
     writer: Retained<AVAssetWriter>,
     input: Retained<AVAssetWriterInput>,
     adaptor: Retained<AVAssetWriterInputPixelBufferAdaptor>,
@@ -203,8 +271,15 @@ pub struct Writer {
 }
 
 impl Writer {
-    /// Starts a file at `path`, which must not exist. The sides must be even.
-    pub fn create(path: &Path, width: u32, height: u32, frame_rate: f32) -> Result<Self> {
+    /// Starts a file at `path`, which must not exist. The sides must be even. The file gets
+    /// the sound of the video at `audio_from`, if it has any that can be copied.
+    pub fn create(
+        path: &Path,
+        width: u32,
+        height: u32,
+        frame_rate: f32,
+        audio_from: Option<&Path>,
+    ) -> Result<Self> {
         let path = path.to_str().context("the path is not valid UTF-8")?;
         // SAFETY: Plain AVFoundation calls with valid arguments, used from this thread only.
         unsafe {
@@ -277,11 +352,18 @@ impl Writer {
                 bail!("the video cannot be encoded at {width} × {height}");
             }
             writer.addInput(&input);
+            let audio = audio_from
+                .and_then(|source| Audio::open(source))
+                .filter(|audio| writer.canAddInput(&audio.input));
+            if let Some(audio) = &audio {
+                writer.addInput(&audio.input);
+            }
             if !writer.startWriting() {
                 bail!("the file cannot be written: {}", failure(&writer));
             }
             writer.startSessionAtSourceTime(CMTime::new(0, 600));
             Ok(Self {
+                audio,
                 writer,
                 input,
                 adaptor,
@@ -295,14 +377,19 @@ impl Writer {
     pub fn append(&mut self, bgra: &[u8], time: f64) -> Result<()> {
         let (width, height) = (self.width as usize, self.height as usize);
         assert_eq!(bgra.len(), width * height * 4);
+        // The sound goes in alongside the frames it plays with.
+        while self.copy_audio(Some(time))? {}
         // SAFETY: The pixel buffer is written between lock and unlock, within its bounds.
         unsafe {
-            // The encoder takes frames at its own pace.
+            // The encoder takes frames at its own pace. The file also keeps the picture and
+            // the sound in step, and takes no more frames while it is waiting for sound.
             while !self.input.isReadyForMoreMediaData() {
                 if self.writer.status() != objc2_av_foundation::AVAssetWriterStatus::Writing {
                     bail!("encoding failed: {}", failure(&self.writer));
                 }
-                std::thread::sleep(Duration::from_millis(2));
+                if !self.copy_audio(None)? {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
             }
 
             let mut buffer = std::ptr::null_mut();
@@ -341,11 +428,59 @@ impl Writer {
         Ok(())
     }
 
+    /// Writes the next piece of sound, if the file is ready for it and it starts no later
+    /// than `until` seconds into the video. Returns whether it wrote one.
+    fn copy_audio(&mut self, until: Option<f64>) -> Result<bool> {
+        let Some(audio) = &mut self.audio else {
+            return Ok(false);
+        };
+        // SAFETY: As in `create`.
+        unsafe {
+            if audio.finished {
+                return Ok(false);
+            }
+            if audio.pending.is_none() {
+                audio.pending = audio.output.copyNextSampleBuffer();
+            }
+            let Some(sample) = &audio.pending else {
+                // The file takes no more frames while it expects sound to go with them.
+                audio.input.markAsFinished();
+                audio.reader.cancelReading();
+                audio.finished = true;
+                return Ok(false);
+            };
+            let time = sample.presentation_time_stamp().seconds();
+            if until.is_some_and(|until| time > until) || !audio.input.isReadyForMoreMediaData() {
+                return Ok(false);
+            }
+            if !audio.input.appendSampleBuffer(sample) {
+                bail!("the sound could not be written: {}", failure(&self.writer));
+            }
+            audio.pending = None;
+            Ok(true)
+        }
+    }
+
     /// Completes the file.
-    pub fn finish(self) -> Result<()> {
+    pub fn finish(mut self) -> Result<()> {
         // SAFETY: As in `create`.
         unsafe {
             self.input.markAsFinished();
+            // The sound that plays with the last frames, and any that runs on after them.
+            let mut waiting_since = Instant::now();
+            loop {
+                if self.copy_audio(None)? {
+                    waiting_since = Instant::now();
+                } else if self.audio.as_ref().is_none_or(|audio| audio.finished) {
+                    break;
+                } else if self.writer.status() != objc2_av_foundation::AVAssetWriterStatus::Writing
+                    || waiting_since.elapsed() > Duration::from_secs(30)
+                {
+                    bail!("the sound could not be written: {}", failure(&self.writer));
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
             #[allow(deprecated)]
             if !self.writer.finishWriting() {
                 bail!("the file could not be completed: {}", failure(&self.writer));
@@ -383,7 +518,7 @@ mod tests {
         std::fs::remove_file(&path).ok();
         let (width, height) = (64, 48);
 
-        let mut writer = Writer::create(&path, width, height, 30.0).unwrap();
+        let mut writer = Writer::create(&path, width, height, 30.0, None).unwrap();
         for index in 0..10u8 {
             // Solid blue, then solid red.
             let pixel = if index < 5 {
@@ -412,6 +547,44 @@ mod tests {
         assert!(blue > 200 && red < 50, "the first frame is not blue");
         let [blue, _, red] = center(&frames[9]);
         assert!(red > 200 && blue < 50, "the last frame is not red");
+        std::fs::remove_file(&path).ok();
+    }
+
+    fn audio_seconds(path: &Path) -> Option<f64> {
+        // SAFETY: As in `Video::open`.
+        unsafe {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(path.to_str()?));
+            let asset = AVURLAsset::URLAssetWithURL_options(&url, None);
+            #[allow(deprecated)]
+            let track = asset.tracksWithMediaType(AVMediaTypeAudio?).firstObject()?;
+            Some(track.timeRange().duration.seconds())
+        }
+    }
+
+    #[test]
+    fn sound_is_copied_from_the_source() {
+        // Four seconds of test pattern with a tone: long enough that the file stops taking
+        // frames until it is given the sound that goes with them.
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tone.mp4");
+        let path =
+            std::env::temp_dir().join(format!("shader-lab-sound-{}.mp4", std::process::id()));
+        std::fs::remove_file(&path).ok();
+        let (width, height) = (640, 360);
+
+        let mut writer = Writer::create(&path, width, height, 30.0, Some(&source)).unwrap();
+        let frame = [0u8, 0, 0, 255].repeat((width * height) as usize);
+        // A second more of frames than there is sound, which must not hold up the end.
+        for index in 0..150u8 {
+            writer.append(&frame, f64::from(index) / 30.0).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let seconds = audio_seconds(&path).expect("the file has no sound");
+        assert!(
+            (3.9..4.2).contains(&seconds),
+            "the sound is {seconds} s long"
+        );
+        assert_eq!(audio_seconds(&source).map(f64::round), Some(4.0));
         std::fs::remove_file(&path).ok();
     }
 }

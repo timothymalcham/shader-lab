@@ -1089,7 +1089,8 @@ impl State {
         let (width, height) = (self.texture.width() & !1, self.texture.height() & !1);
         let target = self.create_export_target(width, height);
         let mut targets = self.create_targets(width, height);
-        let mut writer = Writer::create(path, width, height, frame_rate)?;
+        let mut writer =
+            Writer::create(path, width, height, frame_rate, self.video_path.as_deref())?;
 
         let result = (|| {
             let mut start = None;

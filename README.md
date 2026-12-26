@@ -69,7 +69,8 @@ agent, shows up in the app at once.
   whole video through the shader. An image becomes a video too, 30 frames a second with the
   shaders' clock starting at zero, for the length on the button beside Export MP4 (click it
   to change: 2, 5, 10, 30 or 60 seconds). Both are at the asset's own size and go to
-  `exports/`, which git ignores. An MP4 has no sound.
+  `exports/`, which git ignores. An exported video keeps the sound of the video it was
+  made from, copied as it is (AAC, Apple Lossless, AC-3 or MP3; other kinds are left out).
 
 | Key | Action |
 | --- | --- |
@@ -101,7 +102,7 @@ agent, shows up in the app at once.
 | `src/prelude.wgsl` | The WGSL appended to every shader. |
 | `src/presets.rs` | The `.presets` file format. |
 | `src/looks.rs` | The `.look` file format. |
-| `src/video.rs` | Video decoding and encoding. |
+| `src/video.rs` | Video decoding and encoding, and copying a video's sound into an export. |
 | `src/library.rs` | Scans and watches `shaders/` and `assets/`. |
 
 ## Building
