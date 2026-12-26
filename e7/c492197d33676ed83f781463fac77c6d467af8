@@ -1,0 +1,70 @@
+README.md
+  s_490e4a64191cd7::t_b4503bc4cf7571 105
+shaders/README.md
+  s_490e4a64191cd7::t_b4503bc4cf7571 183-187
+src/render.rs
+  s_490e4a64191cd7::t_10000cbb5819c9 142,258-259,316,324,340-353,669-673,1432-1435,1439,1729-1731
+"tests/renders/chain - kuwahara, halftone, crt.look"
+  s_490e4a64191cd7::t_fa82c0a6bc8dd9 12
+  s_490e4a64191cd7::t_10000cbb5819c9 1-11
+  s_490e4a64191cd7::t_4ee4f07a2e89a7 13-15
+src/render/tests.rs
+  s_490e4a64191cd7::t_fa82c0a6bc8dd9 3-4,49,67-69,162,165-184
+  s_490e4a64191cd7::t_10000cbb5819c9 1-2,5-48,50-66,70-161,163-164,185-229
+"tests/renders/chain - pass switched off.look"
+  s_490e4a64191cd7::t_10000cbb5819c9 1-15
+  s_490e4a64191cd7::t_fa82c0a6bc8dd9 16
+  s_490e4a64191cd7::t_4fd9bc14476df5 17-19
+"tests/renders/chain - feedback then crt.look"
+  s_490e4a64191cd7::t_fa82c0a6bc8dd9 8
+  s_490e4a64191cd7::t_10000cbb5819c9 1-7
+  s_490e4a64191cd7::t_0c0a84f587b92d 9-11
+"tests/renders/chain - same shader twice.look"
+  s_490e4a64191cd7::t_10000cbb5819c9 1-6,8-9
+  s_490e4a64191cd7::t_fa82c0a6bc8dd9 7
+  s_490e4a64191cd7::t_221e1f00ad2183 10-12
+CLAUDE.md
+  s_490e4a64191cd7::t_b4503bc4cf7571 13-17
+tests/renders/chromatic-aberration.look
+  s_490e4a64191cd7::t_fa82c0a6bc8dd9 2
+  s_490e4a64191cd7::t_7c52b6cb5460c1 1
+tests/renders/crt.look
+  s_490e4a64191cd7::t_fa82c0a6bc8dd9 2
+  s_490e4a64191cd7::t_887c2ad0539f17 1,3-5
+"tests/renders/chain - blur after a pass.look"
+  s_490e4a64191cd7::t_10000cbb5819c9 1,6-10
+  s_490e4a64191cd7::t_fa82c0a6bc8dd9 2
+  s_490e4a64191cd7::t_29af4832e72df9 3-5
+tests/renders/bloom.look
+  s_490e4a64191cd7::t_8ee7ece0ba0216 1-4
+tests/renders/dither.look
+  s_490e4a64191cd7::t_fa1eb9dee3728a 1-6
+tests/renders/echo.look
+  s_490e4a64191cd7::t_25f3aae0363077 1-5
+tests/renders/glitch.look
+  s_490e4a64191cd7::t_c7baea35cb43b7 1-5
+tests/renders/halftone.look
+  s_490e4a64191cd7::t_baf52d19957b65 1-6
+tests/renders/kuwahara.look
+  s_490e4a64191cd7::t_91bb4612229fac 1-2
+tests/renders/passthrough.look
+  s_490e4a64191cd7::t_7c835efecad4ab 1
+tests/renders/ripple.look
+  s_490e4a64191cd7::t_b356604a1bb49a 1-4
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e7c492197d33676ed83f781463fac77c6d467af8",
+  "prompts": {},
+  "sessions": {
+    "s_490e4a64191cd7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8800f54f-5cd4-47f7-9b87-5fb7f45a4559",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
