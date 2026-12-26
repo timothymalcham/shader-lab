@@ -14,7 +14,9 @@ use objc2_av_foundation::{
     AVVideoYCbCrMatrix_ITU_R_709_2, AVVideoYCbCrMatrixKey,
 };
 use objc2_core_foundation::{CFRetained, CFString};
-use objc2_core_media::{CMFormatDescription, CMSampleBuffer, CMTime};
+use objc2_core_media::{
+    CMFormatDescription, CMSampleBuffer, CMTime, CMTimeRange, kCMTimePositiveInfinity,
+};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
     CVPixelBufferGetHeight, CVPixelBufferGetIOSurface, CVPixelBufferGetWidth,
@@ -84,10 +86,23 @@ pub struct Video {
     pub frame_rate: f32,
     /// Seconds.
     pub duration: f64,
+    range: Range,
 }
+
+/// A part of a video: the times in seconds of its first frame and of its last. `None` is the
+/// video's own first or last.
+pub type Range = (Option<f64>, Option<f64>);
+
+/// How far a frame's time may be from one it is held against and still be that time.
+const SLACK: f64 = 0.0005;
 
 impl Video {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_range(path, (None, None))
+    }
+
+    /// Opens a video to read a part of it.
+    pub fn open_range(path: &Path, range: Range) -> Result<Self> {
         let path = path.to_str().context("the path is not valid UTF-8")?;
         // SAFETY: Plain AVFoundation calls with valid arguments, used from this thread only.
         unsafe {
@@ -109,8 +124,9 @@ impl Video {
             let composition = (!upright)
                 .then(|| AVVideoComposition::videoCompositionWithPropertiesOfAsset(&asset));
 
-            let (reader, output) = start_reading(&asset, &track, composition.as_deref())?;
+            let (reader, output) = start_reading(&asset, &track, composition.as_deref(), range.0)?;
             Ok(Self {
+                range,
                 frame_rate: track.nominalFrameRate(),
                 #[allow(deprecated)]
                 duration: asset.duration().seconds(),
@@ -123,13 +139,22 @@ impl Video {
         }
     }
 
+    /// Which part of the video is read. A later start is gone to at the next [`Self::rewind`].
+    pub fn set_range(&mut self, range: Range) {
+        self.range = range;
+    }
+
     /// Starts decoding from the first frame again.
     pub fn rewind(&mut self) -> Result<()> {
         // SAFETY: As in `open`.
         unsafe {
             self.reader.cancelReading();
-            let (reader, output) =
-                start_reading(&self.asset, &self.track, self.composition.as_deref())?;
+            let (reader, output) = start_reading(
+                &self.asset,
+                &self.track,
+                self.composition.as_deref(),
+                self.range.0,
+            )?;
             self.reader = reader;
             self.output = output;
         }
@@ -147,10 +172,20 @@ impl Video {
                 let sample = self.output.copyNextSampleBuffer()?;
                 // Some samples carry no image, such as markers at edit boundaries.
                 if let Some(buffer) = sample.image_buffer() {
-                    return Some(Frame {
-                        time: sample.presentation_time_stamp().seconds(),
-                        buffer,
-                    });
+                    let mut time = sample.presentation_time_stamp().seconds();
+                    if let Some(start) = self.range.0 {
+                        if time < start - SLACK {
+                            continue;
+                        }
+                        // The first frame comes with the time reading was started from.
+                        if time < start + SLACK {
+                            time = start;
+                        }
+                    }
+                    if self.range.1.is_some_and(|end| time > end + SLACK) {
+                        return None;
+                    }
+                    return Some(Frame { time, buffer });
                 }
             }
         }
@@ -161,10 +196,16 @@ unsafe fn start_reading(
     asset: &AVURLAsset,
     track: &AVAssetTrack,
     composition: Option<&AVVideoComposition>,
+    start: Option<f64>,
 ) -> Result<(Retained<AVAssetReader>, Retained<AVAssetReaderOutput>)> {
     unsafe {
         let reader = AVAssetReader::assetReaderWithAsset_error(asset)
             .map_err(|error| anyhow!("{}", error.localizedDescription()))?;
+        if let Some(start) = start {
+            // A start that falls within a frame's time on screen gets that frame. One a
+            // little before a frame would get the frame before it as well, cut short.
+            reader.setTimeRange(from(start + SLACK / 2.0, None));
+        }
 
         // SAFETY: CFString and NSString are toll-free bridged.
         let format_key = &*(kCVPixelBufferPixelFormatTypeKey as *const CFString as *const NSString);
@@ -212,6 +253,37 @@ unsafe fn start_reading(
     }
 }
 
+/// The time from `start` seconds on, to `end` or without one.
+fn from(start: f64, end: Option<f64>) -> CMTimeRange {
+    // SAFETY: These make a time from numbers, and read a constant.
+    unsafe {
+        CMTimeRange {
+            start: CMTime::with_seconds(start.max(0.0), 60_000),
+            duration: match end {
+                Some(end) => CMTime::with_seconds((end - start).max(0.0), 60_000),
+                None => kCMTimePositiveInfinity,
+            },
+        }
+    }
+}
+
+/// The kind of sound a video has, as the four letters its file gives it, such as `aac `.
+/// `None` when it has no sound.
+pub fn sound_kind(source: &Path) -> Option<String> {
+    // SAFETY: As in `Video::open`.
+    unsafe {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(source.to_str()?));
+        let asset = AVURLAsset::URLAssetWithURL_options(&url, None);
+        #[allow(deprecated)]
+        let track = asset.tracksWithMediaType(AVMediaTypeAudio?).firstObject()?;
+        let description = track.formatDescriptions().firstObject()?;
+        // SAFETY: A track's format descriptions are CMFormatDescriptions.
+        let description = &*(Retained::as_ptr(&description) as *const CMFormatDescription);
+        let kind = description.media_sub_type().to_be_bytes();
+        Some(String::from_utf8_lossy(&kind).trim().to_string())
+    }
+}
+
 /// The sound of a video on its way into another file, still encoded as it was.
 struct Audio {
     reader: Retained<AVAssetReader>,
@@ -227,9 +299,10 @@ struct Audio {
 const COPIED_AUDIO: [&[u8; 4]; 4] = [b"aac ", b"alac", b"ac-3", b".mp3"];
 
 impl Audio {
-    /// Starts reading the first audio track of the file at `source`. `None` when it has no
-    /// sound, or sound of a kind that an MP4 file cannot hold without encoding it again.
-    unsafe fn open(source: &Path) -> Option<Self> {
+    /// Starts reading the first audio track of the file at `source`, from `start` seconds
+    /// to `end`. `None` when it has no sound, or sound of a kind that an MP4 file cannot
+    /// hold without encoding it again.
+    unsafe fn open(source: &Path, start: f64, end: Option<f64>) -> Option<Self> {
         unsafe {
             let url = NSURL::fileURLWithPath(&NSString::from_str(source.to_str()?));
             let asset = AVURLAsset::URLAssetWithURL_options(&url, None);
@@ -249,6 +322,9 @@ impl Audio {
                 &track, None,
             );
             output.setAlwaysCopiesSampleData(false);
+            if start > 0.0 || end.is_some() {
+                reader.setTimeRange(from(start, end));
+            }
             if !reader.canAddOutput(&output) {
                 return None;
             }
@@ -282,18 +358,29 @@ pub struct Writer {
     adaptor: Retained<AVAssetWriterInputPixelBufferAdaptor>,
     width: u32,
     height: u32,
+    /// Where in the source of the sound the file starts, in seconds.
+    start: f64,
+    /// Where in the source of the sound the file ends, if before the sound does.
+    end: Option<f64>,
 }
 
 impl Writer {
     /// Starts a file at `path`, which must not exist. The sides must be even. The file gets
-    /// the sound of the video at `audio_from`, if it has any that can be copied.
+    /// the sound of the video at `audio_from` that plays over `range`, if it has any that
+    /// can be copied.
     pub fn create(
         path: &Path,
         width: u32,
         height: u32,
         frame_rate: f32,
         audio_from: Option<&Path>,
+        range: Range,
     ) -> Result<Self> {
+        let start = range.0.unwrap_or(0.0);
+        // The last frame stays on screen for as long as any other.
+        let end = range
+            .1
+            .map(|end| end + 1.0 / f64::from(frame_rate.max(1.0)));
         let path = path.to_str().context("the path is not valid UTF-8")?;
         // SAFETY: Plain AVFoundation calls with valid arguments, used from this thread only.
         unsafe {
@@ -367,7 +454,7 @@ impl Writer {
             }
             writer.addInput(&input);
             let audio = audio_from
-                .and_then(|source| Audio::open(source))
+                .and_then(|source| Audio::open(source, start, end))
                 .filter(|audio| writer.canAddInput(&audio.input));
             if let Some(audio) = &audio {
                 writer.addInput(&audio.input);
@@ -375,8 +462,10 @@ impl Writer {
             if !writer.startWriting() {
                 bail!("the file cannot be written: {}", failure(&writer));
             }
-            writer.startSessionAtSourceTime(CMTime::new(0, 600));
+            writer.startSessionAtSourceTime(CMTime::with_seconds(start, 60_000));
             Ok(Self {
+                start,
+                end,
                 audio,
                 writer,
                 input,
@@ -387,10 +476,16 @@ impl Writer {
         }
     }
 
+    /// Whether the file gets the sound of the video it was made from.
+    pub fn has_sound(&self) -> bool {
+        self.audio.is_some()
+    }
+
     /// Adds a frame of tightly packed BGRA rows, shown `time` seconds into the video.
     pub fn append(&mut self, bgra: &[u8], time: f64) -> Result<()> {
         let (width, height) = (self.width as usize, self.height as usize);
         assert_eq!(bgra.len(), width * height * 4);
+        let time = time + self.start;
         // The sound goes in alongside the frames it plays with.
         while self.copy_audio(Some(time))? {}
         // SAFETY: The pixel buffer is written between lock and unlock, within its bounds.
@@ -495,6 +590,11 @@ impl Writer {
                     std::thread::sleep(Duration::from_millis(2));
                 }
             }
+            if let (Some(end), true) = (self.end, self.audio.is_some()) {
+                // Sound comes in pieces, and the last of them may run on past the end.
+                self.writer
+                    .endSessionAtSourceTime(CMTime::with_seconds(end, 60_000));
+            }
             #[allow(deprecated)]
             if !self.writer.finishWriting() {
                 bail!("the file could not be completed: {}", failure(&self.writer));
@@ -522,6 +622,19 @@ unsafe fn failure(writer: &AVAssetWriter) -> String {
         .unwrap_or_else(|| "unknown error".into())
 }
 
+/// How long the sound of a file is, in seconds.
+#[cfg(test)]
+pub fn audio_seconds(path: &Path) -> Option<f64> {
+    // SAFETY: As in `Video::open`.
+    unsafe {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(path.to_str()?));
+        let asset = AVURLAsset::URLAssetWithURL_options(&url, None);
+        #[allow(deprecated)]
+        let track = asset.tracksWithMediaType(AVMediaTypeAudio?).firstObject()?;
+        Some(track.timeRange().duration.seconds())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,7 +645,7 @@ mod tests {
         std::fs::remove_file(&path).ok();
         let (width, height) = (64, 48);
 
-        let mut writer = Writer::create(&path, width, height, 30.0, None).unwrap();
+        let mut writer = Writer::create(&path, width, height, 30.0, None, (None, None)).unwrap();
         for index in 0..10u8 {
             // Solid blue, then solid red.
             let pixel = if index < 5 {
@@ -564,17 +677,6 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    fn audio_seconds(path: &Path) -> Option<f64> {
-        // SAFETY: As in `Video::open`.
-        unsafe {
-            let url = NSURL::fileURLWithPath(&NSString::from_str(path.to_str()?));
-            let asset = AVURLAsset::URLAssetWithURL_options(&url, None);
-            #[allow(deprecated)]
-            let track = asset.tracksWithMediaType(AVMediaTypeAudio?).firstObject()?;
-            Some(track.timeRange().duration.seconds())
-        }
-    }
-
     #[test]
     fn sound_is_copied_from_the_source() {
         // Four seconds of test pattern with a tone: long enough that the file stops taking
@@ -585,7 +687,8 @@ mod tests {
         std::fs::remove_file(&path).ok();
         let (width, height) = (640, 360);
 
-        let mut writer = Writer::create(&path, width, height, 30.0, Some(&source)).unwrap();
+        let mut writer =
+            Writer::create(&path, width, height, 30.0, Some(&source), (None, None)).unwrap();
         let frame = [0u8, 0, 0, 255].repeat((width * height) as usize);
         // A second more of frames than there is sound, which must not hold up the end.
         for index in 0..150u8 {

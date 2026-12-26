@@ -4,9 +4,10 @@ use crate::{
     library::Library,
     looks::{self, Look},
     presets::{self, Preset},
-    render::{self, AssetInfo, Command, Event, PassSource, Renderer},
+    render::{self, AssetInfo, Command, Event, Exported, PassSource, Renderer, Trim},
     session::{self, Session},
     shader::{self, CompileError, Param, ParamKind},
+    video::Range,
 };
 use anyhow::{Context as _, Result};
 use gpui::{
@@ -51,6 +52,10 @@ actions!(
         ZoomToActualSize,
         ExportFrame,
         ExportVideo,
+        ExportGif,
+        TrimStart,
+        TrimEnd,
+        TrimClear,
         Quit
     ]
 );
@@ -99,8 +104,16 @@ enum Export {
         video: bool,
         progress: f32,
     },
-    Done(PathBuf),
+    Done(Exported),
     Failed(String),
+}
+
+/// A kind of file an export writes.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Png,
+    Mp4,
+    Gif,
 }
 
 /// What sets a parameter.
@@ -171,6 +184,10 @@ pub struct Lab {
     exports_dir: PathBuf,
     /// How many seconds long the video of an image is.
     still_seconds: u32,
+    /// The longest the shorter side of an export is to be. `None` is the asset's own size.
+    export_size: Option<u32>,
+    /// The part of the video that is kept.
+    trim: Range,
     export: Export,
     paused: bool,
     original: bool,
@@ -314,6 +331,8 @@ impl Lab {
             dragged_from: None,
             exports_dir: root.join("exports"),
             still_seconds: 5,
+            export_size: None,
+            trim: (None, None),
             export: Export::Idle,
             paused: false,
             original: false,
@@ -595,6 +614,7 @@ impl Lab {
             }
             Event::FrameRate(frame_rate) => self.frame_rate = frame_rate,
             Event::Scale { scale, fits } => self.scale = (scale, fits),
+            Event::Trim(trim) => self.trim = trim,
             Event::ExportProgress(progress) => {
                 if let Export::Running {
                     progress: shown, ..
@@ -605,7 +625,7 @@ impl Lab {
             }
             Event::Exported(result) => {
                 self.export = match result {
-                    Ok(Some(path)) => Export::Done(path),
+                    Ok(Some(exported)) => Export::Done(exported),
                     Ok(None) => Export::Idle,
                     Err(error) => Export::Failed(error),
                 };
@@ -876,6 +896,7 @@ impl Lab {
             look: self.look.clone(),
             editing: self.pass,
             still_seconds: Some(self.still_seconds),
+            export_size: self.export_size,
             passes: self
                 .chain
                 .iter()
@@ -910,6 +931,7 @@ impl Lab {
         if let Some(seconds) = session.still_seconds.filter(|seconds| *seconds > 0) {
             self.still_seconds = seconds;
         }
+        self.export_size = session.export_size.filter(|size| *size > 0);
         let chain = self.chain_of(&session.passes);
         if chain.is_empty() {
             return;
@@ -1313,7 +1335,7 @@ impl Lab {
     }
 
     /// Saves the picture to a new file in `exports/`, named after the asset and the shader.
-    fn export(&mut self, video: bool, cx: &mut Context<Self>) {
+    fn export(&mut self, kind: Kind, cx: &mut Context<Self>) {
         if matches!(self.export, Export::Running { .. }) {
             return;
         }
@@ -1335,7 +1357,11 @@ impl Lab {
             false => drawn.join("+"),
         };
         let name = format!("{}-{shader}", stem(&self.asset, "test-card"));
-        let extension = if video { "mp4" } else { "png" };
+        let extension = match kind {
+            Kind::Png => "png",
+            Kind::Mp4 => "mp4",
+            Kind::Gif => "gif",
+        };
         if let Err(error) = std::fs::create_dir_all(&self.exports_dir) {
             self.export = Export::Failed(format!("exports/ could not be created: {error}"));
             cx.notify();
@@ -1350,17 +1376,30 @@ impl Lab {
             .find(|path| !path.exists())
             .expect("an unused name exists");
 
-        self.renderer.send(match video {
-            true => Command::ExportVideo {
+        let size = self.export_size;
+        self.renderer.send(match kind {
+            Kind::Png => Command::ExportFrame { path, size },
+            Kind::Mp4 | Kind::Gif => Command::ExportVideo {
                 path,
                 seconds: self.still_seconds as f32,
+                size,
             },
-            false => Command::ExportFrame(path),
         });
         self.export = Export::Running {
-            video,
+            video: kind != Kind::Png,
             progress: 0.0,
         };
+        cx.notify();
+    }
+
+    /// Moves on to the next size an export can have.
+    fn step_export_size(&mut self, cx: &mut Context<Self>) {
+        const CHOICES: [Option<u32>; 5] = [None, Some(1080), Some(720), Some(480), Some(360)];
+        let next = CHOICES
+            .iter()
+            .position(|size| *size == self.export_size)
+            .map_or(0, |index| (index + 1) % CHOICES.len());
+        self.export_size = CHOICES[next];
         cx.notify();
     }
 
@@ -1420,21 +1459,42 @@ impl Lab {
             Export::Running { progress, .. } => {
                 (format!("Exporting {:.0}%", progress * 100.0), false)
             }
-            Export::Done(path) => (
-                format!(
-                    "Saved {}",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                ),
-                false,
-            ),
+            Export::Done(exported) => {
+                let name = exported.path.file_name().unwrap_or_default();
+                let mut status = format!("Saved {}", name.to_string_lossy());
+                if let Some(note) = &exported.note {
+                    status.push_str(&format!(" ({note})"));
+                }
+                (status, false)
+            }
             Export::Failed(error) => (format!("Export failed: {error}"), true),
         };
         let exporting = matches!(self.export, Export::Running { .. });
         let exporting_video = matches!(self.export, Export::Running { video: true, .. });
         let exported = match &self.export {
-            Export::Done(path) => Some(path.clone()),
+            Export::Done(exported) => Some(exported.path.clone()),
             _ => None,
         };
+        let export_size = match self.export_size {
+            Some(size) => format!("{size}p"),
+            None => "Full size".to_string(),
+        };
+        let export_size_tip = match self.asset_info {
+            Some(info) => {
+                let (width, height) =
+                    render::export_size((info.width, info.height), self.export_size);
+                format!("Exports are {width} × {height}. Click to change.")
+            }
+            None => "The size of exports. Click to change.".to_string(),
+        };
+        let seconds = |time: f64| format!("{time:.2}");
+        let trim = match self.trim {
+            (Some(start), Some(end)) => format!("{}–{} s", seconds(start), seconds(end)),
+            (Some(start), None) => format!("from {} s", seconds(start)),
+            (None, Some(end)) => format!("to {} s", seconds(end)),
+            (None, None) => String::new(),
+        };
+        let trimmed = self.trim != (None, None);
 
         let renderer = self.renderer.clone();
         let preview_size = self.preview_size.clone();
@@ -1590,52 +1650,6 @@ impl Lab {
                                         this.renderer.send(Command::Scale(Some(1.0)));
                                     })),
                             )
-                            .child(
-                                Button::new("export-frame")
-                                    .label("Export PNG")
-                                    .ghost()
-                                    .xsmall()
-                                    .disabled(exporting)
-                                    .on_click(cx.listener(|this, _, _, cx| this.export(false, cx))),
-                            )
-                            .when(!self.asset_is_video() && !exporting_video, |this| {
-                                this.child(
-                                    Button::new("still-seconds")
-                                        .label(format!("{} s", self.still_seconds))
-                                        .ghost()
-                                        .xsmall()
-                                        .disabled(exporting)
-                                        .tooltip(
-                                            "How long the MP4 of an image is. Click to change.",
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.step_still_seconds(cx)
-                                        })),
-                                )
-                            })
-                            .when(!exporting_video, |this| {
-                                this.child(
-                                    Button::new("export-video")
-                                        .label("Export MP4")
-                                        .ghost()
-                                        .xsmall()
-                                        .disabled(exporting)
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.export(true, cx)),
-                                        ),
-                                )
-                            })
-                            .when(exporting_video, |this| {
-                                this.child(
-                                    Button::new("cancel-export")
-                                        .label("Cancel")
-                                        .ghost()
-                                        .xsmall()
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            this.renderer.cancel_export();
-                                        })),
-                                )
-                            })
                             .child(div().flex_1())
                             .when_some(exported, |this, path| {
                                 this.child(
@@ -1656,6 +1670,141 @@ impl Lab {
                                     })
                                     .truncate()
                                     .child(status),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(px(32.))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .pr_1()
+                                    .child("Export"),
+                            )
+                            .child(
+                                Button::new("export-frame")
+                                    .label("PNG")
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(exporting)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.export(Kind::Png, cx)),
+                                    ),
+                            )
+                            .when(!exporting_video, |this| {
+                                this.child(
+                                    Button::new("export-video")
+                                        .label("MP4")
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(exporting)
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.export(Kind::Mp4, cx)
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("export-gif")
+                                        .label("GIF")
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(exporting)
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.export(Kind::Gif, cx)
+                                            }),
+                                        ),
+                                )
+                            })
+                            .when(exporting_video, |this| {
+                                this.child(
+                                    Button::new("cancel-export")
+                                        .label("Cancel")
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            this.renderer.cancel_export();
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("export-size")
+                                    .label(export_size)
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(exporting)
+                                    .tooltip(export_size_tip)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.step_export_size(cx)),
+                                    ),
+                            )
+                            .when(self.asset_is_video(), |this| {
+                                this.child(
+                                    Button::new("trim-start")
+                                        .label("In")
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(exporting)
+                                        .selected(self.trim.0.is_some())
+                                        .tooltip("Start the video at the frame on screen.")
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            this.renderer.send(Command::Trim(Trim::Start));
+                                        })),
+                                )
+                                .child(
+                                    Button::new("trim-end")
+                                        .label("Out")
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(exporting)
+                                        .selected(self.trim.1.is_some())
+                                        .tooltip("End the video with the frame on screen.")
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            this.renderer.send(Command::Trim(Trim::End));
+                                        })),
+                                )
+                                .when(trimmed, |this| {
+                                    this.child(
+                                        Button::new("trim-clear")
+                                            .label("Whole")
+                                            .ghost()
+                                            .xsmall()
+                                            .disabled(exporting)
+                                            .tooltip("Keep the whole video.")
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                this.renderer.send(Command::Trim(Trim::Clear));
+                                            })),
+                                    )
+                                })
+                            })
+                            .when(!self.asset_is_video(), |this| {
+                                this.child(
+                                    Button::new("still-seconds")
+                                        .label(format!("{} s", self.still_seconds))
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(exporting)
+                                        .tooltip(
+                                            "How long the video of an image is. Click to change.",
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.step_still_seconds(cx)
+                                        })),
+                                )
+                            })
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(trim),
                             ),
                     ),
             )
@@ -2001,8 +2150,18 @@ impl Render for Lab {
             .on_action(cx.listener(|this, _: &ZoomToActualSize, _, _| {
                 this.renderer.send(Command::Scale(Some(1.0)));
             }))
-            .on_action(cx.listener(|this, _: &ExportFrame, _, cx| this.export(false, cx)))
-            .on_action(cx.listener(|this, _: &ExportVideo, _, cx| this.export(true, cx)))
+            .on_action(cx.listener(|this, _: &ExportFrame, _, cx| this.export(Kind::Png, cx)))
+            .on_action(cx.listener(|this, _: &ExportVideo, _, cx| this.export(Kind::Mp4, cx)))
+            .on_action(cx.listener(|this, _: &ExportGif, _, cx| this.export(Kind::Gif, cx)))
+            .on_action(cx.listener(|this, _: &TrimStart, _, _| {
+                this.renderer.send(Command::Trim(Trim::Start));
+            }))
+            .on_action(cx.listener(|this, _: &TrimEnd, _, _| {
+                this.renderer.send(Command::Trim(Trim::End));
+            }))
+            .on_action(cx.listener(|this, _: &TrimClear, _, _| {
+                this.renderer.send(Command::Trim(Trim::Clear));
+            }))
             .on_action(cx.listener(|this, _: &Quit, _, cx| {
                 this.write_unsaved(cx);
                 this.session = session::format(&this.session_now());

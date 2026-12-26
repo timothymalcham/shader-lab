@@ -2,8 +2,9 @@
 //! straight into the Metal layer of a native view, and only when something changed.
 
 use crate::{
+    gif::Gif,
     shader::{self, CompileError, PARAMS_SIZE, Param},
-    video::{Frame, Video, Writer},
+    video::{self, Frame, Range, Video, Writer},
 };
 use anyhow::{Context as _, Result};
 use objc2_metal::{
@@ -79,14 +80,62 @@ pub enum Command {
     /// Shows the asset as it is, without the shader.
     Bypass(bool),
     Restart,
-    /// Saves the picture as it is now to a PNG file, at the asset's own size.
-    ExportFrame(PathBuf),
-    /// Saves the whole video, drawn through the shader, to an MP4 file.
+    /// Saves the picture as it is now to a PNG file.
+    ExportFrame {
+        path: PathBuf,
+        /// See [`export_size`].
+        size: Option<u32>,
+    },
+    /// Saves the video, drawn through the shader, to an MP4 file, or to a GIF file if that
+    /// is how the path ends.
     ExportVideo {
         path: PathBuf,
-        /// How long the video of an asset that is not one is. A video keeps its own length.
+        /// How long the video of an asset that is not one is. A video keeps its own length,
+        /// or that of the part of it that is kept.
         seconds: f32,
+        /// See [`export_size`].
+        size: Option<u32>,
     },
+    /// Keeps a part of the video: the preview plays it over and an export holds only it.
+    Trim(Trim),
+}
+
+/// A change to which part of a video is kept.
+#[derive(Clone, Copy)]
+pub enum Trim {
+    /// It starts at the frame that is on screen.
+    Start,
+    /// It ends with the frame that is on screen.
+    End,
+    /// All of it is kept.
+    Clear,
+}
+
+/// A file an export wrote.
+pub struct Exported {
+    pub path: PathBuf,
+    /// What about the file is not as would be expected.
+    pub note: Option<String>,
+}
+
+/// The size a picture of `size` is exported at when its shorter side is to be no longer
+/// than `shorter`. The picture keeps its shape, and is never made larger than it is.
+pub fn export_size((width, height): (u32, u32), shorter: Option<u32>) -> (u32, u32) {
+    let side = width.min(height);
+    match shorter {
+        Some(shorter) if shorter < side => {
+            let scale = f64::from(shorter) / f64::from(side);
+            let scaled = |length: u32| ((f64::from(length) * scale).round() as u32).max(1);
+            (scaled(width), scaled(height))
+        }
+        _ => (width, height),
+    }
+}
+
+/// The file a video export goes to.
+enum Sink {
+    Mp4(Writer),
+    Gif(Gif),
 }
 
 /// One shader of a chain as the window describes it.
@@ -117,7 +166,9 @@ pub enum Event {
     /// How much of the video being exported is done, from 0 to 1.
     ExportProgress(f32),
     /// The file an export wrote, or `Ok(None)` if it was cancelled.
-    Exported(Result<Option<PathBuf>, String>),
+    Exported(Result<Option<Exported>, String>),
+    /// The part of the video that is kept.
+    Trim(Range),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -309,6 +360,8 @@ struct Playback {
     next: Option<Frame>,
     /// Seconds into the video.
     clock: f64,
+    /// The time of the frame on screen.
+    shown: f64,
 }
 
 struct State {
@@ -367,6 +420,10 @@ struct State {
     center: [f32; 2],
     /// The last [`Event::Scale`] sent.
     reported_scale: Option<(f32, bool)>,
+    /// The part of the video that the preview plays and an export holds.
+    trim: Range,
+    /// The last [`Event::Trim`] sent.
+    reported_trim: Range,
     /// Where the pointer is over the picture, in the coordinates of `uv`.
     mouse: [f32; 2],
     mouse_down: bool,
@@ -599,6 +656,8 @@ impl State {
             zoom: None,
             center: [0.5; 2],
             reported_scale: None,
+            trim: (None, None),
+            reported_trim: (None, None),
             paused: false,
             mouse: [0.5; 2],
             mouse_down: false,
@@ -652,6 +711,10 @@ impl State {
                     if let Some((scale, fits)) = scale {
                         self.events.send(Event::Scale { scale, fits }).ok();
                     }
+                }
+                if self.trim != self.reported_trim {
+                    self.reported_trim = self.trim;
+                    self.events.send(Event::Trim(self.trim)).ok();
                 }
 
                 let now = Instant::now();
@@ -860,6 +923,34 @@ impl State {
                 self.unpresented = true;
                 return;
             }
+            // Nor does keeping a part of the video, which shows from the next frame on.
+            Command::Trim(edit) => {
+                let Some(playback) = &mut self.playback else {
+                    return;
+                };
+                let now = playback.shown;
+                match edit {
+                    // A part that would end before it starts loses its other end.
+                    Trim::Start => {
+                        let end = self.trim.1.filter(|end| *end > now);
+                        self.trim = (Some(now), end);
+                    }
+                    Trim::End => {
+                        let start = self.trim.0.filter(|start| *start < now);
+                        self.trim = (start, Some(now));
+                    }
+                    Trim::Clear => self.trim = (None, None),
+                }
+                playback.video.set_range(self.trim);
+                // The frame after the one on screen is already decoded, and may be past
+                // the new end.
+                if let (Some(end), Some(next)) = (self.trim.1, &playback.next)
+                    && next.time > end
+                {
+                    playback.next = None;
+                }
+                return;
+            }
             // The pointer only matters to a shader that reads it.
             Command::Mouse { position, down } => {
                 let mouse = self.over_picture(position);
@@ -986,7 +1077,8 @@ impl State {
             Command::Mouse { .. }
             | Command::Zoom { .. }
             | Command::Pan(..)
-            | Command::Scale(..) => {}
+            | Command::Scale(..)
+            | Command::Trim(..) => {}
             Command::Bypass(bypass) => self.bypass = bypass,
             Command::Restart => {
                 self.time = 0.0;
@@ -994,18 +1086,22 @@ impl State {
                 self.targets = None;
                 self.rewind_video();
             }
-            Command::ExportFrame(path) => {
-                let result = self.export_frame(&path).map(|()| Some(path));
+            Command::ExportFrame { path, size } => {
+                let result = self
+                    .export_frame(&path, size)
+                    .map(|()| Some(Exported { path, note: None }));
                 self.events
                     .send(Event::Exported(
                         result.map_err(|error| format!("{error:#}")),
                     ))
                     .ok();
             }
-            Command::ExportVideo { path, seconds } => {
-                let result = self
-                    .export_video(&path, seconds)
-                    .map(|finished| finished.then_some(path));
+            Command::ExportVideo {
+                path,
+                seconds,
+                size,
+            } => {
+                let result = self.export_video(&path, seconds, size);
                 self.events
                     .send(Event::Exported(
                         result.map_err(|error| format!("{error:#}")),
@@ -1411,10 +1507,11 @@ impl State {
         }
     }
 
-    fn export_frame(&mut self, path: &Path) -> Result<()> {
+    fn export_frame(&mut self, path: &Path, size: Option<u32>) -> Result<()> {
         // A shader that builds on its own output goes on from what the preview has built.
         let feedback = self.feeds_back();
         let (width, height) = (self.texture.width(), self.texture.height());
+        let file = export_size((width, height), size);
         let mut targets = match self.targets.take() {
             Some(targets) if feedback && targets.size == (width, height) => targets,
             preview => {
@@ -1423,7 +1520,7 @@ impl State {
             }
         };
         let feedback = feedback && self.targets.is_none();
-        let target = self.create_export_target(width, height);
+        let target = self.create_export_target(file.0, file.1);
         let pixels = self.render_to(&target, &mut targets, self.time as f32, 0.0, self.frame);
         if feedback {
             self.targets = Some(targets);
@@ -1437,31 +1534,67 @@ impl State {
                 _ => [pixel[0], pixel[1], pixel[2]],
             })
             .collect::<Vec<_>>();
-        image::save_buffer(path, &rgb, width, height, image::ColorType::Rgb8)?;
+        image::save_buffer(path, &rgb, file.0, file.1, image::ColorType::Rgb8)?;
         Ok(())
     }
 
-    /// Returns whether the export ran to the end rather than being cancelled.
-    fn export_video(&mut self, path: &Path, seconds: f32) -> Result<bool> {
+    /// Returns what the export wrote, or `None` if it was cancelled.
+    fn export_video(
+        &mut self,
+        path: &Path,
+        seconds: f32,
+        size: Option<u32>,
+    ) -> Result<Option<Exported>> {
         self.cancel_export.store(false, Ordering::Relaxed);
+        let gif = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"));
         // A video gets a decoder of its own, so that the preview's place in it is not lost.
         // Any other asset is drawn again and again while the shaders' clock runs.
+        let range = match self.video_path {
+            Some(_) => self.trim,
+            None => (None, None),
+        };
         let mut video = match &self.video_path {
-            Some(source) => Some(Video::open(source)?),
+            Some(source) => Some(Video::open_range(source, range)?),
             None => None,
         };
         let frame_rate = video
             .as_ref()
             .map_or(STILL_FRAME_RATE, |video| video.frame_rate);
-        let duration = video
-            .as_ref()
-            .map_or(f64::from(seconds), |video| video.duration);
+        let duration = video.as_ref().map_or(f64::from(seconds), |video| {
+            range.1.unwrap_or(video.duration) - range.0.unwrap_or(0.0)
+        });
+        let asset = (self.texture.width(), self.texture.height());
         // H.264 stores even sides.
-        let (width, height) = (self.texture.width() & !1, self.texture.height() & !1);
+        let fitted = |(width, height): (u32, u32)| match gif {
+            true => (width, height),
+            false => ((width & !1).max(2), (height & !1).max(2)),
+        };
+        let (width, height) = fitted(export_size(asset, size));
         let target = self.create_export_target(width, height);
-        let mut targets = self.create_targets(width, height);
-        let mut writer =
-            Writer::create(path, width, height, frame_rate, self.video_path.as_deref())?;
+        // At the asset's size the chain draws straight into the file's frames. At any other
+        // it draws at the asset's size, and the picture is then made smaller.
+        let mut targets = match (width, height) == fitted(asset) {
+            true => self.create_targets(width, height),
+            false => self.create_targets(asset.0, asset.1),
+        };
+        let mut sink = match gif {
+            true => Sink::Gif(Gif::create(path, width, height, frame_rate)?),
+            false => Sink::Mp4(Writer::create(
+                path,
+                width,
+                height,
+                frame_rate,
+                self.video_path.as_deref(),
+                range,
+            )?),
+        };
+        let note = match (&sink, &self.video_path) {
+            (Sink::Mp4(writer), Some(source)) if !writer.has_sound() => video::sound_kind(source)
+                .map(|kind| format!("silent: its sound ({kind}) cannot be copied into an MP4")),
+            _ => None,
+        };
 
         let result = (|| {
             let mut start = None;
@@ -1495,12 +1628,27 @@ impl State {
                     (time - previous) as f32,
                     index,
                 )?;
-                if self.config.format != wgpu::TextureFormat::Bgra8Unorm {
-                    pixels
-                        .chunks_exact_mut(4)
-                        .for_each(|pixel| pixel.swap(0, 2));
+                let bgra = self.config.format == wgpu::TextureFormat::Bgra8Unorm;
+                match &mut sink {
+                    Sink::Mp4(writer) => {
+                        if !bgra {
+                            pixels
+                                .chunks_exact_mut(4)
+                                .for_each(|pixel| pixel.swap(0, 2));
+                        }
+                        objc2::rc::autoreleasepool(|_| writer.append(&pixels, time))?;
+                    }
+                    Sink::Gif(gif) => {
+                        // The file is opaque whatever alpha the shader returns.
+                        pixels.chunks_exact_mut(4).for_each(|pixel| {
+                            if bgra {
+                                pixel.swap(0, 2);
+                            }
+                            pixel[3] = 255;
+                        });
+                        gif.append(pixels)?;
+                    }
                 }
-                objc2::rc::autoreleasepool(|_| writer.append(&pixels, time))?;
                 previous = time;
                 index += 1;
 
@@ -1519,14 +1667,22 @@ impl State {
 
         // The preview's own frame was overwritten.
         self.rewind_video();
-        match result {
-            Ok(true) => writer.finish().map(|()| true),
-            Ok(false) | Err(_) => {
-                writer.cancel();
+        match (result, sink) {
+            (Ok(true), Sink::Mp4(writer)) => writer.finish()?,
+            // A GIF is complete once it is closed.
+            (Ok(true), Sink::Gif(_)) => {}
+            (result, sink) => {
+                if let Sink::Mp4(writer) = sink {
+                    writer.cancel();
+                }
                 std::fs::remove_file(path).ok();
-                result
+                return result.map(|_| None);
             }
         }
+        Ok(Some(Exported {
+            path: path.to_path_buf(),
+            note,
+        }))
     }
 
     fn create_export_target(&self, width: u32, height: u32) -> wgpu::Texture {
@@ -1572,16 +1728,35 @@ impl State {
 
         let view = target.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        // A file of another size than the chain draws at gets what the chain drew made
+        // smaller, the way the preview shows it.
+        let scaled = targets.size != (width, height);
+        let drawn = match scaled {
+            true => base_view(&targets.shown),
+            false => view.clone(),
+        };
         self.draw_chain(
             &mut encoder,
             targets,
-            &view,
+            &drawn,
             None,
             wgpu::Color::BLACK,
             time,
             delta,
             frame,
         );
+        if scaled {
+            targets.mipped = 0;
+            self.show_picture(
+                &mut encoder,
+                targets,
+                &view,
+                wgpu::Color::BLACK,
+                [0.0, 0.0, width as f32, height as f32],
+                (width, height),
+                false,
+            );
+        }
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -1612,6 +1787,7 @@ impl State {
     }
 
     fn load_asset(&mut self, path: Option<&Path>) -> Result<AssetInfo> {
+        self.trim = (None, None);
         self.incoming.borrow_mut().take();
         self.texture_mipped.set(false);
         let Some(path) = path else {
@@ -1645,6 +1821,7 @@ impl State {
                 video,
                 next,
                 clock: first.time,
+                shown: first.time,
             });
             return Ok(info);
         }
@@ -1798,6 +1975,7 @@ impl State {
         }
         if let Some(frame) = newest {
             self.upload(&frame);
+            playback.shown = frame.time;
         }
         self.playback = Some(playback);
     }
@@ -1811,9 +1989,76 @@ impl State {
         {
             self.upload(&first);
             playback.clock = first.time;
+            playback.shown = first.time;
             playback.next = playback.video.next_frame();
         }
         self.playback = Some(playback);
+    }
+
+    /// Draws the picture the chain made into the part `[x, y, width, height]` of `view`,
+    /// which is `bounds` in size, over `clear`. `pixels` leaves its pixels unsmoothed.
+    #[allow(clippy::too_many_arguments)]
+    fn show_picture(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &mut Targets,
+        view: &wgpu::TextureView,
+        clear: wgpu::Color,
+        [x, y, width, height]: [f32; 4],
+        bounds: (u32, u32),
+        pixels: bool,
+    ) {
+        let (asset_width, asset_height) = (targets.size.0 as f32, targets.size.1 as f32);
+        // Only the part of it that is in view is drawn, however far it is zoomed in.
+        let (left, top) = (x.max(0.0), y.max(0.0));
+        let right = (x + width).min(bounds.0 as f32).max(left + 1.0);
+        let bottom = (y + height).min(bounds.1 as f32).max(top + 1.0);
+        // A picture shown smaller than it is reads its smaller copies.
+        // Only the copies near the size it is shown at are read, so only those are made.
+        let needed =
+            ((asset_width / width).log2().ceil().max(0.0) as usize).min(targets.shown_mips.0.len());
+        if targets.mipped < needed {
+            self.draw_mips(encoder, self.config.format, &targets.shown_mips.0[..needed]);
+            targets.mipped = needed;
+        }
+        self.queue.write_buffer(
+            &self.show_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&Uniforms {
+                resolution: [width, height],
+                asset_size: [asset_width, asset_height],
+                time: 0.0,
+                delta: 0.0,
+                frame: 0,
+                mouse_down: 0.0,
+                mouse: [(left - x) / width, (top - y) / height],
+                texture_size: [(right - left) / width, (bottom - top) / height],
+            }),
+        );
+        let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        render.set_pipeline(&self.show);
+        let shows = match pixels {
+            true => &targets.shows_pixels,
+            false => &targets.shows,
+        };
+        render.set_bind_group(0, shows, &[]);
+        render.set_viewport(left, top, right - left, bottom - top, 0.0, 1.0);
+        render.draw(0..3, 0..1);
     }
 
     /// Draws a frame, and returns whether it reached the screen.
@@ -1864,66 +2109,17 @@ impl State {
         }
 
         // The picture keeps its shape, centered in the preview.
-        let (asset_width, asset_height) = (size.0 as f32, size.1 as f32);
-        let [x, y, width, height] = self.picture_rect();
-        // Only the part of it that is in the preview is drawn, however far it is zoomed in.
-        let (left, top) = (x.max(0.0), y.max(0.0));
-        let right = (x + width).min(self.config.width as f32).max(left + 1.0);
-        let bottom = (y + height).min(self.config.height as f32).max(top + 1.0);
-        // A picture shown smaller than it is reads its smaller copies.
-        // Only the copies near the size it is shown at are read, so only those are made.
-        let needed =
-            ((asset_width / width).log2().ceil().max(0.0) as usize).min(targets.shown_mips.0.len());
-        if targets.mipped < needed {
-            self.draw_mips(
-                &mut encoder,
-                self.config.format,
-                &targets.shown_mips.0[..needed],
-            );
-            targets.mipped = needed;
-        }
-        self.queue.write_buffer(
-            &self.show_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&Uniforms {
-                resolution: [width, height],
-                asset_size: [asset_width, asset_height],
-                time: 0.0,
-                delta: 0.0,
-                frame: 0,
-                mouse_down: 0.0,
-                mouse: [(left - x) / width, (top - y) / height],
-                texture_size: [(right - left) / width, (bottom - top) / height],
-            }),
-        );
-        {
-            let view = target.texture.create_view(&Default::default());
-            let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(self.background),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            render.set_pipeline(&self.show);
+        let view = target.texture.create_view(&Default::default());
+        self.show_picture(
+            &mut encoder,
+            &mut targets,
+            &view,
+            self.background,
+            self.picture_rect(),
+            (self.config.width, self.config.height),
             // Zoomed in, the picture's own pixels are what there is to see.
-            let shows = match self.zoom {
-                Some(zoom) if zoom >= 1.0 => &targets.shows_pixels,
-                _ => &targets.shows,
-            };
-            render.set_bind_group(0, shows, &[]);
-            render.set_viewport(left, top, right - left, bottom - top, 0.0, 1.0);
-            render.draw(0..3, 0..1);
-        }
+            self.zoom.is_some_and(|zoom| zoom >= 1.0),
+        );
         self.targets = Some(targets);
         self.queue.submit([encoder.finish()]);
         self.queue.present(target);

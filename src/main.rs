@@ -1,5 +1,6 @@
 //! Shader Lab: try the shaders in `shaders/` on the images and videos in `assets/`.
 
+mod gif;
 mod lab;
 mod library;
 mod looks;
@@ -64,6 +65,7 @@ fn main() {
             KeyBinding::new("cmd-1", lab::ZoomToActualSize, Some("Lab")),
             KeyBinding::new("cmd-e", lab::ExportFrame, Some("Lab")),
             KeyBinding::new("cmd-shift-e", lab::ExportVideo, Some("Lab")),
+            KeyBinding::new("cmd-shift-g", lab::ExportGif, Some("Lab")),
             KeyBinding::new("cmd-q", lab::Quit, None),
         ]);
         cx.set_menus(vec![
@@ -82,6 +84,11 @@ fn main() {
                 MenuItem::separator(),
                 MenuItem::action("Export Frame as PNG", lab::ExportFrame),
                 MenuItem::action("Export Video as MP4", lab::ExportVideo),
+                MenuItem::action("Export Video as GIF", lab::ExportGif),
+                MenuItem::separator(),
+                MenuItem::action("Start Video at This Frame", lab::TrimStart),
+                MenuItem::action("End Video at This Frame", lab::TrimEnd),
+                MenuItem::action("Keep the Whole Video", lab::TrimClear),
             ]),
             Menu::new("Shader").items([
                 MenuItem::action("New Shader", lab::NewShader),

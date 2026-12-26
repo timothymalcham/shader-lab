@@ -79,12 +79,23 @@ agent, shows up in the app at once.
   and press Save, click a preset to apply it, and Delete removes the one that is applied.
   They live in a `.presets` file beside the shader.
 - **Original** shows the asset without the shader.
-- **Export PNG** (⌘E) saves the picture as it is now, and **Export MP4** (⇧⌘E) renders the
-  whole video through the shader. An image becomes a video too, 30 frames a second with the
-  shaders' clock starting at zero, for the length on the button beside Export MP4 (click it
-  to change: 2, 5, 10, 30 or 60 seconds). Both are at the asset's own size and go to
-  `exports/`, which git ignores. An exported video keeps the sound of the video it was
-  made from, copied as it is (AAC, Apple Lossless, AC-3 or MP3; other kinds are left out).
+- **Export**, the row under the preview. **PNG** (⌘E) saves the picture as it is now.
+  **MP4** (⇧⌘E) renders the video through the shader, and **GIF** (⇧⌘G) does the same into
+  a GIF that loops, at 20 frames a second or fewer. An image becomes a video too, 30 frames
+  a second with the shaders' clock starting at zero, for the length on the button in the row
+  (click it to change: 2, 5, 10, 30 or 60 seconds). Files go to `exports/`, which git
+  ignores.
+  - **Size.** The button beside them sets the size: the asset's own, or its shorter side
+    brought down to 1080, 720, 480 or 360 pixels. Nothing is made larger than it is. The
+    shaders still draw at the asset's size and the picture is made smaller afterwards, so
+    a look is the same at every size.
+  - **Trim.** Over a video, **In** starts it at the frame on screen and **Out** ends it
+    with the frame on screen; pause first to pick the frame. The preview then plays that
+    part over, an MP4 or GIF holds only it, and **Whole** brings the rest back. Another
+    asset starts whole.
+  - **Sound.** An MP4 keeps the sound of the video it was made from, copied as it is: AAC,
+    Apple Lossless, AC-3 or MP3. Sound of another kind is left out, and the line that names
+    the saved file says so.
 
 | Key | Action |
 | --- | --- |
@@ -121,6 +132,7 @@ agent, shows up in the app at once.
 | `src/looks.rs` | The `.look` file format. |
 | `src/session.rs` | The `.session` file, which holds what was open. |
 | `src/video.rs` | Video decoding and encoding, and copying a video's sound into an export. |
+| `src/gif.rs` | Writing animated GIFs. |
 | `src/library.rs` | Scans and watches `shaders/` and `assets/`. |
 
 ## Building

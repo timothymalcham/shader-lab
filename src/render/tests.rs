@@ -427,3 +427,184 @@ fn the_picture_is_zoomed_and_moved_in_the_preview() {
     state.handle(Command::Pan(50.0, 50.0));
     assert_eq!(state.picture_rect(), [0.0, 25.0, 240.0, 150.0]);
 }
+
+fn show_as_it_is(state: &mut State) {
+    state.handle(Command::Chain {
+        passes: vec![PassSource {
+            source: std::fs::read_to_string(root().join("shaders/passthrough.wgsl")).unwrap(),
+            values: Vec::new(),
+            off: false,
+        }],
+        id: 0,
+        restart: true,
+    });
+}
+
+/// A file in the system's folder for such files that no other test or run uses.
+fn scratch(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("shader-lab-{}-{name}", std::process::id()));
+    std::fs::remove_file(&path).ok();
+    path
+}
+
+/// An export of another size holds the same picture, smaller.
+#[test]
+fn exports_are_made_smaller_on_request() {
+    assert_eq!(export_size((1920, 1080), Some(720)), (1280, 720));
+    assert_eq!(export_size((1080, 1920), Some(720)), (720, 1280));
+    assert_eq!(export_size((640, 480), Some(720)), (640, 480));
+    assert_eq!(export_size((640, 480), None), (640, 480));
+
+    let (mut state, _events) = headless();
+    state.handle(Command::Asset(Some(
+        root().join("tests/fixtures/picture.png"),
+    )));
+    show_as_it_is(&mut state);
+    let (whole, half) = (scratch("whole.png"), scratch("half.png"));
+    state.export_frame(&whole, None).unwrap();
+    state.export_frame(&half, Some(150)).unwrap();
+    let whole = image::open(&whole).unwrap().to_rgb8();
+    let half = image::open(&half).unwrap().to_rgb8();
+    assert_eq!(whole.dimensions(), (480, 300));
+    assert_eq!(half.dimensions(), (240, 150));
+
+    // Each pixel of the half is the four it stands for, mixed.
+    let mut off = 0u64;
+    for (x, y, pixel) in half.enumerate_pixels() {
+        for channel in 0..3 {
+            let mixed = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                .iter()
+                .map(|(right, down)| {
+                    u32::from(whole.get_pixel(x * 2 + right, y * 2 + down)[channel])
+                })
+                .sum::<u32>()
+                / 4;
+            off += u64::from(u32::from(pixel[channel]).abs_diff(mixed));
+        }
+    }
+    let mean = off as f64 / (240.0 * 150.0 * 3.0);
+    assert!(mean < 2.0, "the half is {mean} away from the whole");
+    assert!(
+        half.pixels().any(|pixel| pixel[0] > 32),
+        "the half is blank"
+    );
+}
+
+/// The part of a video that is kept is what the preview plays and what an export holds,
+/// with the sound that goes with it.
+#[test]
+fn a_trimmed_video_is_exported_in_part() {
+    let (mut state, events) = headless();
+    state.handle(Command::Asset(Some(root().join("tests/fixtures/tone.mp4"))));
+    show_as_it_is(&mut state);
+    let step = |state: &mut State| state.advance_video(1.0 / 30.0);
+
+    // A second in, and a second after that.
+    (0..30).for_each(|_| step(&mut state));
+    state.handle(Command::Trim(Trim::Start));
+    (0..30).for_each(|_| step(&mut state));
+    state.handle(Command::Trim(Trim::End));
+    let (Some(start), Some(end)) = state.trim else {
+        panic!("the video has no part kept: {:?}", state.trim);
+    };
+    assert!((start - 1.0).abs() < 0.05 && (end - 2.0).abs() < 0.05);
+
+    // The preview goes round within the part.
+    for _ in 0..100 {
+        step(&mut state);
+        let shown = state.playback.as_ref().unwrap().shown;
+        assert!(shown <= end + 0.001, "{shown} is past the end");
+    }
+    let shown = state.playback.as_ref().unwrap().shown;
+    assert!(shown >= start - 0.001, "{shown} is before the start");
+
+    let path = scratch("part.mp4");
+    let exported = state.export_video(&path, 5.0, None).unwrap().unwrap();
+    assert_eq!(exported.note, None);
+    let mut video = Video::open(&path).unwrap();
+    let frames = std::iter::from_fn(|| video.next_frame())
+        .map(|frame| frame.time)
+        .collect::<Vec<_>>();
+    // Both ends are kept.
+    let kept = ((end - start) * 30.0).round() as usize + 1;
+    assert_eq!(frames.len(), kept);
+    assert!(
+        frames[0].abs() < 0.01,
+        "the first frame is at {}",
+        frames[0]
+    );
+    let sound = video::audio_seconds(&path).expect("the file has no sound");
+    let length = kept as f64 / 30.0;
+    assert!(
+        (sound - length).abs() < 0.06,
+        "the sound is {sound} s long, and the picture {length}"
+    );
+    std::fs::remove_file(&path).ok();
+
+    // A part that starts on the very moment a frame does holds that frame once.
+    state.trim = (Some(1.0), Some(2.0));
+    state.export_video(&path, 5.0, None).unwrap().unwrap();
+    let mut video = Video::open(&path).unwrap();
+    let frames = std::iter::from_fn(|| video.next_frame())
+        .map(|frame| frame.time)
+        .collect::<Vec<_>>();
+    assert_eq!(frames.len(), 31);
+    assert!(
+        frames.windows(2).all(|pair| pair[1] - pair[0] > 0.02),
+        "{frames:?}"
+    );
+    std::fs::remove_file(&path).ok();
+
+    // An end before the start leaves only the end, and another asset keeps all of itself.
+    state.rewind_video();
+    state.handle(Command::Trim(Trim::End));
+    assert_eq!(state.trim, (None, Some(start)));
+    state.handle(Command::Asset(None));
+    assert_eq!(state.trim, (None, None));
+    drop(events);
+}
+
+/// A GIF holds the frames of a video export, fewer of them and at the size asked for.
+#[test]
+fn a_gif_is_exported() {
+    use image::AnimationDecoder as _;
+    let (mut state, _events) = headless();
+    state.handle(Command::Asset(Some(
+        root().join("tests/fixtures/picture.png"),
+    )));
+    show_as_it_is(&mut state);
+    let path = scratch("still.gif");
+    state.export_video(&path, 1.0, Some(150)).unwrap().unwrap();
+    let file = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+    let frames = image::codecs::gif::GifDecoder::new(file)
+        .unwrap()
+        .into_frames()
+        .collect_frames()
+        .unwrap();
+    assert_eq!(frames.len(), 15);
+    assert_eq!(frames[0].buffer().dimensions(), (240, 150));
+    // The picture has more red than blue in its top left corner, as the file must.
+    let source = image::open(root().join("tests/fixtures/picture.png"))
+        .unwrap()
+        .to_rgb8();
+    let (source, drawn) = (
+        source.get_pixel(20, 20),
+        frames[0].buffer().get_pixel(10, 10),
+    );
+    assert_eq!(source[0] > source[2], drawn[0] > drawn[2]);
+    std::fs::remove_file(&path).ok();
+}
+
+/// An MP4 cannot take every kind of sound as it is. One made without its sound says so.
+#[test]
+fn sound_that_cannot_be_copied_is_reported() {
+    let (mut state, _events) = headless();
+    state.handle(Command::Asset(Some(root().join("tests/fixtures/pcm.mov"))));
+    show_as_it_is(&mut state);
+    let path = scratch("silent.mp4");
+    let exported = state.export_video(&path, 5.0, None).unwrap().unwrap();
+    let note = exported.note.expect("nothing is said about the sound");
+    assert!(note.contains("lpcm"), "{note}");
+    assert_eq!(video::audio_seconds(&path), None);
+    std::fs::remove_file(&path).ok();
+}
