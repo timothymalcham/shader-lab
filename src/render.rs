@@ -73,6 +73,8 @@ pub struct PassSource {
     /// The values the pass has for its parameters where they are not the shader's defaults,
     /// each spelled as the shader's file would spell it.
     pub values: Vec<(String, String)>,
+    /// Whether the pass is switched off: compiled, so that its errors show, but not drawn.
+    pub off: bool,
 }
 
 pub enum Event {
@@ -267,6 +269,11 @@ struct State {
     passthrough: wgpu::RenderPipeline,
     /// The chain, which always has at least one pass.
     passes: Vec<Pass>,
+    /// The passes that are switched off, which wait here with what they compiled to.
+    parked: Vec<Pass>,
+    /// For each pass of the chain as the window has it, its place in `passes`, or `None`
+    /// for one that is switched off.
+    places: Vec<Option<usize>>,
     /// The preview's targets, made when it next draws.
     targets: Option<Targets>,
 
@@ -473,6 +480,8 @@ impl State {
             sampler,
             passthrough,
             passes,
+            parked: Vec::new(),
+            places: Vec::new(),
             targets: None,
             texture,
             texture_mips: Mips(Vec::new()),
@@ -655,10 +664,26 @@ impl State {
                 let feedback =
                     |passes: &[Pass]| passes.iter().map(|pass| pass.feedback).collect::<Vec<_>>();
                 let shape = feedback(&self.passes);
-                let mut previous = std::mem::take(&mut self.passes).into_iter();
+                let mut drawn = std::mem::take(&mut self.passes).into_iter();
+                let mut parked = std::mem::take(&mut self.parked).into_iter();
+                let mut previous =
+                    std::mem::take(&mut self.places)
+                        .into_iter()
+                        .map(|place| match place {
+                            Some(_) => drawn.next(),
+                            None => parked.next(),
+                        });
                 let mut results = Vec::with_capacity(passes.len());
-                for PassSource { source, values } in passes {
-                    let mut pass = previous.next().unwrap_or_else(|| create_pass(&self.device));
+                for PassSource {
+                    source,
+                    values,
+                    off,
+                } in passes
+                {
+                    let mut pass = previous
+                        .next()
+                        .flatten()
+                        .unwrap_or_else(|| create_pass(&self.device));
                     let compiled = pass.pipeline.is_some() || pass.error.is_some();
                     if !compiled || pass.source != source {
                         self.compile(&mut pass, source);
@@ -676,8 +701,15 @@ impl State {
                             Ok(params)
                         }
                     });
-                    self.passes.push(pass);
+                    if off {
+                        self.places.push(None);
+                        self.parked.push(pass);
+                    } else {
+                        self.places.push(Some(self.passes.len()));
+                        self.passes.push(pass);
+                    }
                 }
+                drop(previous);
                 if self.passes.is_empty() {
                     self.passes.push(create_pass(&self.device));
                 }
@@ -698,7 +730,9 @@ impl State {
                     .ok();
             }
             Command::Params { pass, bytes } => {
-                if let Some(pass) = self.passes.get(pass) {
+                if let Some(Some(place)) = self.places.get(pass)
+                    && let Some(pass) = self.passes.get(*place)
+                {
                     self.queue.write_buffer(&pass.params_buffer, 0, &bytes);
                 }
             }

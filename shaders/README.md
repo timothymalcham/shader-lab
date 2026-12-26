@@ -106,12 +106,15 @@ cell = 10.1
 paper = #fde047
 
 [crt]
+off
 curvature = 0.12
 ```
 
 A parameter the look leaves out has the shader's default, and a name the shader does not
-declare is ignored, so a look keeps working when its shaders gain or lose parameters. The app
-lists a look as soon as its file is written.
+declare is ignored, so a look keeps working when its shaders gain or lose parameters. A line
+that says `off` keeps the pass in the chain without drawing it, and one that says `defaults`
+makes the pass follow the shader's own values instead of holding its own. The app lists a
+look as soon as its file is written.
 
 ## Feedback
 

@@ -46,14 +46,18 @@ agent, shows up in the app at once.
   file.
 - **Chains** stack shaders, each reading the picture the one before it drew. The **+** beside
   a shader adds it after the one being edited, and a Chain list appears above the shaders:
-  click a pass to edit it, **↑** moves it earlier, **×** removes it. Clicking a shader in the
-  list below swaps it into the pass being edited. Exports use the whole chain.
+  click a pass to edit it, **↑** moves it earlier, **×** removes it, and **●** switches it
+  off without removing it (**○** switches it back on). Clicking a shader in the list below
+  swaps it into the pass being edited. Exports use the passes that are on.
 - **Looks** keep a chain together with each pass's values, as a text file in `looks/`. Type a
   name under Look and press Save (without a name, the open look is replaced, or the look is
   named after its shaders). Click a look to open it, **×** deletes it. The passes of a look
   have values of their own: their sliders change the look, not the shader's file, so the
-  same shader can be in a chain twice with different settings. Save again to keep a change.
-  Picking a shader from the Shader list puts the shader itself back in the pass.
+  same shader can be in a chain twice with different settings. Save again to keep a change:
+  until then the open look has a **•** after its name, and clicking it puts it back as it
+  was saved. Picking a shader from the Shader list puts the shader itself back in the pass.
+- **The app opens where it was left**: the asset, the chain with its values and switches,
+  the open look and the pass being edited. They are kept in `.session`, which git ignores.
 - **The preview shows what an export holds.** The shaders draw at the asset's own size and
   the finished picture is scaled to fit the window, so pixel-sized effects such as dither
   cells look the same in both. A picture shown smaller than it is is scaled down smoothly.
@@ -102,6 +106,7 @@ agent, shows up in the app at once.
 | `src/prelude.wgsl` | The WGSL appended to every shader. |
 | `src/presets.rs` | The `.presets` file format. |
 | `src/looks.rs` | The `.look` file format. |
+| `src/session.rs` | The `.session` file, which holds what was open. |
 | `src/video.rs` | Video decoding and encoding, and copying a video's sound into an export. |
 | `src/library.rs` | Scans and watches `shaders/` and `assets/`. |
 

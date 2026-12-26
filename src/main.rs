@@ -5,6 +5,7 @@ mod library;
 mod looks;
 mod presets;
 mod render;
+mod session;
 mod shader;
 mod video;
 

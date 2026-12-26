@@ -5,6 +5,7 @@ use crate::{
     looks::{self, Look},
     presets::{self, Preset},
     render::{self, AssetInfo, Command, Event, PassSource, Renderer},
+    session::{self, Session},
     shader::{self, CompileError, Param, ParamKind},
 };
 use anyhow::{Context as _, Result};
@@ -63,6 +64,8 @@ struct ChainPass {
     /// The pass's own parameter values, which a pass of a look has. Its sliders change these
     /// and leave the shader's file alone. A pass without them follows the file.
     values: Option<Vec<(String, String)>>,
+    /// Whether the pass is switched off: it keeps its place, and the picture skips it.
+    off: bool,
 }
 
 impl ChainPass {
@@ -71,6 +74,7 @@ impl ChainPass {
             path,
             source: String::new(),
             values: None,
+            off: false,
         }
     }
 
@@ -144,6 +148,11 @@ pub struct Lab {
     /// The look that was last opened or saved, which saving without a name replaces.
     look: Option<String>,
     look_name: Entity<InputState>,
+    /// Where what is open is kept for the next time the app starts.
+    session_path: PathBuf,
+    /// The session as it was last written, or is about to be.
+    session: String,
+    session_save: Option<Task<()>>,
     _param_subscriptions: Vec<Subscription>,
     asset_info: Option<AssetInfo>,
     asset_error: Option<String>,
@@ -282,6 +291,9 @@ impl Lab {
             looks,
             look: None,
             look_name,
+            session_path: session::path(root),
+            session: String::new(),
+            session_save: None,
             _param_subscriptions: Vec::new(),
             asset_info: None,
             asset_error: None,
@@ -295,10 +307,16 @@ impl Lab {
             _watcher: watcher,
             _subscriptions: subscriptions,
         };
-        this.select_asset(this.library.assets.first().cloned(), cx);
-        if let Some(shader) = this.library.shaders.first().cloned() {
+        match session::load(root) {
+            Some(session) => this.restore(session, window, cx),
+            None => this.select_asset(this.library.assets.first().cloned(), cx),
+        }
+        if this.chain.is_empty()
+            && let Some(shader) = this.library.shaders.first().cloned()
+        {
             this.select_shader(shader, window, cx);
         }
+        this.session = session::format(&this.session_now());
         this.focus_handle.focus(window, cx);
         Ok(this)
     }
@@ -372,6 +390,15 @@ impl Lab {
         cx.notify();
     }
 
+    /// Switches a pass off, or on again.
+    fn toggle_pass(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(pass) = self.chain.get_mut(index) {
+            pass.off = !pass.off;
+            self.compile(self.editor.read(cx).value().to_string(), false);
+            cx.notify();
+        }
+    }
+
     /// Opens a pass's shader in the editor.
     fn edit_pass(
         &mut self,
@@ -402,6 +429,10 @@ impl Lab {
 
     /// Shows the chain, with `source` as the text of the shader being edited.
     fn compile(&mut self, source: String, restart: bool) {
+        // A shader on its own has no switch, so it cannot be left off.
+        if let [only] = &mut self.chain[..] {
+            only.off = false;
+        }
         // Every pass that uses the shader gets the edit.
         for pass in &mut self.chain {
             if Some(&pass.path) == self.shader.as_ref() {
@@ -416,6 +447,7 @@ impl Lab {
                 .map(|pass| PassSource {
                     source: pass.source.clone(),
                     values: pass.values.clone().unwrap_or_default(),
+                    off: pass.off,
                 })
                 .collect(),
             id: self.compile_id,
@@ -473,7 +505,9 @@ impl Lab {
                     .iter()
                     .zip(&self.chain)
                     .enumerate()
-                    .find(|(index, (result, _))| *index != self.pass && result.is_err())
+                    .find(|(index, (result, pass))| {
+                        *index != self.pass && !pass.off && result.is_err()
+                    })
                     .map(|(_, (_, pass))| self.library.shader_name(&pass.path));
                 match results.into_iter().nth(self.pass) {
                     Some(Ok(params)) => {
@@ -743,18 +777,120 @@ impl Lab {
     }
 
     /// The chain as a look would hold it: each pass's shader and the values it has.
-    fn look_passes(&self) -> Vec<Preset> {
+    fn look_passes(&self) -> Vec<looks::Pass> {
         self.chain
             .iter()
-            .map(|pass| Preset {
-                name: self.library.shader_name(&pass.path),
-                values: pass
-                    .params()
-                    .into_iter()
-                    .map(|param| (param.name, param.kind.text()))
-                    .collect(),
+            .map(|pass| looks::Pass {
+                shader: self.library.shader_name(&pass.path),
+                off: pass.off,
+                values: Some(
+                    pass.params()
+                        .into_iter()
+                        .map(|param| (param.name, param.kind.text()))
+                        .collect(),
+                ),
             })
             .collect()
+    }
+
+    /// The chain that a look or a session describes. Shaders that are no longer in the
+    /// library are left out.
+    fn chain_of(&self, passes: &[looks::Pass]) -> Vec<ChainPass> {
+        passes
+            .iter()
+            .filter_map(|saved| {
+                let path = self
+                    .library
+                    .shaders
+                    .iter()
+                    .find(|path| self.library.shader_name(path) == saved.shader)?;
+                Some(ChainPass {
+                    path: path.clone(),
+                    source: std::fs::read_to_string(path).ok()?,
+                    values: saved.values.clone(),
+                    off: saved.off,
+                })
+            })
+            .collect()
+    }
+
+    /// What is open, as the next start of the app is to find it.
+    fn session_now(&self) -> Session {
+        Session {
+            asset: self.asset.as_ref().map(|path| {
+                path.strip_prefix(&self.library.assets_dir)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .into_owned()
+            }),
+            look: self.look.clone(),
+            editing: self.pass,
+            still_seconds: Some(self.still_seconds),
+            passes: self
+                .chain
+                .iter()
+                .map(|pass| looks::Pass {
+                    shader: self.library.shader_name(&pass.path),
+                    off: pass.off,
+                    values: pass.values.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Opens what was open when the app last ran, as far as it is still there.
+    fn restore(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
+        let asset = match &session.asset {
+            // A path outside `assets/` is a whole one, which joining leaves as it is.
+            Some(name) => {
+                let path = self.library.assets_dir.join(name);
+                match path.is_file() && render::is_asset(&path) {
+                    true => {
+                        if !self.library.assets.contains(&path) {
+                            self.opened_assets.push(path.clone());
+                        }
+                        Some(path)
+                    }
+                    false => self.library.assets.first().cloned(),
+                }
+            }
+            None => None,
+        };
+        self.select_asset(asset, cx);
+        if let Some(seconds) = session.still_seconds.filter(|seconds| *seconds > 0) {
+            self.still_seconds = seconds;
+        }
+        let chain = self.chain_of(&session.passes);
+        if chain.is_empty() {
+            return;
+        }
+        self.look = session
+            .look
+            .filter(|name| self.looks.iter().any(|look| look.name == *name));
+        let editing = session.editing.min(chain.len() - 1);
+        self.chain = chain;
+        self.edit_pass(editing, true, window, cx);
+    }
+
+    /// Writes the session once it has stopped changing. Nothing is written while it is as
+    /// the file has it.
+    fn remember_session(&mut self, cx: &mut Context<Self>) {
+        let session = session::format(&self.session_now());
+        if session == self.session {
+            return;
+        }
+        self.session = session;
+        self.session_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            this.update(cx, |this, _| this.write_session()).ok();
+        }));
+    }
+
+    fn write_session(&mut self) {
+        self.session_save = None;
+        if let Err(error) = std::fs::write(&self.session_path, &self.session) {
+            eprintln!("the session could not be saved: {error}");
+        }
     }
 
     /// Whether the chain is the look's: the same shaders with the same values. A parameter
@@ -762,9 +898,11 @@ impl Lab {
     fn look_is_active(&self, look: &Look) -> bool {
         look.passes.len() == self.chain.len()
             && look.passes.iter().zip(&self.chain).all(|(saved, pass)| {
-                saved.name == self.library.shader_name(&pass.path) && {
+                saved.shader == self.library.shader_name(&pass.path) && saved.off == pass.off && {
                     let mut defaults = shader::parse_params(&pass.source).unwrap_or_default();
-                    shader::set_values(&mut defaults, &saved.values);
+                    if let Some(values) = &saved.values {
+                        shader::set_values(&mut defaults, values);
+                    }
                     defaults
                         .iter()
                         .map(|param| param.kind)
@@ -784,7 +922,7 @@ impl Lab {
             name = self.look.clone().unwrap_or_else(|| {
                 let shaders = passes
                     .iter()
-                    .map(|pass| looks::clean_name(&pass.name))
+                    .map(|pass| looks::clean_name(&pass.shader))
                     .collect::<Vec<_>>()
                     .join(" + ");
                 (1..)
@@ -798,7 +936,7 @@ impl Lab {
         }
         // From here the passes are the look's, with values of their own.
         for (pass, saved) in self.chain.iter_mut().zip(&passes) {
-            pass.values = Some(saved.values.clone());
+            pass.values = saved.values.clone();
         }
         let look = Look { name, passes };
         if let Err(error) = looks::save(&self.library.looks_dir, &look) {
@@ -815,28 +953,12 @@ impl Lab {
         cx.notify();
     }
 
-    /// Replaces the chain with a look's. Shaders that are no longer in the library are left
-    /// out.
+    /// Replaces the chain with a look's, which also puts an edited look back as it was saved.
     fn open_look(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(look) = self.looks.get(index).cloned() else {
             return;
         };
-        let chain = look
-            .passes
-            .iter()
-            .filter_map(|saved| {
-                let path = self
-                    .library
-                    .shaders
-                    .iter()
-                    .find(|path| self.library.shader_name(path) == saved.name)?;
-                Some(ChainPass {
-                    path: path.clone(),
-                    source: std::fs::read_to_string(path).ok()?,
-                    values: Some(saved.values.clone()),
-                })
-            })
-            .collect::<Vec<_>>();
+        let chain = self.chain_of(&look.passes);
         if chain.is_empty() {
             return;
         }
@@ -1152,14 +1274,15 @@ impl Lab {
                     stem.to_string_lossy().into_owned()
                 })
         };
-        let shader = match self.original || self.chain.is_empty() {
+        let drawn = self
+            .chain
+            .iter()
+            .filter(|pass| !pass.off)
+            .map(|pass| stem(&Some(pass.path.clone()), "shader"))
+            .collect::<Vec<_>>();
+        let shader = match self.original || drawn.is_empty() {
             true => "original".to_string(),
-            false => self
-                .chain
-                .iter()
-                .map(|pass| stem(&Some(pass.path.clone()), "shader"))
-                .collect::<Vec<_>>()
-                .join("+"),
+            false => drawn.join("+"),
         };
         let name = format!("{}-{shader}", stem(&self.asset, "test-card"));
         let extension = if video { "mp4" } else { "png" };
@@ -1453,26 +1576,28 @@ impl Lab {
             .iter()
             .enumerate()
             .map(|(index, look)| {
-                row(
-                    ("look", index),
-                    look.name.clone(),
-                    self.look_is_active(look),
-                    cx,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_look(index, window, cx);
-                }))
-                .child(
-                    Button::new(("delete-look", index))
-                        .label("×")
-                        .ghost()
-                        .xsmall()
-                        .tooltip("Delete the look")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.delete_look(index, cx);
-                        })),
-                )
+                // The open look stays marked while the chain has changes it lacks.
+                let open = self.look.as_ref() == Some(&look.name);
+                let active = self.look_is_active(look);
+                let name = match open && !active {
+                    true => format!("{} •", look.name),
+                    false => look.name.clone(),
+                };
+                row(("look", index), name, open || active, cx)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_look(index, window, cx);
+                    }))
+                    .child(
+                        Button::new(("delete-look", index))
+                            .label("×")
+                            .ghost()
+                            .xsmall()
+                            .tooltip("Delete the look")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.delete_look(index, cx);
+                            })),
+                    )
             })
             .collect::<Vec<_>>();
         // A chain of one is the shader on its own, which the list below already shows.
@@ -1481,9 +1606,23 @@ impl Lab {
                 self.chain.iter().enumerate().map(|(index, pass)| {
                     let name = format!("{}. {}", index + 1, self.library.shader_name(&pass.path));
                     row(("pass", index), name, index == self.pass, cx)
+                        .when(pass.off && index != self.pass, |this| {
+                            this.text_color(theme.muted_foreground)
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.select_pass(index, window, cx);
                         }))
+                        .child(
+                            Button::new(("toggle-pass", index))
+                                .label(if pass.off { "○" } else { "●" })
+                                .ghost()
+                                .xsmall()
+                                .tooltip(if pass.off { "Switch on" } else { "Switch off" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_pass(index, cx);
+                                })),
+                        )
                         .when(index > 0, |this| {
                             this.child(
                                 Button::new(("move-pass", index))
@@ -1513,6 +1652,12 @@ impl Lab {
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
+
+        let edited_look = self
+            .looks
+            .iter()
+            .find(|look| self.look.as_ref() == Some(&look.name) && !self.look_is_active(look))
+            .map(|look| look.name.clone());
 
         let (status, status_color) = match (&self.shader, &self.error, &self.chain_error) {
             (None, ..) => ("No shader".to_string(), theme.muted_foreground),
@@ -1666,7 +1811,10 @@ impl Lab {
                                 .label("Save")
                                 .ghost()
                                 .xsmall()
-                                .tooltip("Save the chain and its values as a look")
+                                .tooltip(match &edited_look {
+                                    Some(name) => format!("Save the changes to {name}"),
+                                    None => "Save the chain and its values as a look".to_string(),
+                                })
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.save_look(window, cx)),
                                 ),
@@ -1701,6 +1849,8 @@ impl Lab {
 
 impl Render for Lab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Everything that changes what is open ends in a redraw, so this sees it all.
+        self.remember_session(cx);
         let theme = cx.theme();
         div()
             .id("lab")
@@ -1731,6 +1881,8 @@ impl Render for Lab {
             .on_action(cx.listener(|this, _: &ExportVideo, _, cx| this.export(true, cx)))
             .on_action(cx.listener(|this, _: &Quit, _, cx| {
                 this.write_unsaved(cx);
+                this.session = session::format(&this.session_now());
+                this.write_session();
                 cx.quit();
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
