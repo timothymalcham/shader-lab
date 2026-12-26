@@ -1,0 +1,62 @@
+README.md
+  s_490e4a64191cd7::t_186e8cb94539b9 44-46
+src/lab.rs
+  s_490e4a64191cd7::t_44a8f93288cbf2 6,16,53-58,82-83,318,321,323-335,337-350,362-390,394-412,417-429,431-432,434,436-437,439-446,448,464,807,822-829,837,917-926
+  s_490e4a64191cd7::t_6e63e6386a1c92 391-393
+  s_490e4a64191cd7::t_e22ea9ae3a5dfe 927
+shaders/halftone.wgsl
+  s_490e4a64191cd7::t_186e8cb94539b9 25
+src/render.rs
+  s_490e4a64191cd7::t_bc2aeb528316c2 5,45-46,280,461-465,481
+shaders/README.md
+  s_490e4a64191cd7::t_186e8cb94539b9 34-35,37-51,67
+shaders/dither.wgsl
+  s_490e4a64191cd7::t_fd669c45270e5a 5
+  s_490e4a64191cd7::t_186e8cb94539b9 4,22
+  s_490e4a64191cd7::t_dcd87ce79488ea 2-3
+src/prelude.wgsl
+  s_490e4a64191cd7::t_186e8cb94539b9 16
+src/shader.rs
+  s_490e4a64191cd7::t_bc2aeb528316c2 18-23,27-28,32-44,51-89,91-109,111-114,116,167,174-181,186-187,195-223,225,241,248-257,260-265,328-331,333-341,343-345,354-355,359-384,386-391
+  s_490e4a64191cd7::t_186e8cb94539b9 90
+shaders/chromatic-aberration.wgsl
+  s_381cd3d7731eff::t_c4e16a712a1313 2
+shaders/crt.wgsl
+  s_381cd3d7731eff::t_bdd75917792bdd 2-5
+shaders/glitch.wgsl
+  s_56f6d0e466a12a::t_68e27762f98929 2-3
+shaders/kuwahara.wgsl
+  s_56f6d0e466a12a::t_c937d02306ef36 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1c3e3c6e9d8abcef90f9f6c906f9807b24a300ed",
+  "prompts": {},
+  "sessions": {
+    "s_381cd3d7731eff": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e8bdfd1e-35d2-4dc7-b14a-58f3d42d4cf3",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    },
+    "s_490e4a64191cd7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8800f54f-5cd4-47f7-9b87-5fb7f45a4559",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    },
+    "s_56f6d0e466a12a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "74a285f1-08c0-4485-8801-b0152e51e4f3",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
