@@ -4,17 +4,17 @@ use crate::{
     library::Library,
     looks::{self, Look},
     presets::{self, Preset},
-    render::{self, AssetInfo, Command, Event, Exported, PassSource, Renderer, Trim},
+    render::{self, AssetInfo, Command, Event, Exported, PassSource, Renderer, Strip, Trim},
     session::{self, Session},
     shader::{self, CompileError, Param, ParamKind},
     video::Range,
 };
 use anyhow::{Context as _, Result};
 use gpui::{
-    App, Bounds, Context, DispatchPhase, Entity, ExternalPaths, FocusHandle, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NativeView, PathPromptOptions, PinchEvent,
-    Pixels, Point, Rgba, ScrollEvent, SharedString, Stateful, Subscription, Task, Window, actions,
-    canvas, div, fill, point, prelude::*, px, size,
+    App, Context, DispatchPhase, Entity, ExternalPaths, FocusHandle, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, NativeView, PathPromptOptions, PinchEvent, Pixels, Point, Rgba,
+    ScrollEvent, SharedString, Stateful, Subscription, Task, Window, actions, canvas, div,
+    prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
@@ -130,6 +130,10 @@ struct Track {
 
 /// How near the pointer has to be to an end of the kept part to take hold of it.
 const GRIP_REACH: f32 = 6.0;
+/// How much of the bottom of the preview a video's timeline takes, in points.
+const TIMELINE_HEIGHT: f32 = 24.0;
+/// How far from the sides of the preview the timeline's line starts and ends.
+const TIMELINE_INSET: f32 = 12.0;
 
 /// A kind of file an export writes.
 #[derive(Clone, Copy, PartialEq)]
@@ -1452,6 +1456,7 @@ impl Lab {
         let near = |time: f64| f32::from(x - at(time)).abs() <= GRIP_REACH;
         let (start, end) = (self.trim.0.unwrap_or(0.0), self.trim.1.unwrap_or(last));
         // Where the ends are close together, the one on the pointer's side is taken.
+        cx.notify();
         self.grip = Some(match (near(start), near(end)) {
             (true, true) if x > at((start + end) / 2.0) => Grip::Out,
             (true, _) => Grip::In,
@@ -1481,7 +1486,8 @@ impl Lab {
             Grip::In => ((time > frame / 2.0).then_some(time), self.trim.1),
             Grip::Out => (self.trim.0, (time < last - frame / 2.0).then_some(time)),
         };
-        if trim == self.trim && time == self.position {
+        // While the video plays, where it is is not known here.
+        if trim == self.trim && time == self.position && self.paused {
             return;
         }
         if trim != self.trim {
@@ -1493,100 +1499,67 @@ impl Lab {
         cx.notify();
     }
 
-    /// The video's place in time under the preview: a line with a mark at the frame on
-    /// screen and the part that is kept. `None` when the asset is not a video.
+    /// What takes the pointer on a video's timeline, which the preview draws along its own
+    /// bottom edge: nothing to see, laid over that edge. `None` when the asset is not a video.
     fn render_timeline(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
-        let (_, last) = self.video_times()?;
-        let theme = cx.theme();
-        let (line, kept, mark) = (theme.border, theme.muted_foreground, theme.foreground);
-        let (trim, position, grip) = (self.trim, self.position, self.grip);
+        self.video_times()?;
+        let grip = self.grip;
         let lab = cx.entity();
-        let seconds = self.asset_info?.video_seconds?;
-
-        let bar = canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| {
-                let inset = px(GRIP_REACH);
-                let track = Track {
-                    left: bounds.origin.x + inset,
-                    width: (bounds.size.width - inset * 2.0).max(px(1.)),
-                };
-                let middle = bounds.origin.y + bounds.size.height / 2.0;
-                let at =
-                    |time: f64| track.left + track.width * (time / last).clamp(0.0, 1.0) as f32;
-                let bar = |left: Pixels, right: Pixels, height: f32| Bounds {
-                    origin: point(left, middle - px(height / 2.0)),
-                    size: size(right - left, px(height)),
-                };
-                window.paint_quad(fill(bar(track.left, track.left + track.width, 2.0), line));
-                // The part that is kept, with an end to hold at each side.
-                let (start, end) = (at(trim.0.unwrap_or(0.0)), at(trim.1.unwrap_or(last)));
-                if trim != (None, None) {
-                    window.paint_quad(fill(bar(start, end, 2.0), kept));
-                }
-                for (edge, held) in [(start, Grip::In), (end, Grip::Out)] {
-                    let color = if grip == Some(held) { mark } else { kept };
-                    window.paint_quad(fill(bar(edge - px(1.5), edge + px(1.5), 10.0), color));
-                }
-                let here = at(position);
-                window.paint_quad(fill(bar(here - px(1.), here + px(1.), 16.0), mark));
-
-                window.on_mouse_event({
-                    let lab = lab.clone();
-                    move |event: &MouseDownEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Bubble
-                            && event.button == MouseButton::Left
-                            && bounds.contains(&event.position)
-                        {
-                            lab.update(cx, |this, cx| {
-                                this.grab_timeline(event.position.x, track, cx)
-                            });
-                        }
-                    }
-                });
-                // The pointer is followed wherever it goes in the window while it holds on.
-                if grip.is_some() {
+        Some(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let inset = px(TIMELINE_INSET);
+                    let track = Track {
+                        left: bounds.origin.x + inset,
+                        width: (bounds.size.width - inset * 2.0).max(px(1.)),
+                    };
                     window.on_mouse_event({
                         let lab = lab.clone();
-                        move |event: &MouseMoveEvent, phase, _, cx| {
-                            if phase == DispatchPhase::Bubble {
+                        move |event: &MouseDownEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble
+                                && event.button == MouseButton::Left
+                                && bounds.contains(&event.position)
+                            {
+                                // The picture above is not what was pressed.
+                                cx.stop_propagation();
                                 lab.update(cx, |this, cx| {
-                                    this.drag_timeline(event.position.x, track, cx)
+                                    this.grab_timeline(event.position.x, track, cx)
                                 });
                             }
                         }
                     });
-                    window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Bubble {
-                            lab.update(cx, |this, cx| {
-                                this.grip = None;
-                                cx.notify();
-                            });
-                        }
-                    });
-                }
-            },
-        )
-        .flex_1()
-        .h_full();
-
-        Some(
-            div()
-                .h(px(24.))
-                .px_2()
-                .flex()
-                .items_center()
-                .gap_2()
-                .border_t_1()
-                .border_color(theme.border)
-                .child(bar)
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .pr_1()
-                        .child(format!("{position:.2} / {seconds:.2} s")),
-                ),
+                    // The pointer is followed wherever it goes in the window while it
+                    // holds on.
+                    if grip.is_some() {
+                        window.on_mouse_event({
+                            let lab = lab.clone();
+                            move |event: &MouseMoveEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Bubble {
+                                    cx.stop_propagation();
+                                    lab.update(cx, |this, cx| {
+                                        this.drag_timeline(event.position.x, track, cx)
+                                    });
+                                }
+                            }
+                        });
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                cx.stop_propagation();
+                                lab.update(cx, |this, cx| {
+                                    this.grip = None;
+                                    cx.notify();
+                                });
+                            }
+                        });
+                    }
+                },
+            )
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .w_full()
+            .h(px(TIMELINE_HEIGHT)),
         )
     }
 
@@ -1693,6 +1666,20 @@ impl Lab {
             (None, None) => String::new(),
         };
         let trimmed = self.trim != (None, None);
+        // Where a playing video is, its timeline shows. Telling it here as well would have
+        // the window drawn again for every frame.
+        let trim = match self.asset_info.and_then(|info| info.video_seconds) {
+            Some(length) if self.paused || self.grip.is_some() => {
+                let kept = if trimmed {
+                    format!(" · kept {trim}")
+                } else {
+                    String::new()
+                };
+                format!("{} / {} s{kept}", seconds(self.position), seconds(length))
+            }
+            Some(_) if trimmed => format!("kept {trim}"),
+            _ => trim,
+        };
 
         let timeline = self.render_timeline(cx);
         let renderer = self.renderer.clone();
@@ -1709,6 +1696,11 @@ impl Lab {
                 );
                 if preview_size.replace(size) != size {
                     renderer.send(Command::Resize(size.0, size.1));
+                    renderer.send(Command::Timeline(Strip {
+                        height: TIMELINE_HEIGHT * scale,
+                        inset: TIMELINE_INSET * scale,
+                        scale,
+                    }));
                 }
             },
             |_, _, _, _| {},
@@ -1792,9 +1784,9 @@ impl Lab {
                                             this.zoom(1.0 + event.delta, event.position, window);
                                         },
                                     )),
-                            ),
+                            )
+                            .children(timeline),
                     )
-                    .children(timeline)
                     .child(
                         div()
                             .h(px(36.))

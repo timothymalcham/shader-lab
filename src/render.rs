@@ -102,6 +102,18 @@ pub enum Command {
     Trim(Trim),
     /// Shows the frame of the video that is on screen this many seconds into it.
     Seek(f64),
+    /// The room at the bottom of the preview where a video's timeline is drawn.
+    Timeline(Strip),
+}
+
+/// The measures of the timeline, in physical pixels.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Strip {
+    pub height: f32,
+    /// How far from the sides of the preview the line starts and ends.
+    pub inset: f32,
+    /// How many physical pixels a point of the window is.
+    pub scale: f32,
 }
 
 /// A change to which part of a video is kept.
@@ -175,8 +187,8 @@ pub enum Event {
     Exported(Result<Option<Exported>, String>),
     /// The part of the video that is kept.
     Trim(Range),
-    /// The time of the frame of video on screen, in seconds. It comes a few times a second
-    /// while the video plays, since each one has the window drawn again, and at once when the video is gone through by hand.
+    /// The time of the frame of video on screen, in seconds. It does not come while the
+    /// video plays, since each one has the window drawn again: it comes when the video stops and at once when the video is gone through by hand.
     Position(f64),
 }
 
@@ -445,8 +457,16 @@ struct State {
     /// Where in the video to go to once the commands that have come are all read, so that
     /// dragging along the video decodes one frame and not one for every move of the pointer.
     sought: Option<f64>,
-    /// The last [`Event::Position`] sent, and when.
-    reported_position: (f64, Instant),
+    /// The last [`Event::Position`] sent.
+    reported_position: f64,
+    /// Where a video's timeline is drawn.
+    strip: Strip,
+    timeline: wgpu::RenderPipeline,
+    /// What the timeline's shader is told, with the values it starts from.
+    timeline_params: Vec<Param>,
+    timeline_uniform_buffer: wgpu::Buffer,
+    timeline_params_buffer: wgpu::Buffer,
+    timeline_bind_group: wgpu::BindGroup,
     /// Where the pointer is over the picture, in the coordinates of `uv`.
     mouse: [f32; 2],
     mouse_down: bool,
@@ -616,6 +636,12 @@ impl State {
                 .context("a built-in shader does not compile")
         };
         let show = built_in(shader::SHOW, format)?;
+        let timeline = shader::compile(shader::TIMELINE)
+            .map_err(|error| anyhow::anyhow!(error.message))
+            .context("a built-in shader does not compile")?;
+        let timeline_params = timeline.params;
+        let timeline = create_pipeline(&device, &pipeline_layout, format, timeline.module)
+            .map_err(|message| anyhow::anyhow!(message))?;
         let mut mip_pipelines = Vec::new();
         for target in [
             format,
@@ -634,6 +660,28 @@ impl State {
         });
         let blank = create_texture(&device, 1, 1, wgpu::TextureFormat::Rgba8Unorm);
         let passes = vec![create_pass(&device)];
+        let timeline_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let timeline_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: PARAMS_SIZE as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let timeline_bind_group = create_bind_group(
+            &device,
+            &bind_group_layout,
+            &timeline_uniform_buffer,
+            &timeline_params_buffer,
+            &blank,
+            &blank,
+            &blank,
+            &sampler,
+        );
         let show_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: size_of::<Uniforms>() as u64,
@@ -684,7 +732,13 @@ impl State {
             trim: (None, None),
             reported_trim: (None, None),
             sought: None,
-            reported_position: (-1.0, Instant::now()),
+            reported_position: -1.0,
+            strip: Strip::default(),
+            timeline,
+            timeline_params,
+            timeline_uniform_buffer,
+            timeline_params_buffer,
+            timeline_bind_group,
             paused: false,
             mouse: [0.5; 2],
             mouse_down: false,
@@ -857,10 +911,22 @@ impl State {
         (
             [
                 (self.config.width as f32).max(1.0),
-                (self.config.height as f32).max(1.0),
+                (self.config.height as f32 - self.strip_height()).max(1.0),
             ],
             [self.texture.width() as f32, self.texture.height() as f32],
         )
+    }
+
+    /// How much of the bottom of the preview a video's timeline takes, in physical pixels.
+    fn strip_height(&self) -> f32 {
+        match self.playback {
+            Some(_) => self
+                .strip
+                .height
+                .min(self.config.height as f32 / 2.0)
+                .floor(),
+            None => 0.0,
+        }
     }
 
     /// How many physical pixels each pixel of the picture gets when the picture fits.
@@ -961,7 +1027,14 @@ impl State {
                 return;
             }
             // Nor does keeping a part of the video, which shows from the next frame on.
+            Command::Timeline(strip) => {
+                self.strip = strip;
+                self.unpresented = true;
+                return;
+            }
             Command::Trim(edit) => {
+                // The timeline shows the part.
+                self.unpresented = true;
                 let Some(playback) = &mut self.playback else {
                     return;
                 };
@@ -1146,6 +1219,7 @@ impl State {
             | Command::Scale(..)
             | Command::Trim(..)
             | Command::Seek(..)
+            | Command::Timeline(..)
             | Command::Split(..) => {}
             Command::Bypass(bypass) => self.bypass = bypass,
             Command::Restart => {
@@ -2085,19 +2159,102 @@ impl State {
         true
     }
 
-    /// Tells the window where in the video the preview is. While the video plays that is
-    /// only for a mark to follow, so it is told a few times a second; `now` tells it at once.
+    /// Tells the window where in the video the preview is, if the video has stopped there
+    /// or was taken there by hand, which `now` says. A video that is playing shows where it
+    /// is on the timeline, which costs the window nothing.
     fn report_position(&mut self, now: bool) {
         let Some(playback) = &self.playback else {
             return;
         };
-        let (reported, at) = self.reported_position;
-        if playback.shown != reported
-            && (now || self.paused || at.elapsed() >= Duration::from_millis(250))
-        {
-            self.reported_position = (playback.shown, Instant::now());
+        if playback.shown != self.reported_position && (now || self.paused) {
+            self.reported_position = playback.shown;
             self.events.send(Event::Position(playback.shown)).ok();
         }
+    }
+
+    /// Draws a video's timeline along the bottom of `view`, which is `bounds` in size.
+    fn draw_timeline(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        bounds: (u32, u32),
+    ) {
+        let (Some(playback), height) = (&self.playback, self.strip_height()) else {
+            return;
+        };
+        if height < 1.0 {
+            return;
+        }
+        // The line runs from the first frame's time to the last frame's.
+        let video = &playback.video;
+        let frame = 1.0 / f64::from(video.frame_rate.max(1.0));
+        let last = (video.duration - frame).max(frame);
+        let along = |time: f64| ((time / last).clamp(0.0, 1.0) as f32).to_string();
+        let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let ground = format!(
+            "#{:02x}{:02x}{:02x}",
+            channel(self.background.r),
+            channel(self.background.g),
+            channel(self.background.b)
+        );
+        let values = [
+            ("playhead", along(playback.shown)),
+            ("start", along(self.trim.0.unwrap_or(0.0))),
+            ("end", along(self.trim.1.unwrap_or(last))),
+            ("trimmed", u8::from(self.trim != (None, None)).to_string()),
+            ("inset", self.strip.inset.to_string()),
+            ("scale", self.strip.scale.max(1.0).to_string()),
+            ("ground", ground),
+        ]
+        .map(|(name, value)| (name.to_string(), value));
+        let mut params = self.timeline_params.clone();
+        shader::set_values(&mut params, &values);
+        self.queue.write_buffer(
+            &self.timeline_params_buffer,
+            0,
+            &shader::pack_params(&params),
+        );
+        self.queue.write_buffer(
+            &self.timeline_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&Uniforms {
+                resolution: [bounds.0 as f32, height],
+                asset_size: [1.0; 2],
+                time: 0.0,
+                delta: 0.0,
+                frame: 0,
+                mouse_down: 0.0,
+                mouse: [0.5; 2],
+                texture_size: [1.0; 2],
+            }),
+        );
+        let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        render.set_pipeline(&self.timeline);
+        render.set_bind_group(0, &self.timeline_bind_group, &[]);
+        render.set_viewport(
+            0.0,
+            bounds.1 as f32 - height,
+            bounds.0 as f32,
+            height,
+            0.0,
+            1.0,
+        );
+        render.draw(0..3, 0..1);
     }
 
     fn rewind_video(&mut self) {
@@ -2247,6 +2404,7 @@ impl State {
             // Beside the asset as it is, there is nothing to see of the asset as it is.
             self.split.filter(|_| !self.bypass),
         );
+        self.draw_timeline(&mut encoder, &view, (self.config.width, self.config.height));
         self.targets = Some(targets);
         self.queue.submit([encoder.finish()]);
         self.queue.present(target);

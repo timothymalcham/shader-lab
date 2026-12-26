@@ -792,3 +792,67 @@ fn the_asset_is_shown_beside_the_picture() {
     state.handle(Command::Split(false));
     assert_eq!(state.split, None);
 }
+
+/// A video's timeline is drawn along the bottom of the preview, which leaves the picture
+/// the room above it, and its mark is at the frame on screen.
+#[test]
+fn a_timeline_is_drawn_under_a_video() {
+    let (mut state, _events) = headless();
+    let strip = Strip {
+        height: 48.0,
+        inset: 24.0,
+        scale: 2.0,
+    };
+    state.handle(Command::Timeline(strip));
+    state.handle(Command::Resize(640, 528));
+    // A picture has the whole preview: the test card is 640 by 400.
+    assert_eq!(state.picture_rect(), [0.0, 64.0, 640.0, 400.0]);
+    // The video is 64 by 48, which fits the 480 rows above the timeline ten times over.
+    state.handle(Command::Asset(Some(root().join("tests/fixtures/tone.mp4"))));
+    assert_eq!(state.picture_rect(), [0.0, 0.0, 640.0, 480.0]);
+
+    state.handle(Command::Trim(Trim::Set((Some(1.0), None))));
+    state.handle(Command::Seek(2.0));
+    state.seek();
+    let target = state.create_export_target(640, 528);
+    let mut encoder = state.device.create_command_encoder(&Default::default());
+    state.draw_timeline(
+        &mut encoder,
+        &target.create_view(&Default::default()),
+        (640, 528),
+    );
+    let drawn = state.read_back(encoder, &target).unwrap();
+    let light = |x: f64, y: u32| {
+        let at = ((y * 640 + x.round() as u32) * 4) as usize;
+        drawn[at..at + 3]
+            .iter()
+            .map(|&channel| u32::from(channel))
+            .sum::<u32>()
+            / 3
+    };
+    // The line is 592 pixels long, from the first frame's time to the last frame's.
+    let last = 4.0 - 1.0 / 30.0;
+    let along = |time: f64| 24.0 + 592.0 * time / last;
+    let middle = 480 + 24;
+    assert!(
+        light(along(2.0), middle) > 200,
+        "the mark at the frame on screen"
+    );
+    assert!(light(along(2.0), middle - 12) > 200, "the mark is tall");
+    // Before the part that is kept the line is faint, and within it less so.
+    let (before, within) = (light(along(0.5), middle), light(along(1.5), middle));
+    assert!(
+        before > 10 && before < within && within < 200,
+        "{before} {within}"
+    );
+    assert!(
+        light(along(1.0), middle - 8) > before,
+        "the start of the part"
+    );
+    assert_eq!(light(along(1.5), middle - 12), 0, "the ground");
+    assert_eq!(
+        light(along(1.5), 479),
+        0,
+        "nothing is drawn above the timeline"
+    );
+}

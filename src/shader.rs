@@ -26,6 +26,50 @@ pub const SHOW: &str = "fn shade(uv: vec2f) -> vec4f {
     return select(shaded, original, right < 0.0);
 }";
 
+/// A video's place in time, drawn under it in the preview: a line with a mark at the frame on
+/// screen and the part that is kept. Places along the line are from 0 to 1.
+pub const TIMELINE: &str = "\
+// @param playhead 0 0 1
+// @param start 0 0 1
+// @param end 1 0 1
+// @param trimmed 0 0 1
+// @param inset 12 0 1000
+// @param scale 1 0 16
+// @color ground #000000
+
+fn shade(uv: vec2f) -> vec4f {
+    let p = uv * u.resolution;
+    // Sizes are in the points of the window, which are this many pixels each.
+    let point = params.scale;
+    let length = u.resolution.x - 2.0 * params.inset;
+    let along = (p.x - params.inset) / length;
+    let off_middle = abs(p.y - u.resolution.y / 2.0) / point;
+    // The marks are light on a dark ground and dark on a light one.
+    let mark = select(vec3f(0.92), vec3f(0.12), luma(params.ground) > 0.5);
+    let faint = mix(params.ground, mark, 0.16);
+    let kept = mix(params.ground, mark, 0.55);
+
+    var color = params.ground;
+    if p.y < point {
+        color = faint;
+    }
+    if along >= 0.0 && along <= 1.0 && off_middle < 1.0 {
+        color = faint;
+        if params.trimmed > 0.5 && along >= params.start && along <= params.end {
+            color = kept;
+        }
+    }
+    let from_ends = min(abs(along - params.start), abs(along - params.end)) * length / point;
+    if from_ends < 1.5 && off_middle < 5.0 {
+        color = kept;
+    }
+    if abs(along - params.playhead) * length / point < 1.0 && off_middle < 8.0 {
+        color = mark;
+    }
+    return vec4f(color, 1.0);
+}
+";
+
 pub const TEMPLATE: &str = "\
 // The asset at this pixel, unchanged. See shaders/README.md for what's available.
 fn shade(uv: vec2f) -> vec4f {
@@ -624,6 +668,7 @@ mod tests {
         assert!(compile(source).unwrap().blurs);
         assert!(!compile(PASSTHROUGH).unwrap().blurs);
         assert!(compile(SHOW).is_ok());
+        assert!(compile(TIMELINE).is_ok());
     }
 
     #[test]
