@@ -150,6 +150,8 @@ pub struct Lab {
     frame_rate: u32,
     /// Where exported pictures and videos go.
     exports_dir: PathBuf,
+    /// How many seconds long the video of an image is.
+    still_seconds: u32,
     export: Export,
     paused: bool,
     original: bool,
@@ -285,6 +287,7 @@ impl Lab {
             asset_error: None,
             frame_rate: 0,
             exports_dir: root.join("exports"),
+            still_seconds: 5,
             export: Export::Idle,
             paused: false,
             original: false,
@@ -1139,7 +1142,7 @@ impl Lab {
 
     /// Saves the picture to a new file in `exports/`, named after the asset and the shader.
     fn export(&mut self, video: bool, cx: &mut Context<Self>) {
-        if matches!(self.export, Export::Running { .. }) || (video && !self.asset_is_video()) {
+        if matches!(self.export, Export::Running { .. }) {
             return;
         }
         let stem = |path: &Option<PathBuf>, fallback: &str| {
@@ -1175,13 +1178,27 @@ impl Lab {
             .expect("an unused name exists");
 
         self.renderer.send(match video {
-            true => Command::ExportVideo(path),
+            true => Command::ExportVideo {
+                path,
+                seconds: self.still_seconds as f32,
+            },
             false => Command::ExportFrame(path),
         });
         self.export = Export::Running {
             video,
             progress: 0.0,
         };
+        cx.notify();
+    }
+
+    /// Moves on to the next length a video of an image can have.
+    fn step_still_seconds(&mut self, cx: &mut Context<Self>) {
+        const CHOICES: [u32; 5] = [2, 5, 10, 30, 60];
+        let next = CHOICES
+            .iter()
+            .position(|seconds| *seconds == self.still_seconds)
+            .map_or(0, |index| (index + 1) % CHOICES.len());
+        self.still_seconds = CHOICES[next];
         cx.notify();
     }
 
@@ -1340,7 +1357,22 @@ impl Lab {
                                     .disabled(exporting)
                                     .on_click(cx.listener(|this, _, _, cx| this.export(false, cx))),
                             )
-                            .when(self.asset_is_video() && !exporting_video, |this| {
+                            .when(!self.asset_is_video() && !exporting_video, |this| {
+                                this.child(
+                                    Button::new("still-seconds")
+                                        .label(format!("{} s", self.still_seconds))
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(exporting)
+                                        .tooltip(
+                                            "How long the MP4 of an image is. Click to change.",
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.step_still_seconds(cx)
+                                        })),
+                                )
+                            })
+                            .when(!exporting_video, |this| {
                                 this.child(
                                     Button::new("export-video")
                                         .label("Export MP4")

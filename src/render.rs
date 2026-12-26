@@ -60,7 +60,11 @@ pub enum Command {
     /// Saves the picture as it is now to a PNG file, at the asset's own size.
     ExportFrame(PathBuf),
     /// Saves the whole video, drawn through the shader, to an MP4 file.
-    ExportVideo(PathBuf),
+    ExportVideo {
+        path: PathBuf,
+        /// How long the video of an asset that is not one is. A video keeps its own length.
+        seconds: f32,
+    },
 }
 
 /// One shader of a chain as the window describes it.
@@ -169,6 +173,9 @@ struct Uniforms {
     frame: u32,
     _padding: u32,
 }
+
+/// The frame rate of a video made from an asset that has none.
+const STILL_FRAME_RATE: f32 = 30.0;
 
 /// One shader of the chain.
 struct Pass {
@@ -580,9 +587,9 @@ impl State {
                     ))
                     .ok();
             }
-            Command::ExportVideo(path) => {
+            Command::ExportVideo { path, seconds } => {
                 let result = self
-                    .export_video(&path)
+                    .export_video(&path, seconds)
                     .map(|finished| finished.then_some(path));
                 self.events
                     .send(Event::Exported(
@@ -834,31 +841,51 @@ impl State {
     }
 
     /// Returns whether the export ran to the end rather than being cancelled.
-    fn export_video(&mut self, path: &Path) -> Result<bool> {
+    fn export_video(&mut self, path: &Path, seconds: f32) -> Result<bool> {
         self.cancel_export.store(false, Ordering::Relaxed);
-        let source = self
-            .video_path
-            .clone()
-            .context("the asset is not a video")?;
-        // A decoder of its own, so that the preview's place in the video is not lost.
-        let mut video = Video::open(&source)?;
+        // A video gets a decoder of its own, so that the preview's place in it is not lost.
+        // Any other asset is drawn again and again while the shaders' clock runs.
+        let mut video = match &self.video_path {
+            Some(source) => Some(Video::open(source)?),
+            None => None,
+        };
+        let frame_rate = video
+            .as_ref()
+            .map_or(STILL_FRAME_RATE, |video| video.frame_rate);
+        let duration = video
+            .as_ref()
+            .map_or(f64::from(seconds), |video| video.duration);
         // H.264 stores even sides.
         let (width, height) = (self.texture.width() & !1, self.texture.height() & !1);
         let target = self.create_export_target(width, height);
         let mut targets = self.create_targets(width, height);
-        let mut writer = Writer::create(path, width, height, video.frame_rate)?;
+        let mut writer = Writer::create(path, width, height, frame_rate)?;
 
         let result = (|| {
             let mut start = None;
             let mut previous = 0.0;
             let mut index = 0;
             let mut reported = Instant::now();
-            while let Some(frame) = objc2::rc::autoreleasepool(|_| video.next_frame()) {
+            loop {
                 if self.cancel_export.load(Ordering::Relaxed) {
                     return Ok(false);
                 }
-                let time = frame.time - *start.get_or_insert(frame.time);
-                self.upload(&frame);
+                let time = match &mut video {
+                    Some(video) => {
+                        let Some(frame) = objc2::rc::autoreleasepool(|_| video.next_frame()) else {
+                            break;
+                        };
+                        self.upload(&frame);
+                        frame.time - *start.get_or_insert(frame.time)
+                    }
+                    None => {
+                        let time = f64::from(index) / f64::from(frame_rate);
+                        if time >= duration {
+                            break;
+                        }
+                        time
+                    }
+                };
                 let mut pixels = self.render_to(
                     &target,
                     &mut targets,
@@ -877,7 +904,7 @@ impl State {
 
                 if reported.elapsed() >= Duration::from_millis(100) {
                     reported = Instant::now();
-                    let progress = (time / video.duration.max(f64::EPSILON)).clamp(0.0, 1.0);
+                    let progress = (time / duration.max(f64::EPSILON)).clamp(0.0, 1.0);
                     self.events
                         .send(Event::ExportProgress(progress as f32))
                         .ok();

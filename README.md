@@ -63,8 +63,10 @@ agent, shows up in the app at once.
   They live in a `.presets` file beside the shader.
 - **Original** shows the asset without the shader.
 - **Export PNG** (⌘E) saves the picture as it is now, and **Export MP4** (⇧⌘E) renders the
-  whole video through the shader. Both are drawn at the asset's own size, not the preview's,
-  and go to `exports/`, which git ignores. An MP4 has no sound.
+  whole video through the shader. An image becomes a video too, 30 frames a second with the
+  shaders' clock starting at zero, for the length on the button beside Export MP4 (click it
+  to change: 2, 5, 10, 30 or 60 seconds). Both are drawn at the asset's own size, not the
+  preview's, and go to `exports/`, which git ignores. An MP4 has no sound.
 
 | Key | Action |
 | --- | --- |
