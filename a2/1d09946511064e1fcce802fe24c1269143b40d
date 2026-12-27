@@ -1,0 +1,37 @@
+README.md
+  s_490e4a64191cd7::t_8f62245508ace3 75-77
+src/video.rs
+  s_490e4a64191cd7::t_6919ec1f8fc921 2-3,317-451,807-819
+  s_490e4a64191cd7::t_5b3d1a68cee296 820
+src/prelude.wgsl
+  s_490e4a64191cd7::t_b4e177f322e1ab 21-23
+shaders/pulse.wgsl
+  s_490e4a64191cd7::t_b4e177f322e1ab 1-16
+src/render.rs
+  s_490e4a64191cd7::t_b4e177f322e1ab 7,293-304,360-361,455-457,746-747,833,915-916,918-964,1358,1365-1366,1677-1678,1777-1778,1841,2031,2314-2315,2405-2406,2521
+src/render/tests.rs
+  s_490e4a64191cd7::t_b4e177f322e1ab 92-93,887-946
+  s_490e4a64191cd7::t_7ec498fe0c5aac 947
+src/shader.rs
+  s_490e4a64191cd7::t_b4e177f322e1ab 233-234,303
+shaders/README.md
+  s_490e4a64191cd7::t_796d10c535eafb 186,202-206
+tests/renders/pulse.look
+  s_490e4a64191cd7::t_c0ff00c18d99a6 1-4
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a21d09946511064e1fcce802fe24c1269143b40d",
+  "prompts": {},
+  "sessions": {
+    "s_490e4a64191cd7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8800f54f-5cd4-47f7-9b87-5fb7f45a4559",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
