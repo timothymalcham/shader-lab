@@ -856,3 +856,29 @@ fn a_timeline_is_drawn_under_a_video() {
         "nothing is drawn above the timeline"
     );
 }
+
+/// A video is gone through a frame at a time, and no further than the part that is kept.
+#[test]
+fn a_video_is_stepped_through() {
+    let (mut state, _events) = headless();
+    state.handle(Command::Asset(Some(root().join("tests/fixtures/tone.mp4"))));
+    let frame = 1.0 / 30.0;
+    let step = |state: &mut State, frames: &[i32]| {
+        for &frames in frames {
+            state.handle(Command::Step(frames));
+        }
+        state.seek();
+        (state.playback.as_ref().unwrap().shown / frame).round() as i32
+    };
+    assert_eq!(step(&mut state, &[1]), 1);
+    // Steps that come before one is taken are all taken.
+    assert_eq!(step(&mut state, &[1, 1, 1]), 4);
+    assert_eq!(step(&mut state, &[-1]), 3);
+    assert_eq!(step(&mut state, &[-9]), 0, "not before the first frame");
+    assert_eq!(step(&mut state, &[500]), 119, "nor past the last");
+
+    state.handle(Command::Trim(Trim::Set((Some(1.0), Some(2.0)))));
+    assert_eq!(step(&mut state, &[-200]), 30);
+    assert_eq!(step(&mut state, &[200]), 60);
+    assert_eq!(step(&mut state, &[-1]), 59);
+}

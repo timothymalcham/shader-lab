@@ -102,6 +102,9 @@ pub enum Command {
     Trim(Trim),
     /// Shows the frame of the video that is on screen this many seconds into it.
     Seek(f64),
+    /// Shows the frame of the video this many frames on from the one on screen, or back
+    /// from it when that is below zero, though none outside the part that is kept.
+    Step(i32),
     /// The room at the bottom of the preview where a video's timeline is drawn.
     Timeline(Strip),
 }
@@ -1073,6 +1076,18 @@ impl State {
                 self.sought = Some(time);
                 return;
             }
+            Command::Step(frames) => {
+                if let Some(playback) = &self.playback {
+                    let frame = 1.0 / f64::from(playback.video.frame_rate.max(1.0));
+                    let last = (playback.video.duration - frame).max(0.0);
+                    let start = self.trim.0.unwrap_or(0.0);
+                    let end = self.trim.1.unwrap_or(last).max(start);
+                    // Steps that come faster than they are taken add up.
+                    let from = self.sought.unwrap_or(playback.shown);
+                    self.sought = Some((from + f64::from(frames) * frame).clamp(start, end));
+                }
+                return;
+            }
             // The pointer only matters to a shader that reads it.
             Command::Mouse { position, down } => {
                 // A press on the line takes hold of it, and it follows the pointer until
@@ -1219,6 +1234,7 @@ impl State {
             | Command::Scale(..)
             | Command::Trim(..)
             | Command::Seek(..)
+            | Command::Step(..)
             | Command::Timeline(..)
             | Command::Split(..) => {}
             Command::Bypass(bypass) => self.bypass = bypass,

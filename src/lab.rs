@@ -47,6 +47,8 @@ actions!(
         OpenAsset,
         NewShader,
         TogglePause,
+        StepForward,
+        StepBack,
         Restart,
         ToggleOriginal,
         ToggleSplit,
@@ -226,6 +228,8 @@ pub struct Lab {
     split: bool,
 
     focus_handle: FocusHandle,
+    /// What the preview has when the keys that go through a video are its own.
+    preview_focus: FocusHandle,
     _watcher: Option<notify::RecommendedWatcher>,
     _subscriptions: Vec<Subscription>,
 }
@@ -373,6 +377,7 @@ impl Lab {
             original: false,
             split: false,
             focus_handle: cx.focus_handle(),
+            preview_focus: cx.focus_handle(),
             _watcher: watcher,
             _subscriptions: subscriptions,
         };
@@ -1367,6 +1372,20 @@ impl Lab {
         cx.notify();
     }
 
+    /// Stops a video and goes this many frames on in it, or back.
+    fn step(&mut self, frames: i32, cx: &mut Context<Self>) {
+        if self.video_times().is_none() {
+            return;
+        }
+        if !self.paused {
+            self.paused = true;
+            self.renderer.send(Command::Paused(true));
+        }
+        // Where that is comes back from the preview, which knows where the video was.
+        self.renderer.send(Command::Step(frames));
+        cx.notify();
+    }
+
     /// Shows the asset as it is beside the picture, or the picture alone again.
     fn toggle_split(&mut self, cx: &mut Context<Self>) {
         self.split = !self.split;
@@ -1516,7 +1535,7 @@ impl Lab {
                     };
                     window.on_mouse_event({
                         let lab = lab.clone();
-                        move |event: &MouseDownEvent, phase, _, cx| {
+                        move |event: &MouseDownEvent, phase, window, cx| {
                             if phase == DispatchPhase::Bubble
                                 && event.button == MouseButton::Left
                                 && bounds.contains(&event.position)
@@ -1524,6 +1543,7 @@ impl Lab {
                                 // The picture above is not what was pressed.
                                 cx.stop_propagation();
                                 lab.update(cx, |this, cx| {
+                                    this.preview_focus.focus(window, cx);
                                     this.grab_timeline(event.position.x, track, cx)
                                 });
                             }
@@ -1748,6 +1768,8 @@ impl Lab {
                                     .left_0()
                                     .size_full()
                                     .occlude()
+                                    .key_context("Preview")
+                                    .track_focus(&self.preview_focus)
                                     .on_mouse_move(cx.listener(
                                         |this, event: &MouseMoveEvent, window, _| {
                                             let down =
@@ -1757,7 +1779,8 @@ impl Lab {
                                     ))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, event: &MouseDownEvent, window, _| {
+                                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                            this.preview_focus.focus(window, cx);
                                             this.point(event.position, true, window);
                                         }),
                                     )
@@ -2343,6 +2366,8 @@ impl Render for Lab {
             .on_action(cx.listener(|this, _: &OpenAsset, _, cx| this.open_asset(cx)))
             .on_action(cx.listener(|this, _: &NewShader, window, cx| this.new_shader(window, cx)))
             .on_action(cx.listener(|this, _: &TogglePause, _, cx| this.toggle_pause(cx)))
+            .on_action(cx.listener(|this, _: &StepForward, _, cx| this.step(1, cx)))
+            .on_action(cx.listener(|this, _: &StepBack, _, cx| this.step(-1, cx)))
             .on_action(cx.listener(|this, _: &Restart, _, _| {
                 this.renderer.send(Command::Restart);
             }))

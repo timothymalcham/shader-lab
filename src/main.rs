@@ -59,6 +59,10 @@ fn main() {
             KeyBinding::new("cmd-o", lab::OpenAsset, Some("Lab")),
             KeyBinding::new("cmd-n", lab::NewShader, Some("Lab")),
             KeyBinding::new("cmd-p", lab::TogglePause, Some("Lab")),
+            // These go to the preview only once it has been clicked: the editor needs them.
+            KeyBinding::new("space", lab::TogglePause, Some("Preview")),
+            KeyBinding::new("right", lab::StepForward, Some("Preview")),
+            KeyBinding::new("left", lab::StepBack, Some("Preview")),
             KeyBinding::new("cmd-r", lab::Restart, Some("Lab")),
             KeyBinding::new("cmd-b", lab::ToggleOriginal, Some("Lab")),
             KeyBinding::new("cmd-shift-b", lab::ToggleSplit, Some("Lab")),

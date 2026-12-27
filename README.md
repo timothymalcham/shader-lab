@@ -88,6 +88,9 @@ agent, shows up in the app at once.
   draws the timeline itself, with each frame of the video, so that following a video costs
   the rest of the window nothing; the time in numbers is in the export row, and only while
   the video is paused or being dragged through.
+- **Going through a video by frame.** Click the preview or its timeline, and the keys are
+  its own until you click elsewhere: ← and → stop the video and go one frame back or on,
+  and Space pauses or plays. They stay within the part that is kept.
 - **Export**, the row under the preview. **PNG** (⌘E) saves the picture as it is now.
   **MP4** (⇧⌘E) renders the video through the shader, and **GIF** (⇧⌘G) does the same into
   a GIF that loops, at 20 frames a second or fewer. An image becomes a video too, 30 frames
@@ -113,6 +116,8 @@ agent, shows up in the app at once.
 | ⌘B | Show the original |
 | ⇧⌘B | Split view: the original beside the shaded picture |
 | ⌘P | Pause or play |
+| Space | Pause or play, once the preview has been clicked |
+| ← / → | Stop a video and go one frame back or on, once the preview has been clicked |
 | ⌘R | Restart the clock and the video |
 | ⌘0 / ⌘1 | Fit the picture in the preview / show it 1:1 |
 | ⌘N | New shader |
