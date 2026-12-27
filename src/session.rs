@@ -7,6 +7,7 @@
 //! editing = 2
 //! still seconds = 5
 //! export size = 720
+//! sound = off
 //!
 //! [halftone]
 //! cell = 10.1
@@ -34,6 +35,8 @@ pub struct Session {
     pub still_seconds: Option<u32>,
     /// The longest the shorter side of an export was set to be. `None` is the asset's size.
     pub export_size: Option<u32>,
+    /// Whether the sound of videos was switched off.
+    pub muted: bool,
     pub passes: Vec<Pass>,
 }
 
@@ -75,6 +78,7 @@ pub fn parse(text: &str) -> Session {
             "editing" => session.editing = value.parse::<usize>().unwrap_or(1).saturating_sub(1),
             "still seconds" => session.still_seconds = value.parse().ok(),
             "export size" => session.export_size = value.parse().ok(),
+            "sound" => session.muted = value == "off",
             _ => {}
         }
     }
@@ -96,6 +100,9 @@ pub fn format(session: &Session) -> String {
     if let Some(size) = session.export_size {
         text.push_str(&format!("export size = {size}\n"));
     }
+    if session.muted {
+        text.push_str("sound = off\n");
+    }
     if !session.passes.is_empty() {
         text.push('\n');
         text.push_str(&looks::format(&session.passes));
@@ -115,6 +122,7 @@ mod tests {
             editing: 1,
             still_seconds: Some(10),
             export_size: Some(720),
+            muted: true,
             passes: vec![
                 Pass {
                     shader: "halftone".to_string(),

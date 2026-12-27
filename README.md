@@ -72,9 +72,12 @@ agent, shows up in the app at once.
   does. Export PNG saves the picture they have built; Export MP4 builds it afresh.
 - **A second picture** can be read by a shader that names one in `assets/` on a
   `// @texture` line: a lookup table (`lut`), noise (`grain`), or another asset (`blend`).
+- **A video's sound plays with it** in the preview, and stays in step through pausing,
+  going to another frame, loops and trims. It is silent while the video is paused or
+  stepped through. **Sound** (⇧⌘M) switches it off, which the app remembers.
 - **A video's sound** reaches shaders as `u.level`, how loud it is at the frame being drawn,
-  so a picture can move with its soundtrack (see `pulse`). The preview does not play the
-  sound itself. The sound is decoded only when a shader in the chain asks for it.
+  so a picture can move with its soundtrack (see `pulse`). The sound is decoded for that
+  only when a shader in the chain asks for it.
 - **The pointer** reaches shaders as `u.mouse`, and the mouse button as `u.mouse_down`, so an
   effect can be steered by hand in the preview. `spotlight` is one. The preview is drawn
   again only when the pointer moves.
@@ -118,6 +121,7 @@ agent, shows up in the app at once.
 | ⇧⌘J / ⇧⌘K | Next / previous asset |
 | ⌘B | Show the original |
 | ⇧⌘B | Split view: the original beside the shaded picture |
+| ⇧⌘M | Sound on or off |
 | ⌘P | Pause or play |
 | Space | Pause or play, once the preview has been clicked |
 | ← / → | Stop a video and go one frame back or on, once the preview has been clicked |
@@ -150,6 +154,7 @@ agent, shows up in the app at once.
 | `src/looks.rs` | The `.look` file format. |
 | `src/session.rs` | The `.session` file, which holds what was open. |
 | `src/video.rs` | Video decoding and encoding, and copying a video's sound into an export. |
+| `src/sound.rs` | Plays a video's sound on the main thread, in step with the renderer's clock. |
 | `src/gif.rs` | Writing animated GIFs. |
 | `src/library.rs` | Scans and watches `shaders/` and `assets/`. |
 

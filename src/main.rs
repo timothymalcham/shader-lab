@@ -8,6 +8,7 @@ mod presets;
 mod render;
 mod session;
 mod shader;
+mod sound;
 mod video;
 
 use gpui::{
@@ -66,6 +67,7 @@ fn main() {
             KeyBinding::new("cmd-r", lab::Restart, Some("Lab")),
             KeyBinding::new("cmd-b", lab::ToggleOriginal, Some("Lab")),
             KeyBinding::new("cmd-shift-b", lab::ToggleSplit, Some("Lab")),
+            KeyBinding::new("cmd-shift-m", lab::ToggleSound, Some("Lab")),
             KeyBinding::new("cmd-0", lab::ZoomToFit, Some("Lab")),
             KeyBinding::new("cmd-1", lab::ZoomToActualSize, Some("Lab")),
             KeyBinding::new("cmd-e", lab::ExportFrame, Some("Lab")),
@@ -85,6 +87,7 @@ fn main() {
                 MenuItem::action("Restart", lab::Restart),
                 MenuItem::action("Show Original", lab::ToggleOriginal),
                 MenuItem::action("Split View", lab::ToggleSplit),
+                MenuItem::action("Sound On or Off", lab::ToggleSound),
                 MenuItem::action("Zoom to Fit", lab::ZoomToFit),
                 MenuItem::action("Actual Size", lab::ZoomToActualSize),
                 MenuItem::separator(),

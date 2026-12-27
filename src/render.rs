@@ -191,9 +191,32 @@ pub enum Event {
     /// The part of the video that is kept.
     Trim(Range),
     /// The time of the frame of video on screen, in seconds. It does not come while the
-    /// video plays, since each one has the window drawn again: it comes when the video stops and at once when the video is gone through by hand.
+    /// video plays, since each one has the window drawn again: it comes when the video
+    /// stops, and at once when the video is gone through by hand.
     Position(f64),
+    /// What the sound of the video is to do. The window is not drawn again for it.
+    Sound(Cue),
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cue {
+    /// The video whose sound there is to play, if the asset is one with sound.
+    Source(Option<PathBuf>),
+    /// The video is playing, and was `at` seconds in at the moment `when`. It comes when
+    /// the video starts or goes somewhere its clock would not have taken it, and now and
+    /// then besides, for a sound that has drifted.
+    Play {
+        at: f64,
+        when: Instant,
+    },
+    Stop,
+}
+
+/// How often the sound is told where a video that plays on undisturbed is.
+const CUE_INTERVAL: Duration = Duration::from_secs(2);
+/// How far a video's clock may be from where the sound was told it would be, in seconds,
+/// before the sound is told again. A clock that only runs on is within a frame of it.
+const CUE_SLACK: f64 = 0.04;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AssetInfo {
@@ -453,6 +476,10 @@ struct State {
     /// The file the video on screen comes from.
     video_path: Option<PathBuf>,
     sound: Sound,
+    /// Whether the video has sound for the window to play.
+    sounds: bool,
+    /// What the sound was last told of where the video is, while it plays.
+    cued: Option<(f64, Instant)>,
     /// What shaders are told of how loud the sound is at the frame being drawn.
     level: f32,
 
@@ -744,6 +771,8 @@ impl State {
             playback: None,
             video_path: None,
             sound: Sound::Unread,
+            sounds: false,
+            cued: None,
             level: 0.0,
             assets_dir,
             zoom: None,
@@ -831,6 +860,7 @@ impl State {
                     self.advance_video(delta);
                 }
                 self.listen(false);
+                self.cue();
                 // A chain that builds on its own output takes its steps at the rate an export
                 // would, so that it builds the same picture.
                 let paced = self.step_interval();
@@ -925,6 +955,35 @@ impl State {
         match (frame, sound) {
             (Some(frame), Some(sound)) => Some(frame.min(sound)),
             (frame, sound) => frame.or(sound),
+        }
+    }
+
+    /// Tells the sound where the video is, if it is not where the sound would take it to be.
+    fn cue(&mut self) {
+        let clock = self
+            .playback
+            .as_ref()
+            .filter(|_| self.sounds && !self.paused && !self.hidden)
+            .map(|playback| playback.clock);
+        match (clock, self.cued) {
+            (Some(clock), cued) => {
+                let in_step = cued.is_some_and(|(at, when)| {
+                    let since = when.elapsed();
+                    since < CUE_INTERVAL && (at + since.as_secs_f64() - clock).abs() < CUE_SLACK
+                });
+                if !in_step {
+                    let when = Instant::now();
+                    self.cued = Some((clock, when));
+                    self.events
+                        .send(Event::Sound(Cue::Play { at: clock, when }))
+                        .ok();
+                }
+            }
+            (None, Some(_)) => {
+                self.cued = None;
+                self.events.send(Event::Sound(Cue::Stop)).ok();
+            }
+            (None, None) => {}
         }
     }
 
@@ -1279,6 +1338,13 @@ impl State {
             }
             Command::Asset(path) => {
                 let result = self.load_asset(path.as_deref());
+                let sound = self
+                    .video_path
+                    .clone()
+                    .filter(|path| video::sound_kind(path).is_some());
+                self.sounds = sound.is_some();
+                self.cued = None;
+                self.events.send(Event::Sound(Cue::Source(sound))).ok();
                 self.events
                     .send(Event::Asset(result.map_err(|error| format!("{error:#}"))))
                     .ok();
@@ -1774,6 +1840,10 @@ impl State {
         let gif = path
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"));
+        // The preview stands still until the file is written.
+        if self.cued.take().is_some() {
+            self.events.send(Event::Sound(Cue::Stop)).ok();
+        }
         // Every frame of the file is drawn with the sound that goes with it.
         self.listen(true);
         // A video gets a decoder of its own, so that the preview's place in it is not lost.

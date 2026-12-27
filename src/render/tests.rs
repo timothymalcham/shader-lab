@@ -945,3 +945,65 @@ fn shaders_are_told_how_loud_the_sound_is() {
     state.listen(true);
     assert_eq!(state.level, 0.0);
 }
+
+/// The sound is told where a video is when it starts, when it goes somewhere its clock
+/// would not have taken it and when it stops, and not for every frame between.
+#[test]
+fn the_sound_is_told_where_a_video_is() {
+    let (mut state, events) = headless();
+    let cues = || {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Sound(cue) => Some(cue),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let places = |cues: Vec<Cue>| {
+        cues.into_iter()
+            .map(|cue| match cue {
+                Cue::Play { at, .. } => (at * 100.0).round() as i32,
+                cue => panic!("{cue:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let path = root().join("tests/fixtures/tone.mp4");
+    state.handle(Command::Asset(Some(path.clone())));
+    assert_eq!(cues(), [Cue::Source(Some(path))]);
+
+    state.cue();
+    assert_eq!(places(cues()), [0]);
+    // A video that plays on is where the sound takes it to be.
+    state.advance_video(0.001);
+    state.cue();
+    assert_eq!(cues(), []);
+    // One that has gone elsewhere is not.
+    state.handle(Command::Seek(2.0));
+    state.seek();
+    state.cue();
+    assert_eq!(places(cues()), [200]);
+
+    state.handle(Command::Paused(true));
+    state.cue();
+    state.cue();
+    assert_eq!(cues(), [Cue::Stop]);
+    state.handle(Command::Paused(false));
+    state.cue();
+    assert_eq!(places(cues()), [200]);
+
+    // A file is written while the preview stands still.
+    state
+        .export_video(&scratch("cue.mp4"), 0.0, Some(360))
+        .unwrap();
+    assert_eq!(cues(), [Cue::Stop]);
+    state.cue();
+    assert_eq!(places(cues()).len(), 1);
+
+    // A picture has no sound to tell.
+    state.handle(Command::Asset(Some(
+        root().join("tests/fixtures/picture.png"),
+    )));
+    state.cue();
+    assert_eq!(cues(), [Cue::Source(None)]);
+}

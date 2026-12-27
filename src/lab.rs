@@ -4,7 +4,7 @@ use crate::{
     library::Library,
     looks::{self, Look},
     presets::{self, Preset},
-    render::{self, AssetInfo, Command, Event, Exported, PassSource, Renderer, Strip, Trim},
+    render::{self, AssetInfo, Command, Cue, Event, Exported, PassSource, Renderer, Strip, Trim},
     session::{self, Session},
     shader::{self, CompileError, Param, ParamKind},
     video::Range,
@@ -52,6 +52,7 @@ actions!(
         Restart,
         ToggleOriginal,
         ToggleSplit,
+        ToggleSound,
         ZoomToFit,
         ZoomToActualSize,
         ExportFrame,
@@ -215,6 +216,11 @@ pub struct Lab {
     still_seconds: u32,
     /// The longest the shorter side of an export is to be. `None` is the asset's own size.
     export_size: Option<u32>,
+    /// What plays the sound of the video in the preview.
+    sound: crate::sound::Player,
+    muted: bool,
+    /// Whether the sound is being looked in on until it can be put where the picture is.
+    sound_waited_for: bool,
     /// The part of the video that is kept.
     trim: Range,
     /// The time of the frame of video in the preview, in seconds.
@@ -369,6 +375,9 @@ impl Lab {
             exports_dir: root.join("exports"),
             still_seconds: 5,
             export_size: None,
+            sound: crate::sound::Player::new(mtm),
+            muted: false,
+            sound_waited_for: false,
             trim: (None, None),
             position: 0.0,
             grip: None,
@@ -606,6 +615,19 @@ impl Lab {
 
     fn on_render_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            // Nothing of the window shows where the sound is, so it is not drawn again.
+            Event::Sound(cue) => {
+                let kept = match cue {
+                    Cue::Source(path) => {
+                        self.sound.open(path.as_deref());
+                        true
+                    }
+                    Cue::Play { at, when } => self.sound.follow(Some((at, when))),
+                    Cue::Stop => self.sound.follow(None),
+                };
+                self.sound_kept(kept, cx);
+                return;
+            }
             Event::Chain { id, results } => {
                 if id != self.compile_id {
                     return;
@@ -941,6 +963,7 @@ impl Lab {
             editing: self.pass,
             still_seconds: Some(self.still_seconds),
             export_size: self.export_size,
+            muted: self.muted,
             passes: self
                 .chain
                 .iter()
@@ -976,6 +999,9 @@ impl Lab {
             self.still_seconds = seconds;
         }
         self.export_size = session.export_size.filter(|size| *size > 0);
+        self.muted = session.muted;
+        let kept = self.sound.set_muted(self.muted);
+        self.sound_kept(kept, cx);
         let chain = self.chain_of(&session.passes);
         if chain.is_empty() {
             return;
@@ -1384,6 +1410,39 @@ impl Lab {
         // Where that is comes back from the preview, which knows where the video was.
         self.renderer.send(Command::Step(frames));
         cx.notify();
+    }
+
+    /// Plays the sound of videos, or stops playing it.
+    fn toggle_sound(&mut self, cx: &mut Context<Self>) {
+        self.muted = !self.muted;
+        let kept = self.sound.set_muted(self.muted);
+        self.sound_kept(kept, cx);
+        cx.notify();
+    }
+
+    /// Has the sound put where the picture is a little later, if it could not be yet: the
+    /// player takes a moment to be ready for a video it has just been given.
+    fn sound_kept(&mut self, kept: bool, cx: &mut Context<Self>) {
+        if kept || self.sound_waited_for {
+            return;
+        }
+        self.sound_waited_for = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(20))
+                    .await;
+                let Ok(kept) = this.update(cx, |this, _| this.sound.keep_step()) else {
+                    return;
+                };
+                if kept {
+                    break;
+                }
+            }
+            this.update(cx, |this, _| this.sound_waited_for = false)
+                .ok();
+        })
+        .detach();
     }
 
     /// Shows the asset as it is beside the picture, or the picture alone again.
@@ -1855,6 +1914,23 @@ impl Lab {
                                         "The asset as it is on the left of a line. Drag the line.",
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_split(cx))),
+                            )
+                            .when(
+                                self.asset_info
+                                    .is_some_and(|info| info.video_seconds.is_some()),
+                                |row| {
+                                    row.child(
+                                        Button::new("sound")
+                                            .label("Sound")
+                                            .ghost()
+                                            .xsmall()
+                                            .selected(!self.muted)
+                                            .tooltip("Play the video's sound with the picture.")
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.toggle_sound(cx)),
+                                            ),
+                                    )
+                                },
                             )
                             .child(
                                 Button::new("zoom-to-fit")
@@ -2373,6 +2449,7 @@ impl Render for Lab {
             }))
             .on_action(cx.listener(|this, _: &ToggleOriginal, _, cx| this.toggle_original(cx)))
             .on_action(cx.listener(|this, _: &ToggleSplit, _, cx| this.toggle_split(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSound, _, cx| this.toggle_sound(cx)))
             .on_action(cx.listener(|this, _: &ZoomToFit, _, _| {
                 this.renderer.send(Command::Scale(None));
             }))
