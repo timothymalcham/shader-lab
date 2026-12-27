@@ -4,7 +4,7 @@
 use crate::{
     gif::Gif,
     shader::{self, CompileError, PARAMS_SIZE, Param},
-    video::{self, Frame, Range, Video, Writer},
+    video::{self, Frame, Loudness, Range, Video, Writer},
 };
 use anyhow::{Context as _, Result};
 use objc2_metal::{
@@ -290,6 +290,18 @@ struct Uniforms {
     mouse_down: f32,
     mouse: [f32; 2],
     texture_size: [f32; 2],
+    level: f32,
+    /// The struct is as long in a shader as a whole number of its widest members.
+    _padding: f32,
+}
+
+/// How loud the sound of the video is, once a shader has asked.
+enum Sound {
+    Unread,
+    /// It is being decoded, away from the preview.
+    Reading(std::thread::JoinHandle<Option<Loudness>>),
+    /// `None` when the video has no sound that can be decoded.
+    Read(Option<Loudness>),
 }
 
 /// The most physical pixels the preview gives a pixel of the picture.
@@ -345,6 +357,8 @@ struct Pass {
     blurs: bool,
     /// Whether the shader reads where the pointer is.
     pointed: bool,
+    /// Whether the shader reads how loud the asset's sound is.
+    listens: bool,
     /// The picture the shader reads beside what it is drawn over.
     second: Option<Second>,
     params: Vec<Param>,
@@ -438,6 +452,9 @@ struct State {
     playback: Option<Playback>,
     /// The file the video on screen comes from.
     video_path: Option<PathBuf>,
+    sound: Sound,
+    /// What shaders are told of how loud the sound is at the frame being drawn.
+    level: f32,
 
     /// Where the pictures are that shaders name with `// @texture`.
     assets_dir: PathBuf,
@@ -726,6 +743,8 @@ impl State {
             blank,
             playback: None,
             video_path: None,
+            sound: Sound::Unread,
+            level: 0.0,
             assets_dir,
             zoom: None,
             center: [0.5; 2],
@@ -811,6 +830,7 @@ impl State {
                     self.time += delta;
                     self.advance_video(delta);
                 }
+                self.listen(false);
                 // A chain that builds on its own output takes its steps at the rate an export
                 // would, so that it builds the same picture.
                 let paced = self.step_interval();
@@ -892,14 +912,57 @@ impl State {
             // Presenting already waits for the display's refresh.
             return Some(Duration::ZERO);
         }
+        // Sound that is being decoded is looked in on until it is there.
+        let sound = matches!(self.sound, Sound::Reading(_)).then_some(Duration::from_millis(50));
         if self.paused {
-            return None;
+            return sound;
         }
-        let playback = self.playback.as_ref()?;
-        let next = playback.next.as_ref()?;
-        Some(Duration::from_secs_f64(
-            (next.time - playback.clock).clamp(0.0, 1.0),
-        ))
+        let frame = self
+            .playback
+            .as_ref()
+            .and_then(|playback| Some((playback.next.as_ref()?.time, playback.clock)))
+            .map(|(next, clock)| Duration::from_secs_f64((next - clock).clamp(0.0, 1.0)));
+        match (frame, sound) {
+            (Some(frame), Some(sound)) => Some(frame.min(sound)),
+            (frame, sound) => frame.or(sound),
+        }
+    }
+
+    /// Finds how loud the video's sound is at the frame on screen, if a shader of the chain
+    /// reads that. The sound is decoded once, when one first does, and away from the
+    /// preview unless `wait` has the preview wait for it.
+    fn listen(&mut self, wait: bool) {
+        let listens = self
+            .passes
+            .iter()
+            .any(|pass| pass.listens && pass.pipeline.is_some());
+        let (true, Some(path)) = (listens, &self.video_path) else {
+            self.level = 0.0;
+            return;
+        };
+        if matches!(self.sound, Sound::Unread) {
+            let path = path.clone();
+            self.sound = Sound::Reading(std::thread::spawn(move || Loudness::read(&path)));
+        }
+        match std::mem::replace(&mut self.sound, Sound::Unread) {
+            Sound::Reading(reading) if wait || reading.is_finished() => {
+                self.sound = Sound::Read(reading.join().ok().flatten());
+                self.dirty = true;
+            }
+            sound => self.sound = sound,
+        }
+        self.level = match &self.playback {
+            Some(playback) => self.level_at(playback.shown),
+            None => 0.0,
+        };
+    }
+
+    /// How loud the video's sound is `time` seconds in, as far as it is known.
+    fn level_at(&self, time: f64) -> f32 {
+        match &self.sound {
+            Sound::Read(Some(loudness)) => loudness.at(time),
+            _ => 0.0,
+        }
     }
 
     fn report_frame_rate(&mut self, frame_rate: u32) {
@@ -1292,13 +1355,15 @@ impl State {
                 compiled.feedback,
                 compiled.blurs,
                 compiled.pointed,
+                compiled.listens,
                 second,
                 compiled.params,
             ))
         });
         pass.source = source;
         match result {
-            Ok((pipeline, animated, feedback, blurs, pointed, second, params)) => {
+            Ok((pipeline, animated, feedback, blurs, pointed, listens, second, params)) => {
+                pass.listens = listens;
                 pass.pipeline = Some(pipeline);
                 pass.animated = animated;
                 pass.feedback = feedback;
@@ -1609,6 +1674,8 @@ impl State {
                     delta,
                     frame,
                     mouse_down: f32::from(self.mouse_down),
+                    level: self.level,
+                    _padding: 0.0,
                     mouse: self.mouse,
                     texture_size: pass.second.as_ref().map_or([1.0; 2], |second| {
                         [
@@ -1707,6 +1774,8 @@ impl State {
         let gif = path
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"));
+        // Every frame of the file is drawn with the sound that goes with it.
+        self.listen(true);
         // A video gets a decoder of its own, so that the preview's place in it is not lost.
         // Any other asset is drawn again and again while the shaders' clock runs.
         let range = match self.video_path {
@@ -1769,6 +1838,7 @@ impl State {
                             break;
                         };
                         self.upload(&frame);
+                        self.level = self.level_at(frame.time);
                         frame.time - *start.get_or_insert(frame.time)
                     }
                     None => {
@@ -1958,6 +2028,7 @@ impl State {
 
     fn load_asset(&mut self, path: Option<&Path>) -> Result<AssetInfo> {
         self.trim = (None, None);
+        self.sound = Sound::Unread;
         self.incoming.borrow_mut().take();
         self.texture_mipped.set(false);
         let Some(path) = path else {
@@ -2240,6 +2311,8 @@ impl State {
                 delta: 0.0,
                 frame: 0,
                 mouse_down: 0.0,
+                level: 0.0,
+                _padding: 0.0,
                 mouse: [0.5; 2],
                 texture_size: [1.0; 2],
             }),
@@ -2329,6 +2402,8 @@ impl State {
                 delta: 0.0,
                 frame: 0,
                 mouse_down: 0.0,
+                level: 0.0,
+                _padding: 0.0,
                 mouse: [(left - x) / width, (top - y) / height],
                 texture_size: [(right - left) / width, (bottom - top) / height],
             }),
@@ -2443,6 +2518,7 @@ fn create_pass(device: &wgpu::Device) -> Pass {
         pipeline: None,
         animated: false,
         pointed: false,
+        listens: false,
         second: None,
         feedback: false,
         blurs: false,

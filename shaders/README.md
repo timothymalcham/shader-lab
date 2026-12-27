@@ -183,6 +183,7 @@ every shader. Don't declare bindings, uniforms, or `@vertex` / `@fragment` entry
 | `u.mouse: vec2f` | Where the pointer is over the picture in the preview, in the coordinates of `uv`. It stays where the pointer left, and starts at the middle. |
 | `u.tex_size: vec2f` | Size in pixels of the second picture, or 1 by 1 without one. |
 | `u.mouse_down: f32` | 1 while the mouse button is held down over the preview, otherwise 0. |
+| `u.level: f32` | How loud the video's sound is at the frame being drawn: 0 for silence, 1 for the loudest the video gets. 0 for an asset without sound. |
 | `params.<name>` | An `f32` declared with `// @param` or `// @toggle`, or a `vec3f` declared with `// @color`, see above. |
 | `luma(c: vec3f) -> f32` | Brightness of a color. |
 | `to_linear(c)`, `to_srgb(c)` | Gamma conversion, see below. |
@@ -198,6 +199,11 @@ Names starting with `sl_` or `Sl`, the names in the table, and `params` are take
   asset frame, not continuously. Leave them out of effects that don't move.
 - **A shader that mentions `u.mouse` is drawn again when the pointer moves** over the preview,
   and not otherwise (see `spotlight`). An export uses where the pointer was when it started.
+- **`u.level` follows the sound of a video** (see `pulse`), the same in an export as in the
+  preview. It is measured over a thirtieth of a second, so it jumps with every beat: for
+  something that swells and fades, hold on to it with `prev`, as in
+  `max(u.level, prev(uv).a - 0.05)`. The sound is decoded only for a chain that mentions
+  `u.level`, once per video, and reads as 0 for the moment that takes.
 - **Sample with `src`, not `textureSample`.** `src` works inside loops and branches;
   `textureSample` does not compile there.
 - **Blur with `src_blur`, not a loop of samples.** It costs one sample however wide the blur,

@@ -89,6 +89,8 @@ fn render(
     let (width, height) = (state.texture.width(), state.texture.height());
     let target = state.create_export_target(width, height);
     let mut targets = state.create_targets(width, height);
+    // A picture has no sound. A shader that follows sound is drawn as it is at half of it.
+    state.level = 0.5;
     let mut pixels = Vec::new();
     for frame in 0..FRAMES {
         let time = START + frame as f32 / STILL_FRAME_RATE;
@@ -881,4 +883,65 @@ fn a_video_is_stepped_through() {
     assert_eq!(step(&mut state, &[-200]), 30);
     assert_eq!(step(&mut state, &[200]), 60);
     assert_eq!(step(&mut state, &[-1]), 59);
+}
+
+/// A shader that reads how loud the sound is gets that of the frame it draws, in the preview
+/// and in a file, and the sound is not decoded for one that does not.
+#[test]
+fn shaders_are_told_how_loud_the_sound_is() {
+    let (mut state, _events) = headless();
+    // Silence for a second, a tone for half of one, then the tone at a quarter of that.
+    state.handle(Command::Asset(Some(root().join("tests/fixtures/beep.mp4"))));
+    show_as_it_is(&mut state);
+    state.listen(true);
+    assert!(matches!(state.sound, Sound::Unread));
+    assert_eq!(state.level, 0.0);
+
+    // The picture is as light as the sound is loud.
+    state.handle(Command::Chain {
+        passes: vec![PassSource {
+            source: "fn shade(uv: vec2f) -> vec4f { return vec4f(vec3f(u.level), 1.0); }".into(),
+            values: Vec::new(),
+            off: false,
+        }],
+        id: 1,
+        restart: true,
+    });
+    for (time, level) in [(0.5, 0.0), (1.25, 1.0), (1.75, 0.25)] {
+        state.handle(Command::Seek(time));
+        state.seek();
+        state.listen(true);
+        assert!(
+            (state.level - level).abs() < 0.05,
+            "{} at {time}",
+            state.level
+        );
+    }
+
+    let path = scratch("level.mp4");
+    state.export_video(&path, 0.0, None).unwrap();
+    let mut video = Video::open(&path).unwrap();
+    let light = std::iter::from_fn(|| video.next_frame())
+        .map(|frame| {
+            frame
+                .with_bytes(|bytes, _| f32::from(bytes[1]) / 255.0)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    std::fs::remove_file(&path).ok();
+    assert_eq!(light.len(), 60);
+    for (frame, level) in [(15, 0.0), (37, 1.0), (52, 0.25)] {
+        assert!(
+            (light[frame] - level).abs() < 0.08,
+            "{} in frame {frame}",
+            light[frame]
+        );
+    }
+
+    // Another asset has its own sound, or none.
+    state.handle(Command::Asset(Some(
+        root().join("tests/fixtures/picture.png"),
+    )));
+    state.listen(true);
+    assert_eq!(state.level, 0.0);
 }

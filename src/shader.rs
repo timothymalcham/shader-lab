@@ -230,6 +230,8 @@ pub struct Compiled {
     pub blurs: bool,
     /// Whether the shader reads where the pointer is, so has to be drawn again when it moves.
     pub pointed: bool,
+    /// Whether the shader reads how loud the asset's sound is.
+    pub listens: bool,
     /// The second picture the shader reads, with `tex`.
     pub texture: Option<TextureName>,
 }
@@ -298,6 +300,7 @@ pub fn compile(source: &str) -> Result<Compiled, CompileError> {
         feedback: calls(source, "prev"),
         blurs: calls(source, "src_blur"),
         pointed: code_lines(source).any(|line| line.contains("u.mouse")),
+        listens: code_lines(source).any(|line| line.contains("u.level")),
         texture,
     })
 }

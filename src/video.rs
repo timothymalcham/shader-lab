@@ -1,5 +1,6 @@
 //! Hardware video decoding and encoding through AVFoundation. Frames are BGRA pixel buffers.
-//! Sound is not decoded: an export copies it from its source as it is.
+//! An export copies sound from its source as it is. Sound is decoded only to tell how loud
+//! it is, for shaders that follow it.
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use objc2::{rc::Retained, runtime::AnyObject};
@@ -310,6 +311,141 @@ pub fn sound_kind(source: &Path) -> Option<String> {
         let description = &*(Retained::as_ptr(&description) as *const CMFormatDescription);
         let kind = description.media_sub_type().to_be_bytes();
         Some(String::from_utf8_lossy(&kind).trim().to_string())
+    }
+}
+
+/// How loud the sound of a video is from moment to moment.
+pub struct Loudness {
+    /// The mean of the squares of the samples in each [`Loudness::RATE`]th of a second.
+    squares: Vec<f32>,
+    /// The loudest it gets, as [`Loudness::at`] measures it before scaling.
+    loudest: f32,
+}
+
+impl Loudness {
+    /// How many measures are kept of each second.
+    const RATE: f64 = 120.0;
+    /// How many of them one reading takes in: a thirtieth of a second, which is long enough
+    /// to hold a cycle of the lowest notes.
+    const SPAN: usize = 4;
+    /// Quieter than this at its loudest, sound counts as silence: 80 dB below full.
+    const SILENCE: f32 = 0.0001;
+
+    /// Decodes the first audio track of the file at `path`. `None` when it has no sound or
+    /// its sound cannot be decoded.
+    pub fn read(path: &Path) -> Option<Self> {
+        let mut sums: Vec<(f64, u32)> = Vec::new();
+        // SAFETY: As in `Video::open`. The samples are read as the settings ask for them:
+        // whole 16-bit numbers, the channels one after another.
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(path.to_str()?));
+            let asset = AVURLAsset::URLAssetWithURL_options(&url, None);
+            #[allow(deprecated)]
+            let track = asset.tracksWithMediaType(AVMediaTypeAudio?).firstObject()?;
+            let reader = AVAssetReader::assetReaderWithAsset_error(&asset).ok()?;
+            // The keys of AVFAudio's settings, which are their own names.
+            let number = |value: u32| -> Retained<AnyObject> {
+                Retained::into_super(Retained::into_super(Retained::into_super(
+                    NSNumber::new_u32(value),
+                )))
+            };
+            let settings = [
+                ("AVFormatIDKey", number(u32::from_be_bytes(*b"lpcm"))),
+                ("AVLinearPCMBitDepthKey", number(16)),
+                ("AVLinearPCMIsFloatKey", number(0)),
+                ("AVLinearPCMIsBigEndianKey", number(0)),
+                ("AVLinearPCMIsNonInterleaved", number(0)),
+            ];
+            let keys = settings.each_ref().map(|(key, _)| NSString::from_str(key));
+            let settings = NSDictionary::from_slices(
+                &keys.each_ref().map(|key| &**key),
+                &settings.each_ref().map(|(_, value)| &**value),
+            );
+            let output = AVAssetReaderTrackOutput::assetReaderTrackOutputWithTrack_outputSettings(
+                &track,
+                Some(&settings),
+            );
+            output.setAlwaysCopiesSampleData(false);
+            if !reader.canAddOutput(&output) {
+                return None;
+            }
+            reader.addOutput(&output);
+            if !reader.startReading() {
+                return None;
+            }
+
+            let mut bytes = Vec::new();
+            while let Some(sample) = objc2::rc::autoreleasepool(|_| output.copyNextSampleBuffer()) {
+                let count = sample.num_samples() as usize;
+                let (start, length) = (
+                    sample.presentation_time_stamp().seconds(),
+                    sample.duration().seconds(),
+                );
+                let Some(block) = sample.data_buffer() else {
+                    continue;
+                };
+                let size = block.data_length();
+                if count == 0 || size < count * 2 || !start.is_finite() || !length.is_finite() {
+                    continue;
+                }
+                bytes.resize(size, 0u8);
+                let Some(to) = std::ptr::NonNull::new(bytes.as_mut_ptr().cast()) else {
+                    continue;
+                };
+                if block.copy_data_bytes(0, size, to) != 0 {
+                    continue;
+                }
+                let channels = size / 2 / count;
+                for (index, together) in bytes.chunks_exact(channels * 2).enumerate() {
+                    let time = start + length * index as f64 / count as f64;
+                    // Sound from before the video starts is not heard.
+                    if time < 0.0 {
+                        continue;
+                    }
+                    let square = together
+                        .chunks_exact(2)
+                        .map(|value| {
+                            let value = f64::from(i16::from_le_bytes([value[0], value[1]]));
+                            (value / 32768.0).powi(2)
+                        })
+                        .sum::<f64>()
+                        / channels as f64;
+                    let at = (time * Self::RATE) as usize;
+                    if at >= sums.len() {
+                        sums.resize(at + 1, (0.0, 0));
+                    }
+                    sums[at].0 += square;
+                    sums[at].1 += 1;
+                }
+            }
+            Some(())
+        })?;
+
+        let squares = sums
+            .into_iter()
+            .map(|(sum, count)| (sum / f64::from(count.max(1))) as f32)
+            .collect::<Vec<_>>();
+        let mut loudness = Self {
+            squares,
+            loudest: 1.0,
+        };
+        loudness.loudest = (0..loudness.squares.len())
+            .map(|at| loudness.measure(at))
+            .fold(0.0, f32::max);
+        (loudness.loudest >= Self::SILENCE).then_some(loudness)
+    }
+
+    /// How loud the sound is over the measures from `at` on.
+    fn measure(&self, at: usize) -> f32 {
+        let squares = self.squares.iter().skip(at).take(Self::SPAN);
+        (squares.sum::<f32>() / Self::SPAN as f32).sqrt()
+    }
+
+    /// How loud the sound is `time` seconds in: from 0 for silence to 1 for the loudest the
+    /// video gets.
+    pub fn at(&self, time: f64) -> f32 {
+        let at = (time.max(0.0) * Self::RATE).round() as usize;
+        (self.measure(at) / self.loudest).clamp(0.0, 1.0)
     }
 }
 
@@ -667,6 +803,20 @@ pub fn audio_seconds(path: &Path) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loudness_follows_the_sound() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        // Silence for a second, a tone for half of one, then the tone at a quarter of that.
+        let loudness = Loudness::read(&fixtures.join("beep.mp4")).unwrap();
+        assert!(loudness.at(0.5) < 0.01, "{}", loudness.at(0.5));
+        assert!(loudness.at(1.25) > 0.95, "{}", loudness.at(1.25));
+        let quiet = loudness.at(1.75);
+        assert!((quiet - 0.25).abs() < 0.03, "{quiet}");
+        assert_eq!(loudness.at(60.0), 0.0, "past the end");
+        // A picture has no sound.
+        assert!(Loudness::read(&fixtures.join("picture.png")).is_none());
+    }
 
     #[test]
     fn written_frames_can_be_read_back() {

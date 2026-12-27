@@ -72,6 +72,9 @@ agent, shows up in the app at once.
   does. Export PNG saves the picture they have built; Export MP4 builds it afresh.
 - **A second picture** can be read by a shader that names one in `assets/` on a
   `// @texture` line: a lookup table (`lut`), noise (`grain`), or another asset (`blend`).
+- **A video's sound** reaches shaders as `u.level`, how loud it is at the frame being drawn,
+  so a picture can move with its soundtrack (see `pulse`). The preview does not play the
+  sound itself. The sound is decoded only when a shader in the chain asks for it.
 - **The pointer** reaches shaders as `u.mouse`, and the mouse button as `u.mouse_down`, so an
   effect can be steered by hand in the preview. `spotlight` is one. The preview is drawn
   again only when the pointer moves.

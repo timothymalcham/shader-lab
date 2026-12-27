@@ -18,6 +18,9 @@ struct Uniforms {
     mouse: vec2f,
     // Size in pixels of the picture named by the shader's `// @texture` line, or 1 by 1.
     tex_size: vec2f,
+    // How loud the video's sound is at the frame being drawn: 0 for silence, 1 for the
+    // loudest the video gets. 0 for an asset without sound.
+    level: f32,
 }
 
 // Binding 3 is `params`, generated from the shader's `// @param`, `// @color` and `// @toggle` lines.
