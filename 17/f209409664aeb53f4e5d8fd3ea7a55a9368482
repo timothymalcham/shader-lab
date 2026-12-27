@@ -1,0 +1,39 @@
+README.md
+  s_490e4a64191cd7::t_e2abdbbedbc03b 75-77,79-80,124,157
+src/main.rs
+  s_490e4a64191cd7::t_9ea471130d8746 11,70,90
+src/lab.rs
+  s_490e4a64191cd7::t_9ea471130d8746 7,55,219-221,378-379,618-619,625-626,629-630,966,1002,1415-1417,1918-1934,2452
+  s_490e4a64191cd7::t_87e0cb1618ce9c 222-223,380,620-624,627-628,1003-1004,1418-1446
+  s_490e4a64191cd7::t_61861de560a413 1447
+src/render.rs
+  s_490e4a64191cd7::t_9ea471130d8746 194-195,197-198,201-220,479-482,774-775,863,961-989,1341-1347,1843-1846
+src/session.rs
+  s_490e4a64191cd7::t_9ea471130d8746 10,38-39,81,103-105,125
+src/sound.rs
+  s_490e4a64191cd7::t_9ea471130d8746 1-5,8-74,78,80-81,83,85-86,94,99,111,115,117-120,129-131
+  s_490e4a64191cd7::t_87e0cb1618ce9c 6-7,75-77,79,82,84,87-93,95-98,100-110,112-114,116,121-128
+Cargo.toml
+  s_490e4a64191cd7::t_87e0cb1618ce9c 25-26
+src/render/tests.rs
+  s_490e4a64191cd7::t_454f9e9f7e0cff 1001
+  s_490e4a64191cd7::t_d170553837b33f 948-1000,1002-1009
+Cargo.lock
+  s_490e4a64191cd7::t_d7733866c8bfc9 3493,3730-3738
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "17f209409664aeb53f4e5d8fd3ea7a55a9368482",
+  "prompts": {},
+  "sessions": {
+    "s_490e4a64191cd7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8800f54f-5cd4-47f7-9b87-5fb7f45a4559",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
