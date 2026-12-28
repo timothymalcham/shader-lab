@@ -4,8 +4,13 @@
 //! each frame is then drawn with a pattern of those colors that looks like the colors it
 //! had from a little way off. So the frames have to be seen twice: they are kept in a
 //! file of their own until the last of them is there.
+//!
+//! A frame after the first holds only the rectangle that is not as the frame before left
+//! it. The pixels in it that are as they were can be see-through, which takes next to no
+//! room where there are many together, and more than their colors would where they are
+//! scattered. So a frame is packed both ways, and the smaller is written.
 
-use ::gif::{Encoder, Frame, Repeat};
+use ::gif::{DisposalMethod, Encoder, Frame, Repeat};
 use anyhow::{Context as _, Result, ensure};
 use std::{
     borrow::Cow,
@@ -17,8 +22,8 @@ use std::{
 
 /// The most frames a second a file gets. More makes a large file larger for little to see.
 const MAX_FRAME_RATE: f32 = 20.0;
-/// The most colors a GIF can hold.
-const COLORS: usize = 256;
+/// The most colors a GIF can hold, less the one that stands for a see-through pixel.
+const COLORS: usize = 255;
 /// How many times the picked colors are moved to the middle of the colors they stand for.
 const REFINEMENTS: usize = 4;
 /// How much being off from the color wanted counts against a way to draw a pixel, where the
@@ -106,12 +111,19 @@ impl Gif {
         let file = self.file.take().context("the file is already written")?;
         let palette = self.counted.palette();
         let mut nearest = Nearest::new(&palette);
+        // One more than the colors there are stands for a pixel that is left as it was.
+        let unchanged = palette.len() as u8;
         let (width, height) = (self.width as usize, self.height as usize);
         let mut encoder = Encoder::new(
             BufWriter::new(file),
             self.width as u16,
             self.height as u16,
-            &palette.iter().flatten().copied().collect::<Vec<_>>(),
+            &palette
+                .iter()
+                .chain([&[0; 3]])
+                .flatten()
+                .copied()
+                .collect::<Vec<_>>(),
         )?;
         encoder.set_repeat(Repeat::Infinite)?;
 
@@ -120,6 +132,8 @@ impl Gif {
         frames.rewind()?;
         let mut rgb = vec![0; width * height * 3];
         let mut indices = vec![0; width * height];
+        // What the frames so far have left on screen.
+        let mut shown = Vec::new();
         // A GIF counts time in hundredths of a second. Each frame takes up what the
         // frames before it left over, so that the whole plays at the right speed.
         let starts = |frame: u32| (f64::from(frame) * 100.0 / self.frame_rate).round() as u32;
@@ -138,18 +152,86 @@ impl Gif {
                     *index = nearest.patterned([pixel[0], pixel[1], pixel[2]], level);
                 }
             }
-            let hundredths = (starts(frame + 1) - starts(frame)).max(2);
-            encoder.write_frame(&Frame {
-                delay: hundredths as u16,
-                width: self.width as u16,
-                height: self.height as u16,
-                buffer: Cow::Borrowed(&indices),
-                ..Default::default()
-            })?;
+            let delay = (starts(frame + 1) - starts(frame)).max(2) as u16;
+            let mut ways = match frame {
+                0 => vec![Frame {
+                    delay,
+                    width: self.width as u16,
+                    height: self.height as u16,
+                    buffer: Cow::Borrowed(&indices),
+                    ..Default::default()
+                }],
+                _ => changed(&shown, &indices, width, unchanged, delay),
+            };
+            ways.iter_mut().for_each(Frame::make_lzw_pre_encoded);
+            let smallest = ways
+                .iter()
+                .min_by_key(|way| way.buffer.len())
+                .context("a frame has no way to be written")?;
+            encoder.write_lzw_pre_encoded_frame(smallest)?;
+            drop(ways);
+            shown.clone_from(&indices);
         }
         encoder.into_inner()?.flush()?;
         Ok(true)
     }
+}
+
+/// The ways to write the part of a frame that is not as the frames before it left the
+/// screen: the smallest rectangle that holds every pixel that is another color now, with
+/// the pixels in it that are not either marked `unchanged` or given their colors again.
+fn changed(
+    shown: &[u8],
+    frame: &[u8],
+    width: usize,
+    unchanged: u8,
+    delay: u16,
+) -> Vec<Frame<'static>> {
+    let differs = |x: usize, y: usize| shown[y * width + x] != frame[y * width + x];
+    let rows = shown.len() / width;
+    let across = |y: usize| (0..width).filter(move |&x| differs(x, y));
+    let top = (0..rows).find(|&y| across(y).next().is_some());
+    // A frame the same as the last still takes its time: as one pixel left as it was.
+    let Some(top) = top else {
+        return vec![Frame {
+            delay,
+            dispose: DisposalMethod::Keep,
+            transparent: Some(unchanged),
+            width: 1,
+            height: 1,
+            buffer: Cow::Owned(vec![unchanged]),
+            ..Default::default()
+        }];
+    };
+    let bottom = (top..rows)
+        .rfind(|&y| across(y).next().is_some())
+        .unwrap_or(top);
+    let left = (top..=bottom)
+        .filter_map(|y| across(y).next())
+        .min()
+        .unwrap_or(0);
+    let right = (top..=bottom)
+        .filter_map(|y| across(y).last())
+        .max()
+        .unwrap_or(left);
+    let part = |transparent: Option<u8>| Frame {
+        delay,
+        dispose: DisposalMethod::Keep,
+        transparent,
+        left: left as u16,
+        top: top as u16,
+        width: (right - left + 1) as u16,
+        height: (bottom - top + 1) as u16,
+        buffer: (top..=bottom)
+            .flat_map(|y| (left..=right).map(move |x| (x, y)))
+            .map(|(x, y)| match transparent {
+                Some(unchanged) if !differs(x, y) => unchanged,
+                _ => frame[y * width + x],
+            })
+            .collect(),
+        ..Default::default()
+    };
+    vec![part(Some(unchanged)), part(None)]
 }
 
 /// A file of frames, one after the other as tightly packed RGB rows, that is gone when
@@ -540,6 +622,88 @@ mod tests {
         // Drawn in the nearest of the 256 alone, they are off by 1.3 of 255 on average.
         let off = off / compared;
         assert!(off < 0.5, "the squares are off by {off} on average");
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A small square crosses a picture that is otherwise still. Every frame plays back
+    /// whole, though after the first the file holds little more than the square.
+    #[test]
+    fn only_what_changes_is_stored() {
+        let (width, height) = (200u32, 100u32);
+        let color = |frame: u32, x: u32, y: u32| -> [u8; 3] {
+            let left = frame * 10;
+            // Two frames in the middle are the same as the one before them.
+            let left = if (5..=6).contains(&frame) { 40 } else { left };
+            match (left..left + 8).contains(&x) && (40..48).contains(&y) {
+                true => [250, 240, 10],
+                false => [(x * 255 / width) as u8, (y * 255 / height) as u8, 90],
+            }
+        };
+        let path = scratch("moving.gif");
+        let mut gif = Gif::create(&path, width, height, 10.0).unwrap();
+        for frame in 0..12 {
+            let rgba = (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .flat_map(|(x, y)| {
+                    let [red, green, blue] = color(frame, x, y);
+                    [red, green, blue, 255]
+                })
+                .collect::<Vec<_>>();
+            gif.append(&rgba).unwrap();
+        }
+        assert!(gif.finish(|_| true).unwrap());
+        drop(gif);
+
+        let frames = frames(&path);
+        assert_eq!(frames.len(), 12);
+        let milliseconds = frames
+            .iter()
+            .map(|frame| frame.delay().numer_denom_ms().0)
+            .sum::<u32>();
+        assert_eq!(milliseconds, 1200);
+        // The square is where it should be in every frame, and gone from where it was.
+        for (index, frame) in frames.iter().enumerate() {
+            let index = index as u32;
+            let left = if (5..=6).contains(&index) {
+                40
+            } else {
+                index * 10
+            };
+            let near = |x: u32, y: u32| {
+                let (drawn, wanted) = (frame.buffer().get_pixel(x, y), color(index, x, y));
+                (0..3).all(|channel| drawn[channel].abs_diff(wanted[channel]) < 24)
+            };
+            assert!(near(left + 4, 44), "the square in frame {index}");
+            assert!(
+                near((left + 104) % width, 44),
+                "the still part of frame {index}"
+            );
+            if index > 0 && left >= 10 {
+                assert!(near(left - 6, 44), "where the square was in frame {index}");
+            }
+        }
+        // The first frame takes most of the file: the eleven after it, a fraction each.
+        let whole = {
+            let path = scratch("first.gif");
+            let mut gif = Gif::create(&path, width, height, 10.0).unwrap();
+            let rgba = (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .flat_map(|(x, y)| {
+                    let [red, green, blue] = color(0, x, y);
+                    [red, green, blue, 255]
+                })
+                .collect::<Vec<_>>();
+            gif.append(&rgba).unwrap();
+            gif.finish(|_| true).unwrap();
+            let size = std::fs::metadata(&path).unwrap().len();
+            std::fs::remove_file(&path).ok();
+            size
+        };
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            size < whole * 2,
+            "{size} bytes for twelve frames, {whole} for one"
+        );
         std::fs::remove_file(&path).ok();
     }
 

@@ -111,6 +111,8 @@ agent, shows up in the app at once.
     it, and every frame is drawn in patterns of them, so that a slow fade stays smooth
     and what stands still does not shimmer. The frames wait in a temporary file until
     the last is drawn: three bytes a pixel for each, gone when the GIF is written.
+    A frame holds only what is not as the frame before left it, so a picture that is
+    mostly still makes a small file. One that moves all over does not.
   - **Size.** The button beside them sets the size: the asset's own, or its shorter side
     brought down to 1080, 720, 480 or 360 pixels. Nothing is made larger than it is. The
     shaders still draw at the asset's size and the picture is made smaller afterwards, so
