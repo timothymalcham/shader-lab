@@ -72,6 +72,8 @@ agent, shows up in the app at once.
   does. Export PNG saves the picture they have built; Export MP4 builds it afresh.
 - **A second picture** can be read by a shader that names one in `assets/` on a
   `// @texture` line: a lookup table (`lut`), noise (`grain`), or another asset (`blend`).
+  It can be a video, which plays in step with the asset's own through pausing, stepping,
+  scrubbing, trims and exports.
 - **A video's sound plays with it** in the preview, and stays in step through pausing,
   going to another frame, loops and trims. It is silent while the video is paused or
   stepped through. **Sound** (⇧⌘M) switches it off, which the app remembers.

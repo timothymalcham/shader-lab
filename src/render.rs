@@ -4,7 +4,7 @@
 use crate::{
     gif::Gif,
     shader::{self, CompileError, PARAMS_SIZE, Param},
-    video::{self, Frame, Loudness, Range, Video, Writer},
+    video::{self, Clip, Frame, Loudness, Range, Video, Writer},
 };
 use anyhow::{Context as _, Result};
 use objc2_metal::{
@@ -17,6 +17,7 @@ use std::{
     ffi::c_void,
     path::{Path, PathBuf},
     ptr::NonNull,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -391,7 +392,19 @@ struct Second {
     /// When the file was last written, to tell when it has to be read again.
     modified: Option<std::time::SystemTime>,
     texture: wgpu::Texture,
+    /// What decodes it, when it is a video.
+    moving: Option<Rc<RefCell<Moving>>>,
 }
+
+/// A second picture that is a video.
+struct Moving {
+    clip: Clip,
+    /// A frame still where the decoder left it, on its way into the picture's texture.
+    incoming: Option<Adopted>,
+}
+
+/// A frame of video where the decoder left it, as a texture the GPU can copy from.
+type Adopted = (wgpu::Texture, Frame);
 
 /// One shader of the chain.
 struct Pass {
@@ -488,9 +501,10 @@ struct State {
     /// Whether the asset's smaller copies hold the picture the asset has now.
     texture_mipped: std::cell::Cell<bool>,
     /// A frame of video still where the decoder left it, on its way into `texture`.
-    incoming: RefCell<Option<(wgpu::Texture, Frame)>>,
-    /// The frames the GPU may not have finished reading, kept from being decoded over.
-    in_flight: RefCell<VecDeque<(wgpu::Texture, Frame)>>,
+    incoming: RefCell<Option<Adopted>>,
+    /// The frames the GPU may not have finished reading, kept from being decoded over: those
+    /// of each of the last few times the chain was drawn.
+    in_flight: RefCell<VecDeque<Vec<Adopted>>>,
     /// What draws a texture of each format into its next smaller copy.
     mip_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     /// What puts the finished picture on screen.
@@ -896,6 +910,7 @@ impl State {
                     self.time += delta;
                     self.advance_video(delta);
                 }
+                self.follow(self.place_in_time());
                 self.listen(false);
                 self.cue();
                 // A chain that builds on its own output takes its steps at the rate an export
@@ -999,10 +1014,52 @@ impl State {
             .as_ref()
             .and_then(|playback| Some((playback.next.as_ref()?.time, playback.clock)))
             .map(|(next, clock)| Duration::from_secs_f64((next - clock).clamp(0.0, 1.0)));
-        match (frame, sound) {
-            (Some(frame), Some(sound)) => Some(frame.min(sound)),
-            (frame, sound) => frame.or(sound),
+        // Over a video, second pictures change only when it does.
+        let second = match self.playback {
+            Some(_) => None,
+            None => self
+                .moving()
+                .map(|(_, moving)| moving.borrow().clip.until_next())
+                .min_by(f64::total_cmp)
+                // The clock takes no longer steps than a tenth of a second.
+                .map(|wait| Duration::from_secs_f64(wait.min(0.05))),
+        };
+        [frame, sound, second].into_iter().flatten().min()
+    }
+
+    /// The second pictures that are videos, each with the texture it is shown in. There are
+    /// none to see in the asset as it is.
+    fn moving(&self) -> impl Iterator<Item = (&wgpu::Texture, &RefCell<Moving>)> {
+        self.passes
+            .iter()
+            .filter(|_| !self.bypass)
+            .filter_map(|pass| pass.second.as_ref())
+            .filter_map(|second| Some((&second.texture, &**second.moving.as_ref()?)))
+    }
+
+    /// The time that second pictures are shown at: that of the video's frame on screen, so
+    /// that the two are always seen together the same way, or over a picture the shaders'
+    /// clock.
+    fn place_in_time(&self) -> f64 {
+        match &self.playback {
+            Some(playback) => playback.shown,
+            None => self.time,
         }
+    }
+
+    /// Brings the second pictures that are videos to a time.
+    fn follow(&mut self, time: f64) {
+        let mut changed = false;
+        for (texture, moving) in self.moving() {
+            let mut moving = moving.borrow_mut();
+            if let Some(frame) = moving.clip.go_to(time)
+                && frame.size() == (texture.width(), texture.height())
+            {
+                moving.incoming = self.bring(&frame, texture);
+                changed = true;
+            }
+        }
+        self.dirty |= changed;
     }
 
     /// How long until the window may be told what is under the pointer, if it is to be.
@@ -1622,15 +1679,29 @@ impl State {
         {
             return Ok(loaded.clone());
         }
-        let limit = self.device.limits().max_texture_dimension_2d;
-        let image = decode_image(&path, limit).map_err(|error| CompileError {
+        let unreadable = |error: anyhow::Error| CompileError {
             message: format!(
                 "error: the texture assets/{} cannot be read: {error:#}",
                 name.name
             ),
             line: Some(name.line),
             range: Some(name.range.clone()),
-        })?;
+        };
+        if is_video(&path) {
+            let (clip, first) = Clip::open(&path).map_err(unreadable)?;
+            let (width, height) = first.size();
+            let format = wgpu::TextureFormat::Bgra8Unorm;
+            let texture = create_texture(&self.device, width, height, format);
+            let incoming = self.bring(&first, &texture);
+            return Ok(Second {
+                path,
+                modified,
+                texture,
+                moving: Some(Rc::new(RefCell::new(Moving { clip, incoming }))),
+            });
+        }
+        let limit = self.device.limits().max_texture_dimension_2d;
+        let image = decode_image(&path, limit).map_err(unreadable)?;
         let (width, height) = image.dimensions();
         let texture = create_texture(&self.device, width, height, wgpu::TextureFormat::Rgba8Unorm);
         write_texture(&self.queue, &texture, &image, width * 4);
@@ -1638,6 +1709,7 @@ impl State {
             path,
             modified,
             texture,
+            moving: None,
         })
     }
 
@@ -1842,16 +1914,28 @@ impl State {
         frame: u32,
     ) {
         // A frame of video goes from the decoder's memory to the asset's on the GPU.
-        if let Some((frame, held)) = self.incoming.borrow_mut().take() {
-            if frame.size() == self.texture.size() && frame.format() == self.texture.format() {
+        // So does one of a second picture.
+        let mut brought = Vec::new();
+        let asset = (&self.texture, self.incoming.borrow_mut().take());
+        let seconds = self
+            .moving()
+            .map(|(texture, moving)| (texture, moving.borrow_mut().incoming.take()));
+        for (texture, incoming) in std::iter::once(asset).chain(seconds) {
+            let Some((frame, held)) = incoming else {
+                continue;
+            };
+            if frame.size() == texture.size() && frame.format() == texture.format() {
                 encoder.copy_texture_to_texture(
                     frame.as_image_copy(),
-                    self.texture.as_image_copy(),
+                    texture.as_image_copy(),
                     frame.size(),
                 );
             }
+            brought.push((frame, held));
+        }
+        if !brought.is_empty() {
             let mut in_flight = self.in_flight.borrow_mut();
-            in_flight.push_back((frame, held));
+            in_flight.push_back(brought);
             while in_flight.len() > 3 {
                 in_flight.pop_front();
             }
@@ -1966,6 +2050,7 @@ impl State {
     }
 
     fn export_frame(&mut self, path: &Path, size: Option<u32>) -> Result<()> {
+        self.follow(self.place_in_time());
         // A shader that builds on its own output goes on from what the preview has built.
         let feedback = self.feeds_back();
         let (width, height) = (self.texture.width(), self.texture.height());
@@ -2076,6 +2161,7 @@ impl State {
                         };
                         self.upload(&frame);
                         self.level = self.level_at(frame.time);
+                        objc2::rc::autoreleasepool(|_| self.follow(frame.time));
                         frame.time - *start.get_or_insert(frame.time)
                     }
                     None => {
@@ -2083,6 +2169,7 @@ impl State {
                         if time >= duration {
                             break;
                         }
+                        objc2::rc::autoreleasepool(|_| self.follow(time));
                         time
                     }
                 };
@@ -2364,17 +2451,21 @@ impl State {
         if frame.size() != (self.texture.width(), self.texture.height()) {
             return;
         }
-        // The GPU reads the frame from where the decoder left it when it can. Copying it
-        // through this process costs more than everything else a frame takes.
-        let adopted = self.adopt(frame).map(|texture| (texture, frame.clone()));
-        if adopted.is_none() {
-            frame.with_bytes(|bytes, stride| {
-                write_texture(&self.queue, &self.texture, bytes, stride)
-            });
-        }
-        *self.incoming.borrow_mut() = adopted;
+        *self.incoming.borrow_mut() = self.bring(frame, &self.texture);
         self.texture_mipped.set(false);
         self.dirty = true;
+    }
+
+    /// Starts a frame on its way to a texture of its size. Returns what is left to copy when
+    /// the chain is next drawn.
+    fn bring(&self, frame: &Frame, texture: &wgpu::Texture) -> Option<Adopted> {
+        // The GPU reads the frame from where the decoder left it when it can. Copying it
+        // through this process costs more than everything else a frame takes.
+        let adopted = self.adopt(frame).map(|adopted| (adopted, frame.clone()));
+        if adopted.is_none() {
+            frame.with_bytes(|bytes, stride| write_texture(&self.queue, texture, bytes, stride));
+        }
+        adopted
     }
 
     /// Wraps a frame's memory as a texture, without copying it.

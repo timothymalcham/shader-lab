@@ -1137,3 +1137,167 @@ fn a_history_is_read_blurred_by_the_next_shader() {
     assert!(error.is_none(), "{error:?}");
     assert!(rgb.iter().any(|&channel| channel > 0));
 }
+
+/// How many frames the video of [`counting_video`] has.
+const COUNTED: usize = 45;
+
+/// Makes a video of a second and a half in which each frame is a gray of its own.
+fn counting_video(name: &str) -> PathBuf {
+    let path = scratch(name);
+    std::fs::remove_file(&path).ok();
+    let mut writer = Writer::create(&path, 64, 48, 30.0, None, (None, None)).unwrap();
+    for index in 0..COUNTED {
+        let gray = 10 + index as u8 * 5;
+        let frame = [gray, gray, gray, 255].repeat(64 * 48);
+        writer.append(&frame, index as f64 / 30.0).unwrap();
+    }
+    writer.finish().unwrap();
+    path
+}
+
+/// Which frame of that video a gray is of.
+fn counted(gray: u8) -> usize {
+    ((f32::from(gray) - 10.0) / 5.0).round() as usize
+}
+
+/// A chain that shows its second picture alone.
+fn show_second(path: &Path) -> Command {
+    Command::Chain {
+        passes: vec![PassSource {
+            source: format!(
+                "// @texture {}\nfn shade(uv: vec2f) -> vec4f {{ return tex(uv); }}",
+                path.display()
+            ),
+            values: Vec::new(),
+            off: false,
+        }],
+        id: 0,
+        restart: true,
+    }
+}
+
+/// Which frame of its second video the preview shows.
+fn second_shown(state: &mut State) -> usize {
+    state.follow(state.place_in_time());
+    let target = state.create_export_target(64, 48);
+    let mut targets = state.create_targets(64, 48);
+    let pixels = state.render_to(&target, &mut targets, 0.0, 0.0, 0).unwrap();
+    counted(pixels[(24 * 64 + 32) * 4])
+}
+
+/// Which frame of its second video each frame of an exported file shows.
+fn seconds_exported(path: &Path) -> Vec<usize> {
+    let mut video = Video::open(path).unwrap();
+    std::iter::from_fn(|| video.next_frame())
+        .map(|frame| {
+            frame
+                .with_bytes(|bytes, stride| counted(bytes[(24 * stride + 32 * 4) as usize]))
+                .unwrap()
+        })
+        .collect()
+}
+
+/// A second picture that is a video shows the frame that goes with the asset's, wherever
+/// the asset's video is taken, and starts over when it is the shorter of the two.
+#[test]
+fn a_second_video_keeps_step_with_the_first() {
+    let (mut state, events) = headless();
+    let second = counting_video("second.mp4");
+    // Four seconds, at 30 frames a second.
+    state.handle(Command::Asset(Some(root().join("tests/fixtures/tone.mp4"))));
+    state.handle(show_second(&second));
+    for event in events.try_iter() {
+        if let Event::Chain { results, .. } = event {
+            assert!(results.iter().all(|result| result.is_ok()));
+        }
+    }
+    assert_eq!(second_shown(&mut state), 0);
+
+    // Forward, back, further than a second, and past the second video's end, twice.
+    for frame in [1usize, 2, 10, 5, 44, 45, 46, 100, 0, 89, 90] {
+        state.handle(Command::Seek(frame as f64 / 30.0));
+        state.seek();
+        assert_eq!(
+            second_shown(&mut state),
+            frame % COUNTED,
+            "at frame {frame}"
+        );
+    }
+    state.handle(Command::Step(-1));
+    state.seek();
+    assert_eq!(second_shown(&mut state), 89 % COUNTED, "a step back");
+
+    // Playing over the end of both: each frame of one comes with its frame of the other.
+    state.handle(Command::Seek(3.8));
+    state.seek();
+    for _ in 0..20 {
+        state.advance_video(1.0 / 30.0);
+        let shown = state.playback.as_ref().unwrap().shown;
+        let frame = (shown * 30.0).round() as usize;
+        assert_eq!(
+            second_shown(&mut state),
+            frame % COUNTED,
+            "playing, {shown}"
+        );
+    }
+
+    // A part is exported with the frames that go with it, not from the second's start.
+    state.handle(Command::Trim(Trim::Set((Some(1.0), Some(2.0)))));
+    let file = scratch("second-export.mp4");
+    std::fs::remove_file(&file).ok();
+    state.export_video(&file, 5.0, None).unwrap().unwrap();
+    let wanted = (30..=60).map(|frame| frame % COUNTED).collect::<Vec<_>>();
+    assert_eq!(seconds_exported(&file), wanted);
+    // The preview is back at the part's start, with the second video.
+    assert_eq!(second_shown(&mut state), 30);
+
+    std::fs::remove_file(&file).ok();
+    std::fs::remove_file(&second).ok();
+}
+
+/// Over a picture, a second video follows the shaders' clock, and the preview is drawn
+/// again only when it has another frame.
+#[test]
+fn a_second_video_plays_over_a_picture() {
+    let (mut state, _events) = headless();
+    let second = counting_video("over-picture.mp4");
+    let size = image::RgbImage::new(64, 48);
+    let still = scratch("still.png");
+    size.save(&still).unwrap();
+    state.handle(Command::Asset(Some(still.clone())));
+    state.handle(show_second(&second));
+
+    for (time, frame) in [(0.0, 0), (0.51, 15), (1.49, 44), (1.51, 0), (0.2, 6)] {
+        state.time = time;
+        assert_eq!(second_shown(&mut state), frame, "at {time}");
+    }
+    // As if the picture were on screen, which without a window it never is.
+    state.unpresented = false;
+    state.dirty = false;
+    state.follow(0.21);
+    assert!(!state.dirty, "the same frame is still on");
+    let wait = state.time_until_next_frame().unwrap();
+    assert!(
+        wait > Duration::ZERO && wait <= Duration::from_millis(34),
+        "{wait:?}"
+    );
+    state.follow(0.24);
+    assert!(state.dirty, "there is another frame");
+    state.dirty = false;
+    state.paused = true;
+    assert_eq!(state.time_until_next_frame(), None);
+    state.paused = false;
+    state.bypass = true;
+    assert_eq!(state.time_until_next_frame(), None);
+    state.bypass = false;
+
+    let file = scratch("over-picture-export.mp4");
+    std::fs::remove_file(&file).ok();
+    state.export_video(&file, 2.0, None).unwrap().unwrap();
+    let wanted = (0..60).map(|frame| frame % COUNTED).collect::<Vec<_>>();
+    assert_eq!(seconds_exported(&file), wanted);
+
+    for path in [&file, &second, &still] {
+        std::fs::remove_file(path).ok();
+    }
+}

@@ -326,7 +326,7 @@ pub fn parse_texture(source: &str) -> Result<Option<TextureName>, CompileError> 
         let error = |message: &str| CompileError {
             message: format!(
                 "error: {message}\n\nA texture is declared as:\n\n    \
-                 // @texture textures/noise.png\n\nwith the path of a picture in assets/."
+                 // @texture textures/noise.png\n\nwith the path of a picture or a video in assets/."
             ),
             line: Some(line),
             range: Some(range.clone()),

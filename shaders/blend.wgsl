@@ -1,5 +1,5 @@
-// Lays a second picture over the asset, stretched to fit. Any picture in assets/ can be the
-// second: change the name on the texture line.
+// Lays a second picture over the asset, stretched to fit. Any picture or video in assets/ can
+// be the second: change the name on the texture line.
 // @texture test-pattern.png
 // @param amount 0.5 0 1
 // @toggle multiply off

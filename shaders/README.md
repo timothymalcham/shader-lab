@@ -157,10 +157,13 @@ fn shade(uv: vec2f) -> vec4f {
 - `assets/textures/` holds pictures made for this: `noise.png`, 256 pixels square with
   different noise in each channel, and `teal-orange.png`, a color lookup table (see `lut`
   for how a table is read and how to make another).
-- Any image in `assets/` can be named, and changing the name swaps the picture (see `blend`).
-  A video cannot.
-- The picture is read when the shader is compiled. After changing the picture's file, edit
-  the shader, or select another and come back.
+- Any image or video in `assets/` can be named, and changing the name swaps it (see `blend`).
+- A video plays in step with the asset. Three seconds into the asset's video it is three
+  seconds into the second one, however the preview got there and whatever part is kept or
+  exported. A second video that is shorter starts over at its end, and both start over
+  when the asset does. Over an image it follows `u.time`. Its sound is not used.
+- The file is read when the shader is compiled. After changing it, edit the shader, or
+  select another and come back.
 - A line that names no picture is an error on that line. A shader has at most one.
 
 ## What a shader can use

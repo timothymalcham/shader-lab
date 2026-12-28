@@ -222,6 +222,85 @@ impl Video {
     }
 }
 
+/// A video that is shown as it is at whatever time it is asked for, over and over if that
+/// is past its end. What it shows depends on the time alone and not on how it got there, so
+/// that it stays in step with another video that is gone through by hand.
+pub struct Clip {
+    video: Video,
+    /// Seconds from its start to where it starts over.
+    length: f64,
+    /// The time it was last asked for, within its length.
+    at: Option<f64>,
+    /// The decoded frame that follows the one shown.
+    next: Option<Frame>,
+}
+
+/// How many seconds of frames are decoded only to get past them. Further on than that, it
+/// is quicker to start reading there.
+const SKIPPED: f64 = 1.0;
+
+impl Clip {
+    /// Opens a video, and returns it with its first frame.
+    pub fn open(path: &Path) -> Result<(Self, Frame)> {
+        let video = Video::open(path)?;
+        // A file can go on after its last frame, with sound.
+        // SAFETY: As in `Video::open`.
+        #[allow(deprecated)]
+        let range = unsafe { video.track.timeRange() };
+        // SAFETY: Plain arithmetic on two times.
+        let end = unsafe { range.start.seconds() + range.duration.seconds() };
+        let frame = 1.0 / f64::from(video.frame_rate.max(1.0));
+        let mut clip = Self {
+            length: if end.is_finite() {
+                end.max(frame)
+            } else {
+                frame
+            },
+            video,
+            at: None,
+            next: None,
+        };
+        let first = clip.go_to(0.0).context("the video has no frames")?;
+        Ok((clip, first))
+    }
+
+    /// Goes to a time, and returns the frame to show there unless it is shown already.
+    pub fn go_to(&mut self, time: f64) -> Option<Frame> {
+        // A frame's time is held against another video's, which can be a hair off.
+        let mut at = time.max(0.0) % self.length;
+        if self.length - at < SLACK / 2.0 {
+            at = 0.0;
+        }
+        let was = self.at.replace(at);
+        if was == Some(at) {
+            return None;
+        }
+        let mut newest = None;
+        let far = |next: &Frame| at - next.time > SKIPPED;
+        if was.is_none_or(|was| at < was) || self.next.as_ref().is_some_and(far) {
+            self.next = None;
+            self.video.seek(at).ok()?;
+            newest = self.video.next_frame();
+            self.next = self.video.next_frame();
+        }
+        while self
+            .next
+            .as_ref()
+            .is_some_and(|next| next.time <= at + SLACK / 2.0)
+        {
+            newest = self.next.take();
+            self.next = self.video.next_frame();
+        }
+        newest
+    }
+
+    /// Seconds from the time it was last asked for to when it shows another frame.
+    pub fn until_next(&self) -> f64 {
+        let next = self.next.as_ref().map_or(self.length, |next| next.time);
+        (next - self.at.unwrap_or(0.0)).max(0.0)
+    }
+}
+
 unsafe fn start_reading(
     asset: &AVURLAsset,
     track: &AVAssetTrack,
