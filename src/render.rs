@@ -2102,7 +2102,7 @@ impl State {
                             }
                             pixel[3] = 255;
                         });
-                        gif.append(pixels)?;
+                        gif.append(&pixels)?;
                     }
                 }
                 previous = time;
@@ -2111,6 +2111,11 @@ impl State {
                 if reported.elapsed() >= Duration::from_millis(100) {
                     reported = Instant::now();
                     let progress = (time / duration.max(f64::EPSILON)).clamp(0.0, 1.0);
+                    // Drawing its frames is the first half of making a GIF.
+                    let progress = match gif {
+                        true => progress / 2.0,
+                        false => progress,
+                    };
                     self.events
                         .send(Event::ExportProgress(progress as f32))
                         .ok();
@@ -2121,11 +2126,27 @@ impl State {
             Ok(true)
         })();
 
+        // A GIF is written from its frames once all of them are there.
+        let result = result.and_then(|drawn| match &mut sink {
+            Sink::Gif(gif) if drawn => {
+                let mut reported = Instant::now();
+                gif.finish(|progress| {
+                    if reported.elapsed() >= Duration::from_millis(100) {
+                        reported = Instant::now();
+                        self.events
+                            .send(Event::ExportProgress(0.5 + progress / 2.0))
+                            .ok();
+                    }
+                    !self.cancel_export.load(Ordering::Relaxed)
+                })
+            }
+            _ => Ok(drawn),
+        });
+
         // The preview's own frame was overwritten.
         self.rewind_video();
         match (result, sink) {
             (Ok(true), Sink::Mp4(writer)) => writer.finish()?,
-            // A GIF is complete once it is closed.
             (Ok(true), Sink::Gif(_)) => {}
             (result, sink) => {
                 if let Sink::Mp4(writer) = sink {

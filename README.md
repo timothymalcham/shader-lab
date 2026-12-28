@@ -107,6 +107,10 @@ agent, shows up in the app at once.
   a second with the shaders' clock starting at zero, for the length on the button in the row
   (click it to change: 2, 5, 10, 30 or 60 seconds). Files go to `exports/`, which git
   ignores.
+  - **A GIF's colors.** A GIF holds 256 colors. They are picked once from the whole of
+    it, and every frame is drawn in patterns of them, so that a slow fade stays smooth
+    and what stands still does not shimmer. The frames wait in a temporary file until
+    the last is drawn: three bytes a pixel for each, gone when the GIF is written.
   - **Size.** The button beside them sets the size: the asset's own, or its shorter side
     brought down to 1080, 720, 480 or 360 pixels. Nothing is made larger than it is. The
     shaders still draw at the asset's size and the picture is made smaller afterwards, so
@@ -159,7 +163,7 @@ agent, shows up in the app at once.
 | `src/session.rs` | The `.session` file, which holds what was open. |
 | `src/video.rs` | Video decoding and encoding, and copying a video's sound into an export. |
 | `src/sound.rs` | Plays a video's sound on the main thread, in step with the renderer's clock. |
-| `src/gif.rs` | Writing animated GIFs. |
+| `src/gif.rs` | Writing animated GIFs: picking their colors and patterning the frames. |
 | `src/library.rs` | Scans and watches `shaders/` and `assets/`. |
 
 ## Building
