@@ -679,7 +679,10 @@ impl Lab {
             }
             Event::FrameRate(frame_rate) => self.frame_rate = frame_rate,
             Event::Scale { scale, fits } => self.scale = (scale, fits),
-            Event::Trim(trim) => self.trim = trim,
+            Event::Trim(trim) => {
+                self.trim = trim;
+                self.end_sound();
+            }
             Event::Position(position) => self.position = position,
             Event::ExportProgress(progress) => {
                 if let Export::Running {
@@ -1420,6 +1423,17 @@ impl Lab {
         cx.notify();
     }
 
+    /// Has the sound stop where the kept part of the video does: when its last frame has
+    /// had its time on screen.
+    fn end_sound(&mut self) {
+        let end = self
+            .trim
+            .1
+            .zip(self.video_times())
+            .map(|(end, (frame_rate, _))| end + 1.0 / frame_rate);
+        self.sound.set_end(end);
+    }
+
     /// Has the sound put where the picture is a little later, if it could not be yet: the
     /// player takes a moment to be ready for a video it has just been given.
     fn sound_kept(&mut self, kept: bool, cx: &mut Context<Self>) {
@@ -1570,6 +1584,7 @@ impl Lab {
         }
         if trim != self.trim {
             self.trim = trim;
+            self.end_sound();
             self.renderer.send(Command::Trim(Trim::Set(trim)));
         }
         self.position = time;
@@ -1692,11 +1707,14 @@ impl Lab {
             (None, Some(info)) => {
                 let mut status = format!("{} × {}", info.width, info.height);
                 status.push_str(&format!(" · {:.0}%", self.scale.0 * 100.0));
-                if let Some(frame_rate) = info.video_frame_rate {
-                    status.push_str(&format!(" · {frame_rate:.0} fps video"));
-                }
-                if self.frame_rate > 0 {
-                    status.push_str(&format!(" · drawing {} fps", self.frame_rate));
+                // Short enough to be read whole beside the buttons of a video.
+                match (info.video_frame_rate, self.frame_rate) {
+                    (Some(video), 0) => status.push_str(&format!(" · {video:.0} fps")),
+                    (Some(video), drawn) => {
+                        status.push_str(&format!(" · {video:.0} fps, drawn at {drawn}"));
+                    }
+                    (None, 0) => {}
+                    (None, drawn) => status.push_str(&format!(" · drawing {drawn} fps")),
                 }
                 status
             }

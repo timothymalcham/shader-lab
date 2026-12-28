@@ -6,7 +6,7 @@ use objc2_av_foundation::{
     AVMediaTypeAudio, AVMutableComposition, AVPlayer, AVPlayerItem, AVPlayerItemStatus,
     AVPlayerStatus, AVURLAsset,
 };
-use objc2_core_media::{CMClock, CMTime};
+use objc2_core_media::{CMClock, CMTime, kCMTimeInvalid};
 use objc2_foundation::{NSString, NSURL};
 use std::{path::Path, time::Instant};
 
@@ -22,6 +22,8 @@ pub struct Player {
     /// Where in the video the picture was, and when, if the video is playing.
     playing: Option<(f64, Instant)>,
     muted: bool,
+    /// Where in the video the sound stops, in seconds, if before its own end.
+    end: Option<f64>,
 }
 
 impl Player {
@@ -40,6 +42,7 @@ impl Player {
             loaded: false,
             playing: None,
             muted: false,
+            end: None,
         }
     }
 
@@ -69,6 +72,24 @@ impl Player {
             self.player
                 .replaceCurrentItemWithPlayerItem(item.as_deref());
         }
+        self.set_end(self.end);
+    }
+
+    /// Has the sound stop `end` seconds into the video, or play to its own end. It starts
+    /// again when the picture does.
+    pub fn set_end(&mut self, end: Option<f64>) {
+        self.end = end;
+        let player = &self.player;
+        // SAFETY: As in `new`. Exceptions are caught as in `keep_step`.
+        objc2::exception::catch(std::panic::AssertUnwindSafe(|| unsafe {
+            if let Some(item) = player.currentItem() {
+                item.setForwardPlaybackEndTime(match end {
+                    Some(end) => CMTime::with_seconds(end, 48_000),
+                    None => kCMTimeInvalid,
+                });
+            }
+        }))
+        .ok();
     }
 
     /// Follows the picture, which was `at` seconds into the video at the moment `when`, or
