@@ -1,0 +1,34 @@
+src/shader.rs
+  s_490e4a64191cd7::t_1c8e3c9e5c4ac0 329
+README.md
+  s_490e4a64191cd7::t_27ea47350554c0 75-76
+src/render.rs
+  s_490e4a64191cd7::t_1c8e3c9e5c4ac0 395-396,399-408,504-507,913,1017-1046,1050-1064,1682,1689-1704,1712,1917-1927,1930,1934-1936,1938,2053,2164,2172,2454-2461,2464,2466,2468
+  s_490e4a64191cd7::t_27ea47350554c0 7,20
+src/video.rs
+  s_490e4a64191cd7::t_27ea47350554c0 254-258
+  s_490e4a64191cd7::t_1c8e3c9e5c4ac0 225-253,259-303
+shaders/blend.wgsl
+  s_490e4a64191cd7::t_1c8e3c9e5c4ac0 1-2
+shaders/README.md
+  s_490e4a64191cd7::t_27ea47350554c0 160-166
+src/render/tests.rs
+  s_490e4a64191cd7::t_27ea47350554c0 1140-1273,1276-1303
+  s_490e4a64191cd7::t_7097b3837bb806 1274-1275
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c049749c01827531c2b02467b4eb1eb37abcaa79",
+  "prompts": {},
+  "sessions": {
+    "s_490e4a64191cd7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8800f54f-5cd4-47f7-9b87-5fb7f45a4559",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
