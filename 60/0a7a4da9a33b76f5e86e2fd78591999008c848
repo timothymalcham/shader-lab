@@ -1,0 +1,25 @@
+src/render/tests.rs
+  s_490e4a64191cd7::t_805b1e7a7f8551 1010-1079
+README.md
+  s_490e4a64191cd7::t_c6ab98f5c71b21 91-94
+src/render.rs
+  s_490e4a64191cd7::t_6d77e3a6190877 105-106,201-204,207-221,500-506,802-804,919-922,925,983-987,1002-1109,1363-1367,1369-1370,1523,1653-1654,2815,2818
+src/lab.rs
+  s_490e4a64191cd7::t_5bf371694d263d 7-9,16-19,226-227,385,692,1787-1819,1886,1890-1899,2033-2035,2043-2045
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "600a7a4da9a33b76f5e86e2fd78591999008c848",
+  "prompts": {},
+  "sessions": {
+    "s_490e4a64191cd7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8800f54f-5cd4-47f7-9b87-5fb7f45a4559",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
