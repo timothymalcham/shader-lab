@@ -357,6 +357,11 @@ const SPLIT_REACH: f32 = 12.0;
 /// The frame rate of a video made from an asset that has none.
 const STILL_FRAME_RATE: f32 = 30.0;
 
+/// What a shader's own last frame is kept in for it to read back: 16 bits a channel, so
+/// that a picture dimmed a little every frame goes all the way to black. At the 8 bits of
+/// a file, a step too small to round away is where it would stay.
+const HISTORY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
 /// The smaller copies of a texture, each half the size of the one before. For each: what
 /// reads the copy before it, and the copy itself to draw into.
 struct Mips(Vec<(wgpu::BindGroup, wgpu::TextureView)>);
@@ -722,6 +727,7 @@ impl State {
             format,
             wgpu::TextureFormat::Rgba8Unorm,
             wgpu::TextureFormat::Bgra8Unorm,
+            HISTORY_FORMAT,
         ] {
             if mip_pipelines.iter().all(|(made, _)| *made != target) {
                 mip_pipelines.push((target, built_in(shader::PASSTHROUGH, target)?));
@@ -1561,17 +1567,18 @@ impl State {
                 Some(name) => Some(self.load_second(pass.second.as_ref(), name)?),
                 None => None,
             };
-            let pipeline = create_pipeline(
-                &self.device,
-                &self.pipeline_layout,
-                self.config.format,
-                compiled.module,
-            )
-            .map_err(|message| CompileError {
-                message,
-                line: None,
-                range: None,
-            })?;
+            // A shader that reads its last frame back draws into its history.
+            let format = match compiled.feedback {
+                true => HISTORY_FORMAT,
+                false => self.config.format,
+            };
+            let pipeline =
+                create_pipeline(&self.device, &self.pipeline_layout, format, compiled.module)
+                    .map_err(|message| CompileError {
+                        message,
+                        line: None,
+                        range: None,
+                    })?;
             Ok((
                 pipeline,
                 compiled.animated,
@@ -1636,7 +1643,7 @@ impl State {
 
     /// Makes what the chain needs to draw an output of the given size.
     fn create_targets(&self, width: u32, height: u32) -> Targets {
-        let texture = || {
+        let texture = |format: wgpu::TextureFormat| {
             self.device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
                 size: wgpu::Extent3d {
@@ -1647,8 +1654,7 @@ impl State {
                 mip_level_count: mip_level_count(width, height),
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                // The format the shaders' pipelines were built for.
-                format: self.config.format,
+                format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
@@ -1658,12 +1664,15 @@ impl State {
         };
         let textures = match self.passes.len() {
             0 | 1 => Vec::new(),
-            _ => vec![texture(), texture()],
+            _ => vec![texture(self.config.format), texture(self.config.format)],
         };
         let history = self
             .passes
             .iter()
-            .map(|pass| pass.feedback.then(|| [texture(), texture()]))
+            .map(|pass| {
+                pass.feedback
+                    .then(|| [texture(HISTORY_FORMAT), texture(HISTORY_FORMAT)])
+            })
             .collect::<Vec<_>>();
 
         // Where a pass's picture is, for the pass after it to read.
@@ -1712,7 +1721,7 @@ impl State {
                 &self.sampler,
             ))
         });
-        let shown = texture();
+        let shown = texture(self.config.format);
         let shows = create_bind_group(
             &self.device,
             &self.bind_group_layout,
@@ -1920,11 +1929,11 @@ impl State {
                         }
                     }
                     _ => {
-                        let mips = match &targets.history_mips[index - 1] {
-                            Some(history) => &history[turn],
-                            None => &targets.texture_mips[(index - 1) % 2],
+                        let (format, mips) = match &targets.history_mips[index - 1] {
+                            Some(history) => (HISTORY_FORMAT, &history[turn]),
+                            None => (self.config.format, &targets.texture_mips[(index - 1) % 2]),
                         };
-                        self.draw_mips(encoder, self.config.format, &mips.0);
+                        self.draw_mips(encoder, format, &mips.0);
                     }
                 }
             }

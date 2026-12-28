@@ -1077,3 +1077,63 @@ fn the_pixel_under_the_pointer_is_told() {
     assert_eq!(told(&mut state, point(240.0, 350.0)), [Some(pixel)]);
     assert_eq!(told(&mut state, Command::PointerLeft), [None]);
 }
+
+/// A shader that dims its own last frame by a little each time is at black in the end. With
+/// a history of 8 bits it stopped where a fiftieth of a level no longer rounded away.
+#[test]
+fn a_slow_fade_reaches_black() {
+    let (mut state, _events) = headless();
+    state.handle(Command::Chain {
+        passes: vec![PassSource {
+            source: "fn shade(uv: vec2f) -> vec4f {
+                if u.frame == 0u { return vec4f(1.0, 0.5, 0.25, 1.0); }
+                return vec4f(prev(uv).rgb * 0.98, 1.0);
+            }"
+            .to_string(),
+            values: Vec::new(),
+            off: false,
+        }],
+        id: 0,
+        restart: true,
+    });
+    let target = state.create_export_target(8, 8);
+    let mut targets = state.create_targets(8, 8);
+    let mut pixels = Vec::new();
+    for frame in 0..600 {
+        pixels = state
+            .render_to(
+                &target,
+                &mut targets,
+                frame as f32 / 30.0,
+                1.0 / 30.0,
+                frame,
+            )
+            .unwrap();
+        if frame == 34 {
+            // Halfway down in 34 frames, as 0.98 to that power is a half.
+            assert!(
+                pixels[..3]
+                    .iter()
+                    .any(|&channel| (126..=130).contains(&channel))
+            );
+        }
+    }
+    assert_eq!(pixels[..3], [0, 0, 0]);
+}
+
+/// A shader that blurs what it is given reads the smaller copies of the history of the
+/// shader before it, which are kept the way the history is.
+#[test]
+fn a_history_is_read_blurred_by_the_next_shader() {
+    let (mut state, events) = headless();
+    let chain = ["echo", "bloom"].map(|shader| looks::Pass {
+        shader: shader.into(),
+        off: false,
+        values: None,
+    });
+    let scope = state.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let (_, _, rgb) = render(&mut state, &events, &chain).unwrap();
+    let error = pollster::block_on(scope.pop());
+    assert!(error.is_none(), "{error:?}");
+    assert!(rgb.iter().any(|&channel| channel > 0));
+}

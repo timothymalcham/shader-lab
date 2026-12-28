@@ -95,5 +95,6 @@ fn sl_vertex(@builtin(vertex_index) index: u32) -> SlVertex {
 
 @fragment
 fn sl_fragment(in: SlVertex) -> @location(0) vec4f {
-    return shade(in.uv);
+    // A picture's channels go from 0 to 1, wherever it is kept.
+    return saturate(shade(in.uv));
 }

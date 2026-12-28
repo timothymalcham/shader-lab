@@ -133,8 +133,9 @@ fn shade(uv: vec2f) -> vec4f {
   Multiply the feedback by `prev(uv).a` to start from the asset instead of from black.
 - A shader that calls `prev` is drawn once for each frame of a video, and 30 times a second
   over an image, in the preview as in an export.
-- The history is kept at 8 bits per channel, so a fade by a factor close to 1 stops a few
-  levels above black instead of reaching it.
+- The history is kept at 16 bits per channel, finer than the picture on screen or in a
+  file, so a fade by a factor close to 1 goes all the way to black. What `shade` returns
+  is held between 0 and 1.
 - In a chain, each shader has its own history: `prev` is that shader's output, not the
   chain's.
 
