@@ -1041,7 +1041,7 @@ fn the_pixel_under_the_pointer_is_told() {
     state.queue.submit([encoder.finish()]);
     state.targets = Some(targets);
 
-    let mut told = |state: &mut State, command: Command| {
+    let told = |state: &mut State, command: Command| {
         state.handle(command);
         // As if the window had been left alone for long enough.
         state.probed.1 = Instant::now() - PROBE_AT_REST;
