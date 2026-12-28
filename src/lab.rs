@@ -4,17 +4,19 @@ use crate::{
     library::Library,
     looks::{self, Look},
     presets::{self, Preset},
-    render::{self, AssetInfo, Command, Cue, Event, Exported, PassSource, Renderer, Strip, Trim},
+    render::{
+        self, AssetInfo, Command, Cue, Event, Exported, PassSource, Pixel, Renderer, Strip, Trim,
+    },
     session::{self, Session},
     shader::{self, CompileError, Param, ParamKind},
     video::Range,
 };
 use anyhow::{Context as _, Result};
 use gpui::{
-    App, Context, DispatchPhase, Entity, ExternalPaths, FocusHandle, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, NativeView, PathPromptOptions, PinchEvent, Pixels, Point, Rgba,
-    ScrollEvent, SharedString, Stateful, Subscription, Task, Window, actions, canvas, div,
-    prelude::*, px,
+    App, Context, DispatchPhase, Entity, ExternalPaths, FocusHandle, HoverListenerMode,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NativeView, PathPromptOptions,
+    PinchEvent, Pixels, Point, Rgba, ScrollEvent, SharedString, Stateful, Subscription, Task,
+    Window, actions, canvas, div, prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
@@ -221,6 +223,8 @@ pub struct Lab {
     muted: bool,
     /// Whether the sound is being looked in on until it can be put where the picture is.
     sound_waited_for: bool,
+    /// What of the picture is under the pointer, while it is over it.
+    pixel: Option<Pixel>,
     /// The part of the video that is kept.
     trim: Range,
     /// The time of the frame of video in the preview, in seconds.
@@ -378,6 +382,7 @@ impl Lab {
             sound: crate::sound::Player::new(mtm),
             muted: false,
             sound_waited_for: false,
+            pixel: None,
             trim: (None, None),
             position: 0.0,
             grip: None,
@@ -684,6 +689,7 @@ impl Lab {
                 self.end_sound();
             }
             Event::Position(position) => self.position = position,
+            Event::Pixel(pixel) => self.pixel = pixel,
             Event::ExportProgress(progress) => {
                 if let Export::Running {
                     progress: shown, ..
@@ -1778,6 +1784,39 @@ impl Lab {
             _ => trim,
         };
 
+        // While the pointer is over the picture, what is under it takes the status's place:
+        // where it is, its color as the shaders leave it, and its color in the asset.
+        let readout = self.pixel.map(|pixel| {
+            let color = |[red, green, blue]: [u8; 3]| {
+                let hex = u32::from_be_bytes([0, red, green, blue]);
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .size(px(10.))
+                            .rounded(px(2.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(gpui::rgb(hex)),
+                    )
+                    .child(format!("#{hex:06X}"))
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .overflow_hidden()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(div().flex_none().child(format!("{}, {}", pixel.x, pixel.y)))
+                .child(color(pixel.shaded))
+                .child(div().flex_none().child("asset"))
+                .child(color(pixel.asset))
+        });
+
         let timeline = self.render_timeline(cx);
         let renderer = self.renderer.clone();
         let preview_size = self.preview_size.clone();
@@ -1844,9 +1883,20 @@ impl Lab {
                                     .top_0()
                                     .left_0()
                                     .size_full()
+                                    .id("preview")
                                     .occlude()
                                     .key_context("Preview")
                                     .track_focus(&self.preview_focus)
+                                    // A key that steps through a video leaves the pointer
+                                    // where it is.
+                                    .hover_listener_mode(
+                                        HoverListenerMode::InputModalityIndependent,
+                                    )
+                                    .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                                        if !*hovered {
+                                            this.renderer.send(Command::PointerLeft);
+                                        }
+                                    }))
                                     .on_mouse_move(cx.listener(
                                         |this, event: &MouseMoveEvent, window, _| {
                                             let down =
@@ -1980,8 +2030,9 @@ impl Lab {
                                         .on_click(move |_, _, cx| cx.reveal_path(&path)),
                                 )
                             })
-                            .child(
-                                div()
+                            .child(match readout {
+                                Some(readout) => readout.into_any_element(),
+                                None => div()
                                     .text_xs()
                                     .text_color(if failed {
                                         theme.danger
@@ -1989,8 +2040,9 @@ impl Lab {
                                         theme.muted_foreground
                                     })
                                     .truncate()
-                                    .child(status),
-                            ),
+                                    .child(status)
+                                    .into_any_element(),
+                            }),
                     )
                     .child(
                         div()

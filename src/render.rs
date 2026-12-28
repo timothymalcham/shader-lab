@@ -102,6 +102,8 @@ pub enum Command {
     Trim(Trim),
     /// Shows the frame of the video that is on screen this many seconds into it.
     Seek(f64),
+    /// The pointer has left the preview.
+    PointerLeft,
     /// Shows the frame of the video this many frames on from the one on screen, or back
     /// from it when that is below zero, though none outside the part that is kept.
     Step(i32),
@@ -196,7 +198,26 @@ pub enum Event {
     Position(f64),
     /// What the sound of the video is to do. The window is not drawn again for it.
     Sound(Cue),
+    /// What is under the pointer, or `None` when it is not over the picture. Sent when it
+    /// changes, though no more than a few times a second for a picture that changes under
+    /// a pointer at rest.
+    Pixel(Option<Pixel>),
 }
+
+/// A pixel of the picture: where it is, counted from the top left, and its color as the
+/// shaders left it and as the asset has it, in red, green and blue.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pixel {
+    pub x: u32,
+    pub y: u32,
+    pub shaded: [u8; 3],
+    pub asset: [u8; 3],
+}
+
+/// How long the window is left alone after it is told of the pixel under a pointer that
+/// has moved, and under one at rest over a picture that changes.
+const PROBE_MOVED: Duration = Duration::from_millis(33);
+const PROBE_AT_REST: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cue {
@@ -476,6 +497,13 @@ struct State {
     /// The file the video on screen comes from.
     video_path: Option<PathBuf>,
     sound: Sound,
+    /// Where the pointer is in the preview, in physical pixels, while it is over it.
+    pointer: Option<(f32, f32)>,
+    /// Whether what is under the pointer may have changed, and whether by the pointer's
+    /// moving.
+    probe_due: Option<bool>,
+    /// What the window was last told is under the pointer, and when.
+    probed: (Option<Pixel>, Instant),
     /// Whether the video has sound for the window to play.
     sounds: bool,
     /// What the sound was last told of where the video is, while it plays.
@@ -771,6 +799,9 @@ impl State {
             playback: None,
             video_path: None,
             sound: Sound::Unread,
+            pointer: None,
+            probe_due: None,
+            probed: (None, Instant::now()),
             sounds: false,
             cued: None,
             level: 0.0,
@@ -885,8 +916,13 @@ impl State {
                         std::thread::sleep(Duration::from_millis(100));
                     } else {
                         drawn += 1;
+                        // The picture may be another under a pointer that has not moved.
+                        if step && self.pointer.is_some() {
+                            self.probe_due.get_or_insert(false);
+                        }
                     }
                 }
+                self.probe();
 
                 let counted = counted_since.elapsed();
                 if counted >= Duration::from_secs(1) {
@@ -944,6 +980,11 @@ impl State {
         }
         // Sound that is being decoded is looked in on until it is there.
         let sound = matches!(self.sound, Sound::Reading(_)).then_some(Duration::from_millis(50));
+        // What is under the pointer is told when the window has been left alone a while.
+        let sound = match (sound, self.probe_wait()) {
+            (Some(sound), Some(probe)) => Some(sound.min(probe)),
+            (sound, probe) => sound.or(probe),
+        };
         if self.paused {
             return sound;
         }
@@ -956,6 +997,114 @@ impl State {
             (Some(frame), Some(sound)) => Some(frame.min(sound)),
             (frame, sound) => frame.or(sound),
         }
+    }
+
+    /// How long until the window may be told what is under the pointer, if it is to be.
+    fn probe_wait(&self) -> Option<Duration> {
+        let wait = match self.probe_due? {
+            true => PROBE_MOVED,
+            false => PROBE_AT_REST,
+        };
+        Some(wait.saturating_sub(self.probed.1.elapsed()))
+    }
+
+    /// Tells the window what is under the pointer, if that may have changed and the window
+    /// has been left alone long enough.
+    fn probe(&mut self) {
+        if self.probe_wait().is_none_or(|wait| !wait.is_zero()) {
+            return;
+        }
+        self.probe_due = None;
+        let pixel = self
+            .pointer
+            .and_then(|pointer| self.pixel_at(pointer))
+            .and_then(|(x, y)| self.read_pixel(self.targets.as_ref()?, x, y));
+        if pixel != self.probed.0 {
+            self.probed = (pixel, Instant::now());
+            self.events.send(Event::Pixel(pixel)).ok();
+        }
+    }
+
+    /// The pixel of the picture that is at a place in the preview, if one is.
+    fn pixel_at(&self, (x, y): (f32, f32)) -> Option<(u32, u32)> {
+        let (surface, asset) = self.sizes();
+        let [left, top, width, height] = self.picture_rect();
+        let inside = x >= left.max(0.0)
+            && y >= top.max(0.0)
+            && x < (left + width).min(surface[0])
+            // The timeline is not the picture.
+            && y < (top + height).min(surface[1]);
+        inside.then(|| {
+            (
+                (((x - left) / width * asset[0]) as u32).min(asset[0] as u32 - 1),
+                (((y - top) / height * asset[1]) as u32).min(asset[1] as u32 - 1),
+            )
+        })
+    }
+
+    /// Reads a pixel of the picture back from the GPU: of what the chain last drew into
+    /// `targets`, and of the asset.
+    fn read_pixel(&self, targets: &Targets, x: u32, y: u32) -> Option<Pixel> {
+        let (shown, asset) = (&targets.shown, &self.texture);
+        if (shown.width(), shown.height()) != (asset.width(), asset.height())
+            || x >= asset.width()
+            || y >= asset.height()
+        {
+            return None;
+        }
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 8,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        for (texture, offset) in [(shown, 0), (asset, 4)] {
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset,
+                        bytes_per_row: None,
+                        rows_per_image: None,
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.queue.submit([encoder.finish()]);
+        let (mapped, on_mapped) = flume::bounded(1);
+        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+            mapped.send(result).ok();
+        });
+        self.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        on_mapped.recv().ok()?.ok()?;
+        let bytes = buffer.get_mapped_range(..).ok()?;
+        let color = |texture: &wgpu::Texture, bytes: &[u8]| match texture.format() {
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => {
+                Some([bytes[0], bytes[1], bytes[2]])
+            }
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => {
+                Some([bytes[2], bytes[1], bytes[0]])
+            }
+            _ => None,
+        };
+        Some(Pixel {
+            x,
+            y,
+            shaded: color(shown, &bytes[..4])?,
+            asset: color(asset, &bytes[4..])?,
+        })
     }
 
     /// Tells the sound where the video is, if it is not where the sound would take it to be.
@@ -1211,7 +1360,14 @@ impl State {
                 return;
             }
             // The pointer only matters to a shader that reads it.
+            Command::PointerLeft => {
+                self.pointer = None;
+                self.probe_due = Some(true);
+                return;
+            }
             Command::Mouse { position, down } => {
+                self.pointer = Some(position);
+                self.probe_due = Some(true);
                 // A press on the line takes hold of it, and it follows the pointer until
                 // the button is let go. Shaders are not told of that drag.
                 if down && !self.mouse_down && !self.holds_split {
@@ -1364,6 +1520,7 @@ impl State {
             | Command::Trim(..)
             | Command::Seek(..)
             | Command::Step(..)
+            | Command::PointerLeft
             | Command::Timeline(..)
             | Command::Split(..) => {}
             Command::Bypass(bypass) => self.bypass = bypass,
@@ -1493,7 +1650,8 @@ impl State {
                 // The format the shaders' pipelines were built for.
                 format: self.config.format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             })
@@ -2654,8 +2812,10 @@ fn create_texture(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
+        // It is copied from to tell what is under the pointer.
         usage: wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
         texture_binding_view_dimension: None,

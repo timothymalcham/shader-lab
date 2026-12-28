@@ -88,6 +88,10 @@ agent, shows up in the app at once.
 - **Split** (⇧⌘B) shows the asset as it is on the left of a line down the picture, and the
   shaded picture on its right. Drag the line to move it; it stays with the picture when
   you zoom or pan. Exports are not split.
+- **The pixel under the pointer** is told below the preview while the pointer is over the
+  picture: where it is, counted in the asset's pixels from the top left, then its color as
+  the shaders leave it and its color in the asset. That holds on either side of a split
+  line, and follows a playing video a few times a second.
 - **The timeline** along the bottom of a video shows where the preview is in it. Click or
   drag along it to go to a frame, playing or paused. The two shorter marks are the ends of
   the part that is kept; drag one and the preview shows the frame it is on. The preview

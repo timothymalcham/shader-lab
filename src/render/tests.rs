@@ -1007,3 +1007,73 @@ fn the_sound_is_told_where_a_video_is() {
     state.cue();
     assert_eq!(cues(), [Cue::Source(None)]);
 }
+
+#[test]
+fn the_pixel_under_the_pointer_is_told() {
+    let (mut state, events) = headless();
+    let picture = root().join("tests/fixtures/picture.png");
+    state.handle(Command::Asset(Some(picture.clone())));
+    state.handle(Command::Chain {
+        passes: vec![PassSource {
+            source: "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }"
+                .to_string(),
+            values: Vec::new(),
+            off: false,
+        }],
+        id: 0,
+        restart: true,
+    });
+    // The picture is 480 by 300, so in a preview of 960 by 1000 it is 600 tall, 200 down.
+    state.handle(Command::Resize(960, 1000));
+    let mut targets = state.create_targets(480, 300);
+    let mut encoder = state.device.create_command_encoder(&Default::default());
+    let shown = base_view(&targets.shown);
+    state.draw_chain(
+        &mut encoder,
+        &mut targets,
+        &shown,
+        None,
+        wgpu::Color::BLACK,
+        0.0,
+        0.0,
+        0,
+    );
+    state.queue.submit([encoder.finish()]);
+    state.targets = Some(targets);
+
+    let mut told = |state: &mut State, command: Command| {
+        state.handle(command);
+        // As if the window had been left alone for long enough.
+        state.probed.1 = Instant::now() - PROBE_AT_REST;
+        state.probe();
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Pixel(pixel) => Some(pixel),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let point = |x, y| Command::Mouse {
+        position: (x, y),
+        down: false,
+    };
+
+    let asset = image::open(&picture).unwrap().to_rgb8();
+    let pixel = Pixel {
+        x: 120,
+        y: 75,
+        shaded: [255, 0, 0],
+        asset: asset.get_pixel(120, 75).0,
+    };
+    assert_eq!(told(&mut state, point(240.0, 350.0)), [Some(pixel)]);
+    // Elsewhere within the same pixel of the picture there is nothing new to tell.
+    assert_eq!(told(&mut state, point(241.0, 351.0)), []);
+    let corner = told(&mut state, point(959.0, 799.0));
+    assert_eq!(corner.len(), 1);
+    assert_eq!(corner[0].map(|pixel| (pixel.x, pixel.y)), Some((479, 299)));
+    // Beside the picture, and out of the preview, there is no pixel.
+    assert_eq!(told(&mut state, point(240.0, 100.0)), [None]);
+    assert_eq!(told(&mut state, point(240.0, 350.0)), [Some(pixel)]);
+    assert_eq!(told(&mut state, Command::PointerLeft), [None]);
+}
