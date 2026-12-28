@@ -1,0 +1,21 @@
+src/sound.rs
+  s_490e4a64191cd7::t_dbb9e231af2b59 9,25-26,45,75-92
+src/lab.rs
+  s_490e4a64191cd7::t_dbb9e231af2b59 682-685,1426-1436,1587,1710-1717
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4097b4361b82b02c12b89758e697ab4f961fc2e1",
+  "prompts": {},
+  "sessions": {
+    "s_490e4a64191cd7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8800f54f-5cd4-47f7-9b87-5fb7f45a4559",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
