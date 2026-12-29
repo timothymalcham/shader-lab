@@ -156,10 +156,32 @@ enum Kind {
 
 /// What sets a parameter.
 enum Control {
-    Slider(Entity<SliderState>),
+    /// A slider for a number, and one for what it has become by the end of the video, which is
+    /// shown for a number that moves.
+    Slider(Entity<SliderState>, Entity<SliderState>),
     Color(Entity<ColorPickerState>),
     /// A switch has no state besides the parameter's value.
     Switch,
+    /// A button for each way to lay a second picture over the asset.
+    Fit,
+}
+
+impl Control {
+    /// Puts the control at a value of its parameter.
+    fn show(&self, kind: ParamKind, window: &mut Window, cx: &mut App) {
+        match (self, kind) {
+            (Self::Slider(from, end), ParamKind::Number { value, to, .. }) => {
+                from.update(cx, |slider, cx| slider.set_value(value, window, cx));
+                end.update(cx, |slider, cx| {
+                    slider.set_value(to.unwrap_or(value), window, cx);
+                });
+            }
+            (Self::Color(picker), ParamKind::Color(color)) => {
+                picker.update(cx, |picker, cx| picker.set_value(hsla(color), window, cx));
+            }
+            _ => {}
+        }
+    }
 }
 
 pub struct Lab {
@@ -732,22 +754,14 @@ impl Lab {
                         ) => (min, max) == (new_min, new_max),
                         (ParamKind::Color(_), ParamKind::Color(_)) => true,
                         (ParamKind::Toggle(_), ParamKind::Toggle(_)) => true,
+                        (ParamKind::Fit(_), ParamKind::Fit(_)) => true,
                         _ => false,
                     }
             });
         if same_controls {
             for ((old, control), new) in self.params.iter_mut().zip(params) {
                 if old.kind != new.kind {
-                    match (control, new.kind) {
-                        (Control::Slider(slider), ParamKind::Number { value, .. }) => {
-                            slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
-                        }
-                        (Control::Color(picker), ParamKind::Color(color)) => {
-                            picker
-                                .update(cx, |picker, cx| picker.set_value(hsla(color), window, cx));
-                        }
-                        _ => {}
-                    }
+                    control.show(new.kind, window, cx);
                 }
                 *old = new;
             }
@@ -760,29 +774,37 @@ impl Lab {
             .enumerate()
             .map(|(index, param)| {
                 let control = match param.kind {
-                    ParamKind::Number { value, min, max } => {
-                        let slider = cx.new(|_| {
-                            SliderState::new()
-                                .min(min)
-                                .max(max)
-                                .step(ParamKind::step(min, max))
-                                .default_value(value)
-                        });
-                        self._param_subscriptions.push(cx.subscribe_in(
-                            &slider,
-                            window,
-                            move |this, _, event: &SliderEvent, window, cx| match event {
-                                SliderEvent::Change(value) => {
-                                    this.set_number(index, value.end(), cx)
-                                }
-                                // The text is only edited once the drag is over.
-                                SliderEvent::Release(value) => {
-                                    this.set_number(index, value.end(), cx);
-                                    this.write_param(index, window, cx);
-                                }
-                            },
-                        ));
-                        Control::Slider(slider)
+                    ParamKind::Number {
+                        value,
+                        to,
+                        min,
+                        max,
+                    } => {
+                        let mut slider = |value: f32, at_end: bool| {
+                            let slider = cx.new(|_| {
+                                SliderState::new()
+                                    .min(min)
+                                    .max(max)
+                                    .step(ParamKind::step(min, max))
+                                    .default_value(value)
+                            });
+                            self._param_subscriptions.push(cx.subscribe_in(
+                                &slider,
+                                window,
+                                move |this, _, event: &SliderEvent, window, cx| match event {
+                                    SliderEvent::Change(value) => {
+                                        this.set_number(index, at_end, value.end(), cx)
+                                    }
+                                    // The text is only edited once the drag is over.
+                                    SliderEvent::Release(value) => {
+                                        this.set_number(index, at_end, value.end(), cx);
+                                        this.write_param(index, window, cx);
+                                    }
+                                },
+                            ));
+                            slider
+                        };
+                        Control::Slider(slider(value, false), slider(to.unwrap_or(value), true))
                     }
                     ParamKind::Color(color) => {
                         let picker = cx
@@ -808,30 +830,42 @@ impl Lab {
                         Control::Color(picker)
                     }
                     ParamKind::Toggle(_) => Control::Switch,
+                    ParamKind::Fit(_) => Control::Fit,
                 };
                 (param, control)
             })
             .collect();
     }
 
-    fn set_number(&mut self, index: usize, value: f32, cx: &mut Context<Self>) {
-        if let Some((
-            Param {
-                kind: ParamKind::Number { min, max, .. },
-                ..
-            },
-            _,
-        )) = self.params.get(index)
-        {
-            self.set_kind(
-                index,
-                ParamKind::Number {
-                    value,
-                    min: *min,
-                    max: *max,
-                },
-                cx,
-            );
+    /// Sets a number, or with `at_end` what it has become by the end of the video.
+    fn set_number(&mut self, index: usize, at_end: bool, new: f32, cx: &mut Context<Self>) {
+        let Some((param, _)) = self.params.get(index) else {
+            return;
+        };
+        let mut kind = param.kind;
+        if let ParamKind::Number { value, to, .. } = &mut kind {
+            match at_end {
+                true => *to = Some(new),
+                false => *value = new,
+            }
+            self.set_kind(index, kind, cx);
+        }
+    }
+
+    /// Has a number move over the video, at first to where it is already, or stay as it starts.
+    fn toggle_moving(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((param, control)) = self.params.get(index) else {
+            return;
+        };
+        let mut kind = param.kind;
+        if let ParamKind::Number { value, to, .. } = &mut kind {
+            *to = match to {
+                Some(_) => None,
+                None => Some(*value),
+            };
+            control.show(kind, window, cx);
+            self.set_kind(index, kind, cx);
+            self.write_param(index, window, cx);
         }
     }
 
@@ -1162,8 +1196,11 @@ impl Lab {
 
     /// Whether every parameter has the value the preset gives it.
     fn preset_is_active(&self, preset: &Preset) -> bool {
-        // How a second video is timed goes with the video, which presets leave alone too.
-        let mut params = self.params.iter().filter(|(param, _)| !param.is_timing());
+        // How a second picture is shown goes with the picture, which presets leave alone too.
+        let mut params = self
+            .params
+            .iter()
+            .filter(|(param, _)| !param.is_for_second());
         params.all(|(param, _)| {
             preset
                 .value(&param.name)
@@ -1185,15 +1222,7 @@ impl Lab {
             else {
                 continue;
             };
-            match (control, kind) {
-                (Control::Slider(slider), ParamKind::Number { value, .. }) => {
-                    slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
-                }
-                (Control::Color(picker), ParamKind::Color(color)) => {
-                    picker.update(cx, |picker, cx| picker.set_value(hsla(color), window, cx));
-                }
-                _ => {}
-            }
+            control.show(kind, window, cx);
             self.set_kind(index, kind, cx);
             self.write_param(index, window, cx);
         }
@@ -1220,7 +1249,7 @@ impl Lab {
             values: self
                 .params
                 .iter()
-                .filter(|(param, _)| !param.is_timing())
+                .filter(|(param, _)| !param.is_for_second())
                 .map(|(param, _)| (param.name.clone(), param.kind.text()))
                 .collect(),
         };
@@ -1728,6 +1757,13 @@ impl Lab {
                                 if phase == DispatchPhase::Bubble {
                                     cx.stop_propagation();
                                     lab.update(cx, |this, cx| {
+                                        // A quick click is over before this listens for
+                                        // its end.
+                                        if event.pressed_button != Some(MouseButton::Left) {
+                                            this.grip = None;
+                                            cx.notify();
+                                            return;
+                                        }
                                         this.drag_timeline(event.position.x, track, cx)
                                     });
                                 }
@@ -2277,6 +2313,7 @@ impl Lab {
     fn render_shader_side(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let texture = self.render_texture(cx);
+        let has_second = texture.is_some();
         // Only a video can be timed.
         let second_moves = self
             .chain
@@ -2477,7 +2514,11 @@ impl Lab {
                                 })
                                 .children(texture)
                                 .children(self.params.iter().enumerate().filter(
-                                    |(_, (param, _))| second_moves || !param.is_timing(),
+                                    |(_, (param, _))| match param.name.as_str() {
+                                        shader::OFFSET | shader::SPEED => second_moves,
+                                        shader::FIT => has_second,
+                                        _ => true,
+                                    },
                                 ).map(
                                     |(index, (param, control))| {
                                         div()
@@ -2495,13 +2536,64 @@ impl Lab {
                                                     .child(match param.name.as_str() {
                                                         shader::OFFSET => "starts after".into(),
                                                         shader::SPEED => "speed".into(),
+                                                        shader::FIT => "scaled to".into(),
                                                         name => SharedString::from(name.to_string()),
                                                     }),
                                             )
                                             .child(match control {
-                                                Control::Slider(slider) => {
-                                                    div().flex_1().child(Slider::new(slider))
+                                                Control::Slider(from, end) => {
+                                                    let ParamKind::Number { to, .. } = param.kind else {
+                                                        unreachable!("a slider sets a number");
+                                                    };
+                                                    let slider = |slider| {
+                                                        div().flex_1().child(Slider::new(slider))
+                                                    };
+                                                    div()
+                                                        .flex_1()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_3()
+                                                        .child(slider(from))
+                                                        .when(to.is_some(), |this| {
+                                                            this.child(slider(end))
+                                                        })
+                                                        // The sliders of the rest end where these do.
+                                                        .child(div().w(px(24.)).flex_none().when(
+                                                            !param.fixed,
+                                                            |this| {
+                                                                this.child(
+                                                                    Button::new(("move", index))
+                                                                        .label("→")
+                                                                        .ghost()
+                                                                        .xsmall()
+                                                                        .selected(to.is_some())
+                                                                        .tooltip("Go from one value to another over the video")
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, window, cx| {
+                                                                                this.toggle_moving(index, window, cx);
+                                                                            },
+                                                                        )),
+                                                                )
+                                                            },
+                                                        ))
                                                 }
+                                                Control::Fit => div().flex_1().flex().gap_1().children(
+                                                    shader::Fit::ALL.into_iter().map(|fit| {
+                                                        let kind = ParamKind::Fit(fit);
+                                                        Button::new(fit.text())
+                                                            .label(fit.text())
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(param.kind == kind)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    if this.set_kind(index, kind, cx) {
+                                                                        this.write_param(index, window, cx);
+                                                                    }
+                                                                },
+                                                            ))
+                                                    }),
+                                                ),
                                                 Control::Color(picker) => div()
                                                     .flex_1()
                                                     .child(ColorPicker::new(picker).xsmall()),
@@ -2525,12 +2617,15 @@ impl Lab {
                                             })
                                             .child(
                                                 div()
-                                                    .w(px(64.))
+                                                    .min_w(px(64.))
                                                     .flex_none()
                                                     .flex()
                                                     .justify_end()
                                                     .font_family(theme.mono_font_family.clone())
-                                                    .child(param.kind.text()),
+                                                    // The buttons say it themselves.
+                                                    .when(!matches!(control, Control::Fit), |this| {
+                                                        this.child(param.kind.text())
+                                                    }),
                                             )
                                     },
                                 )),

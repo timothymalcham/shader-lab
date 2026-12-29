@@ -42,8 +42,11 @@ agent, shows up in the app at once.
 - The code is editable. Every keystroke recompiles, and the file is saved when typing
   pauses. Errors are underlined and explained below the code.
 - A shader's `// @param` lines become sliders under the code, its `// @color` lines color
-  pickers, and its `// @toggle` lines switches. Changing one shows in the picture at once and is written back into the
-  file.
+  pickers, and its `// @toggle` lines switches. Changing one shows in the picture at once and
+  is written back into the file.
+- **Moving sliders.** The **→** beside a slider gives it a second one: the first is the value
+  at the start of the video, and the second the value it has got to by the end. It works for
+  every shader, and goes by the part of the video that is kept.
 - **Chains** stack shaders, each reading the picture the one before it drew. The **+** beside
   a shader adds it after the one being edited, and a Chain list appears above the shaders:
   click a pass to edit it, **↑** moves it earlier, **×** removes it, and **●** switches it
@@ -72,10 +75,13 @@ agent, shows up in the app at once.
   does. Export PNG saves the picture they have built; Export MP4 builds it afresh.
 - **A second picture** can be read by a shader that names one in `assets/` on a
   `// @texture` line: a lookup table (`lut`), noise (`grain`), or another asset (`blend`,
-  `transition`, `displace`, `mask`).
-  A menu above the shader's sliders picks which. It can be a video, which plays in step with the asset's own through pausing, stepping,
-  scrubbing, trims and exports, or starts later and plays at a speed of its own. In a
-  transition it starts when the change does.
+  `displace`, `mask`). A menu above the shader's sliders picks which, and **fill**, **fit**
+  and **stretch** say how one of another shape is laid over the asset. It can be a video,
+  which plays in step with the asset's own through pausing, stepping, scrubbing, trims and
+  exports, or starts later and plays at a speed of its own.
+- **Transitions** go from the asset to a second picture once: `transition` (a wipe or a
+  dissolve), `push`, `zoom-through`, `glitch-cut` and `luma-wipe`. `moment` is when, and
+  `seconds` how long it takes. A second video starts when the change does.
 - **A video's sound plays with it** in the preview, and stays in step through pausing,
   going to another frame, loops and trims. It is silent while the video is paused or
   stepped through. **Sound** (⇧⌘M) switches it off, which the app remembers.

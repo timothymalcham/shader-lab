@@ -28,6 +28,9 @@ struct Uniforms {
     length: f32,
     // How far the change named by the shader's `// @change` line is: 0 before it, 1 after it.
     change: f32,
+    // How much of the second picture `tex` spreads over the frame, across and down, by the
+    // shader's `// @fit` line: 1 is all of it, less crops it, and more leaves bars.
+    tex_fit: vec2f,
 }
 
 // Binding 3 is `params`, generated from the shader's `// @param`, `// @color` and `// @toggle` lines.
@@ -54,10 +57,23 @@ fn src_px(px: vec2i) -> vec4f {
     return textureLoad(src_tex, clamp(px, vec2i(0), size - vec2i(1)), 0);
 }
 
+// Where in the second picture the frame's `uv` is. Outside 0 to 1 it is on a bar.
+fn sl_tex_at(uv: vec2f) -> vec2f {
+    return (saturate(uv) - 0.5) * u.tex_fit + 0.5;
+}
+
 // The picture named by the shader's `// @texture` line at `uv`, bilinear, clamped at the
-// edges. All zeros, alpha included, in a shader without that line.
+// edges. Black where it is fitted with bars. All zeros, alpha included, in a shader without
+// that line.
 fn tex(uv: vec2f) -> vec4f {
-    return textureSampleLevel(tex_tex, src_smp, uv, 0.0);
+    let color = textureSampleLevel(tex_tex, src_smp, sl_tex_at(uv), 0.0);
+    return select(vec4f(0.0, 0.0, 0.0, 1.0), color, tex_inside(uv));
+}
+
+// Whether that picture reaches `uv`, which it does everywhere unless it is fitted with bars.
+fn tex_inside(uv: vec2f) -> bool {
+    let at = sl_tex_at(uv);
+    return all(at >= vec2f(0.0)) && all(at <= vec2f(1.0));
 }
 
 // That picture's texel at integer pixel coordinates, unfiltered.

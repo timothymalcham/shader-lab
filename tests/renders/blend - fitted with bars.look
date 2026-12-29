@@ -1,0 +1,8 @@
+[blend]
+@texture = textures/noise.png
+@fit = fit
+@offset = 0
+@speed = 1
+amount = 0.7
+multiply = off
+screen = off

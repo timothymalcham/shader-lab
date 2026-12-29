@@ -92,17 +92,68 @@ pub struct Param {
     pub kind: ParamKind,
     /// Byte range of the value in the shader file, which is where a new value is written.
     pub value_range: std::ops::Range<usize>,
+    /// Whether a number has one value for the whole video, and cannot move over it: one that
+    /// says when something happens is needed before it does.
+    pub fixed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ParamKind {
     /// `// @param name default min max`: an `f32` set with a slider. Also what `// @offset`
     /// and `// @speed` declare, which are for the app and not in `params`.
-    Number { value: f32, min: f32, max: f32 },
+    Number {
+        value: f32,
+        /// What it has become by the end of the video, for a number that moves. It is
+        /// written behind the value, as in `0.2->1.5`.
+        to: Option<f32>,
+        min: f32,
+        max: f32,
+    },
     /// `// @color name #rrggbb`: a `vec3f` set with a color picker.
     Color([u8; 3]),
     /// `// @toggle name on`: an `f32` that is 1 when on and 0 when off, set with a switch.
     Toggle(bool),
+    /// `// @fit fill`: how a second picture of another shape than the asset's is laid over
+    /// it. It is for the app and not in `params`.
+    Fit(Fit),
+}
+
+/// How a second picture is laid over a frame of another shape.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fit {
+    /// It covers the frame, and what sticks out is cut off.
+    Fill,
+    /// All of it is in the frame, between bars.
+    Fit,
+    /// It is pulled into the frame's shape.
+    Stretch,
+}
+
+impl Fit {
+    pub const ALL: [Self; 3] = [Self::Fill, Self::Fit, Self::Stretch];
+
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Fill => "fill",
+            Self::Fit => "fit",
+            Self::Stretch => "stretch",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|fit| fit.text() == text)
+    }
+
+    /// How much of a picture is spread over a frame, across and down: 1 is all of it.
+    pub fn spread(self, frame: [f32; 2], picture: [f32; 2]) -> [f32; 2] {
+        // Above 1, the picture is the wider of the two.
+        let wider = (picture[0] * frame[1]) / (picture[1] * frame[0]);
+        match self {
+            Self::Stretch => [1.0, 1.0],
+            Self::Fill => [(1.0 / wider).min(1.0), wider.min(1.0)],
+            Self::Fit => [(1.0 / wider).max(1.0), wider.max(1.0)],
+        }
+    }
 }
 
 impl ParamKind {
@@ -122,7 +173,31 @@ impl ParamKind {
             Self::Color([r, g, b]) => format!("#{r:02x}{g:02x}{b:02x}"),
             Self::Toggle(true) => "on".to_string(),
             Self::Toggle(false) => "off".to_string(),
-            Self::Number { value, min, max } => {
+            Self::Fit(fit) => fit.text().to_string(),
+            Self::Number {
+                value,
+                to: Some(to),
+                min,
+                max,
+            } => {
+                let text = |value| {
+                    let to = None;
+                    Self::Number {
+                        value,
+                        to,
+                        min,
+                        max,
+                    }
+                    .text()
+                };
+                format!("{}->{}", text(value), text(to))
+            }
+            Self::Number {
+                value,
+                to: None,
+                min,
+                max,
+            } => {
                 // As many digits as the step calls for.
                 let decimals = (-Self::step(min, max).log10().floor()).clamp(0.0, 6.0) as usize;
                 let text = format!("{value:.decimals$}");
@@ -143,9 +218,10 @@ impl ParamKind {
     pub fn with_text(&self, text: &str) -> Option<Self> {
         match *self {
             Self::Number { min, max, .. } => {
-                let value = text.parse::<f32>().ok().filter(|value| value.is_finite())?;
+                let (value, to) = parse_number(text)?;
                 Some(Self::Number {
                     value: value.clamp(min, max),
+                    to: to.map(|to| to.clamp(min, max)),
                     min,
                     max,
                 })
@@ -156,12 +232,18 @@ impl ParamKind {
                 "off" => Some(Self::Toggle(false)),
                 _ => None,
             },
+            Self::Fit(_) => Fit::parse(text).map(Self::Fit),
         }
+    }
+
+    /// Whether the value is another at the end of the video than at its start.
+    pub fn moves(&self) -> bool {
+        matches!(*self, Self::Number { value, to: Some(to), .. } if to != value)
     }
 
     fn wgsl_type(&self) -> &'static str {
         match self {
-            Self::Number { .. } | Self::Toggle(_) => "f32",
+            Self::Number { .. } | Self::Toggle(_) | Self::Fit(_) => "f32",
             Self::Color(_) => "vec3f",
         }
     }
@@ -169,7 +251,7 @@ impl ParamKind {
     /// The alignment and size in bytes that WGSL gives the kind's type in a uniform.
     fn layout(&self) -> (usize, usize) {
         match self {
-            Self::Number { .. } | Self::Toggle(_) => (4, 4),
+            Self::Number { .. } | Self::Toggle(_) | Self::Fit(_) => (4, 4),
             Self::Color(_) => (16, 12),
         }
     }
@@ -179,16 +261,30 @@ impl ParamKind {
 pub const OFFSET: &str = "@offset";
 /// How fast a second video plays.
 pub const SPEED: &str = "@speed";
+/// How a second picture of another shape is laid over the asset.
+pub const FIT: &str = "@fit";
 
 impl Param {
-    /// Whether this sets how a second video is played, which is the app's to do: the shader
-    /// is not told. Such a parameter goes by its tag, which no other can be named.
-    pub fn is_timing(&self) -> bool {
+    /// Whether this sets how a second picture is shown, which is the app's to do: it is not
+    /// in the shader's `params`. Such a parameter goes by its tag, which no other can be
+    /// named.
+    pub fn is_for_second(&self) -> bool {
         self.name.starts_with('@')
     }
 }
 
-/// The value of the number of a name.
+/// How a second picture is laid over the asset, which without a line for it is stretched.
+pub fn fit(params: &[Param]) -> Fit {
+    params
+        .iter()
+        .find_map(|param| match param.kind {
+            ParamKind::Fit(fit) => Some(fit),
+            _ => None,
+        })
+        .unwrap_or(Fit::Stretch)
+}
+
+/// The value of the number of a name, at the start of the video.
 pub fn number(params: &[Param], name: &str) -> Option<f32> {
     params.iter().find_map(|param| match param.kind {
         ParamKind::Number { value, .. } if param.name == name => Some(value),
@@ -201,7 +297,7 @@ fn packed(params: &[Param]) -> Vec<(&Param, usize)> {
     let mut end = 0usize;
     params
         .iter()
-        .filter(|param| !param.is_timing())
+        .filter(|param| !param.is_for_second())
         .map(|param| {
             let (alignment, size) = param.kind.layout();
             let offset = end.next_multiple_of(alignment);
@@ -211,15 +307,19 @@ fn packed(params: &[Param]) -> Vec<(&Param, usize)> {
         .collect()
 }
 
-/// The contents of the uniform that holds `params`.
-pub fn pack_params(params: &[Param]) -> [u8; PARAMS_SIZE] {
+/// The contents of the uniform that holds `params` at a place in the video, which goes from 0
+/// at its start to 1 at its end.
+pub fn pack_params(params: &[Param], along: f32) -> [u8; PARAMS_SIZE] {
     let mut bytes = [0; PARAMS_SIZE];
     for (param, offset) in packed(params) {
         let values = match param.kind {
-            ParamKind::Number { value, .. } => vec![value],
+            ParamKind::Number { value, to, .. } => {
+                vec![to.map_or(value, |to| value + (to - value) * along)]
+            }
             ParamKind::Toggle(on) => vec![f32::from(u8::from(on))],
             // Colors are gamma-encoded, like the asset's.
             ParamKind::Color(color) => color.map(|channel| f32::from(channel) / 255.0).to_vec(),
+            ParamKind::Fit(_) => Vec::new(),
         };
         for (index, value) in values.into_iter().enumerate() {
             let start = offset + index * 4;
@@ -238,6 +338,11 @@ pub fn set_values(params: &mut [Param], values: &[(String, String)]) {
             .and_then(|(_, text)| param.kind.with_text(text))
         {
             param.kind = kind;
+            if let ParamKind::Number { to, .. } = &mut param.kind
+                && param.fixed
+            {
+                *to = None;
+            }
         }
     }
 }
@@ -472,10 +577,19 @@ fn parse_change(source: &str, params: &[Param]) -> Result<Option<Change>, Compil
     Ok(change)
 }
 
-/// Reads the `// @param`, `// @color` and `// @toggle` lines of a shader, and its `// @offset`
-/// and `// @speed` lines.
+/// Reads the `// @param`, `// @color` and `// @toggle` lines of a shader, and its `// @fit`,
+/// `// @offset` and `// @speed` lines.
 pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
     let mut params: Vec<Param> = Vec::new();
+    // The names on the `// @change` line, which may come after the parameters it names.
+    let changes = source
+        .lines()
+        .filter_map(|line| {
+            let comment = line.trim_start().strip_prefix("//")?;
+            comment.trim_start().strip_prefix("@change")
+        })
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>();
     let mut offset = 0;
     for (index, line) in source.split_inclusive('\n').enumerate() {
         let line_start = offset;
@@ -483,7 +597,7 @@ pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
         let Some(comment) = line.trim_start().strip_prefix("//").map(str::trim_start) else {
             continue;
         };
-        let Some((tag, declaration)) = ["@param", "@color", "@toggle", OFFSET, SPEED]
+        let Some((tag, declaration)) = ["@param", "@color", "@toggle", OFFSET, SPEED, FIT]
             .into_iter()
             .find_map(|tag| Some((tag, comment.strip_prefix(tag)?)))
         else {
@@ -494,7 +608,7 @@ pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
                 "error: {message}\n\n    {}\n\nParameters are declared as:\n\n    \
                  // @param name default min max\n    // @color name #rrggbb\n    \
                  // @toggle name on\n    // @offset default min max\n    \
-                 // @speed default min max",
+                 // @speed default min max\n    // @fit fill",
                 line.trim()
             ),
             line: Some(index as u32 + 1),
@@ -502,28 +616,32 @@ pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
         };
 
         let tokens = declaration.split_whitespace().collect::<Vec<_>>();
-        // What sets the timing of a second video goes by its tag.
-        let timing = [OFFSET, SPEED].contains(&tag);
-        let tokens = match timing {
+        // What sets how a second picture is shown goes by its tag.
+        let for_second = [OFFSET, SPEED, FIT].contains(&tag);
+        let tokens = match for_second {
             true => [&[tag], tokens.as_slice()].concat(),
             false => tokens,
         };
         let (name, value, kind) = match (tag, tokens.as_slice()) {
             ("@param" | OFFSET | SPEED, &[name, value, min, max]) => {
-                let (Ok(default), Ok(min), Ok(max)) =
-                    (value.parse::<f32>(), min.parse::<f32>(), max.parse::<f32>())
+                let (Some((default, to)), Ok(min), Ok(max)) =
+                    (parse_number(value), min.parse::<f32>(), max.parse::<f32>())
                 else {
                     return Err(error("the default, minimum and maximum must be numbers"));
                 };
-                if !(min < max) || !default.is_finite() {
+                if !(min < max) {
                     return Err(error("the minimum must be less than the maximum"));
                 }
-                let value_clamped = default.clamp(min, max);
+                let fixed = for_second || changes.contains(&name);
+                if fixed && to.is_some() {
+                    return Err(error("what says when something happens cannot move"));
+                }
                 (
                     name,
                     value,
                     ParamKind::Number {
-                        value: value_clamped,
+                        value: default.clamp(min, max),
+                        to: to.map(|to| to.clamp(min, max)),
                         min,
                         max,
                     },
@@ -534,6 +652,10 @@ pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
                 "off" => (name, value, ParamKind::Toggle(false)),
                 _ => return Err(error("a toggle is either on or off")),
             },
+            (FIT, &[name, value]) => match Fit::parse(value) {
+                Some(fit) => (name, value, ParamKind::Fit(fit)),
+                None => return Err(error("a picture is laid over by fill, fit or stretch")),
+            },
             ("@color", &[name, value]) => {
                 let Some(color) = parse_hex(value) else {
                     return Err(error("a color is written as #rrggbb"));
@@ -542,13 +664,14 @@ pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
             }
             ("@param", _) => return Err(error("a parameter needs a name and three numbers")),
             (OFFSET | SPEED, _) => return Err(error("this needs three numbers")),
+            (FIT, _) => return Err(error("this needs one word")),
             ("@color", _) => return Err(error("a color needs a name and a value")),
             _ => return Err(error("a toggle needs a name and on or off")),
         };
 
         let is_identifier = name.starts_with(|c: char| c.is_ascii_alphabetic())
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !is_identifier && !timing {
+        if !is_identifier && !for_second {
             return Err(error("a parameter's name must be an identifier"));
         }
         if params.iter().any(|param| param.name == name) {
@@ -563,9 +686,19 @@ pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
             name: name.to_string(),
             kind,
             value_range: value_start..value_start + value.len(),
+            fixed: for_second || changes.contains(&name),
         });
     }
     Ok(params)
+}
+
+/// Reads a number, or two with an arrow between them for one that moves.
+fn parse_number(text: &str) -> Option<(f32, Option<f32>)> {
+    let number = |text: &str| text.parse::<f32>().ok().filter(|value| value.is_finite());
+    match text.split_once("->") {
+        Some((value, to)) => Some((number(value.trim())?, Some(number(to.trim())?))),
+        None => Some((number(text)?, None)),
+    }
 }
 
 fn parse_hex(text: &str) -> Option<[u8; 3]> {
@@ -681,6 +814,7 @@ mod tests {
             params[0].kind,
             ParamKind::Number {
                 value: 0.25,
+                to: None,
                 min: 0.0,
                 max: 1.0
             }
@@ -707,6 +841,7 @@ mod tests {
     fn values_are_read_from_text_by_kind() {
         let number = ParamKind::Number {
             value: 0.0,
+            to: None,
             min: 0.0,
             max: 1.0,
         };
@@ -727,7 +862,15 @@ mod tests {
 
     #[test]
     fn numbers_are_written_to_the_step() {
-        let text = |value, min, max| ParamKind::Number { value, min, max }.text();
+        let text = |value, min, max| {
+            ParamKind::Number {
+                value,
+                to: None,
+                min,
+                max,
+            }
+            .text()
+        };
         assert_eq!(text(0.25, 0.0, 1.0), "0.25");
         assert_eq!(text(0.0123, 0.0, 0.05), "0.0123");
         assert_eq!(text(9.0, 1.0, 64.0), "9");
@@ -839,7 +982,7 @@ mod tests {
         assert_eq!(number(&params, SPEED), Some(4.0));
         assert_eq!(&source[params[0].value_range.clone()], "2");
         // What the shader reads is where it would be without them.
-        assert_eq!(pack_params(&params)[..4], 0.5f32.to_ne_bytes());
+        assert_eq!(pack_params(&params, 0.0)[..4], 0.5f32.to_ne_bytes());
         assert_eq!(compile("// @offset 1\n").err().unwrap().line, Some(1));
     }
 
@@ -864,5 +1007,53 @@ mod tests {
         ] {
             assert_eq!(compile(&source(wrong)).err().unwrap().line, Some(4));
         }
+    }
+
+    #[test]
+    fn a_number_that_moves_is_written_with_an_arrow() {
+        let source = "// @param level 0.2->1.5 0 1\n// @param moment 0.5 0 1\n\
+                      // @param seconds 1 0 5\n// @change moment seconds\n";
+        let mut params = parse_params(source).unwrap();
+        // Both ends are kept within the slider's.
+        assert_eq!(params[0].kind.text(), "0.2->1");
+        assert_eq!(&source[params[0].value_range.clone()], "0.2->1.5");
+        assert!(params[0].kind.moves() && !params[1].kind.moves());
+        let level = |along: f32| {
+            let bytes = pack_params(&params, along);
+            f32::from_ne_bytes(bytes[..4].try_into().unwrap())
+        };
+        assert_eq!([level(0.0), level(0.5), level(1.0)], [0.2, 0.6, 1.0]);
+
+        let set = |params: &mut Vec<Param>, name: &str, text: &str| {
+            set_values(params, &[(name.to_string(), text.to_string())]);
+        };
+        set(&mut params, "level", "0.7->0.1");
+        assert_eq!(params[0].kind.text(), "0.7->0.1");
+        set(&mut params, "level", "0.3");
+        assert_eq!(params[0].kind.text(), "0.3");
+        set(&mut params, "level", "0.4->");
+        assert_eq!(params[0].kind.text(), "0.3");
+        // When a change happens cannot depend on how far the video is.
+        set(&mut params, "moment", "0.1->0.9");
+        assert_eq!(params[1].kind.text(), "0.1");
+        for (wrong, line) in [
+            (source.replace("moment 0.5", "moment 0->1"), 2),
+            ("// @speed 1->2 0 4".to_string(), 1),
+            ("// @param a 1-> 0 1".to_string(), 1),
+        ] {
+            assert_eq!(parse_params(&wrong).unwrap_err().line, Some(line));
+        }
+        let negative = parse_params("// @param x -0.5->-1 -1 1").unwrap();
+        assert_eq!(negative[0].kind.text(), "-0.5->-1");
+    }
+
+    #[test]
+    fn a_fit_is_one_of_three_words() {
+        let mut params = parse_params("// @fit fit").unwrap();
+        assert_eq!(fit(&params), Fit::Fit);
+        set_values(&mut params, &[("@fit".to_string(), "stretch".to_string())]);
+        assert_eq!(fit(&params), Fit::Stretch);
+        assert_eq!(fit(&[]), Fit::Stretch);
+        assert!(parse_params("// @fit cover").is_err());
     }
 }

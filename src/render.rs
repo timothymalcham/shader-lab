@@ -344,6 +344,7 @@ struct Uniforms {
     position: f32,
     length: f32,
     change: f32,
+    texture_fit: [f32; 2],
 }
 
 /// How loud the sound of the video is, once a shader has asked.
@@ -445,6 +446,18 @@ struct Pass {
     error: Option<CompileError>,
     uniform_buffer: wgpu::Buffer,
     params_buffer: wgpu::Buffer,
+}
+
+impl Pass {
+    /// Whether a parameter goes from one value to another over the video.
+    fn moves(&self) -> bool {
+        self.set.iter().any(|param| param.kind.moves())
+    }
+
+    /// Whether what is drawn depends on where in the video it is.
+    fn is_placed(&self) -> bool {
+        self.positioned || self.moves()
+    }
 }
 
 /// What the chain draws through for an output of one size.
@@ -1012,7 +1025,7 @@ impl State {
                 .iter()
                 .any(|pass| {
                     // Over a video, the place in it changes only when the frame does.
-                    let moves = pass.animated || pass.positioned && self.playback.is_none();
+                    let moves = pass.animated || pass.is_placed() && self.playback.is_none();
                     moves && pass.pipeline.is_some()
                 })
     }
@@ -1131,7 +1144,7 @@ impl State {
             && self
                 .passes
                 .iter()
-                .any(|pass| pass.positioned && pass.pipeline.is_some());
+                .any(|pass| pass.is_placed() && pass.pipeline.is_some());
         self.place = place;
         for (pass, texture, moving) in self.moving() {
             let mut moving = moving.borrow_mut();
@@ -1616,7 +1629,7 @@ impl State {
                             self.queue.write_buffer(
                                 &pass.params_buffer,
                                 0,
-                                &shader::pack_params(&params),
+                                &shader::pack_params(&params, 0.0),
                             );
                             pass.set.clone_from(&params);
                             Ok(params)
@@ -1661,7 +1674,7 @@ impl State {
                 if let Some(Some(place)) = self.places.get(pass)
                     && let Some(pass) = self.passes.get_mut(*place)
                 {
-                    let bytes = shader::pack_params(&params);
+                    let bytes = shader::pack_params(&params, 0.0);
                     self.queue.write_buffer(&pass.params_buffer, 0, &bytes);
                     pass.set = params;
                 }
@@ -2093,6 +2106,14 @@ impl State {
         };
 
         for (index, pass) in self.passes.iter().take(count).enumerate() {
+            if pass.moves() {
+                let along = (self.place[0] / self.place[1].max(0.001)) as f32;
+                self.queue.write_buffer(
+                    &pass.params_buffer,
+                    0,
+                    &shader::pack_params(&pass.set, along.clamp(0.0, 1.0)),
+                );
+            }
             self.queue.write_buffer(
                 &pass.uniform_buffer,
                 0,
@@ -2111,6 +2132,15 @@ impl State {
                     position: self.place[0] as f32,
                     length: self.place[1] as f32,
                     change: self.change(pass),
+                    texture_fit: pass.second.as_ref().map_or([1.0; 2], |second| {
+                        shader::fit(&pass.set).spread(
+                            size,
+                            [
+                                second.texture.width() as f32,
+                                second.texture.height() as f32,
+                            ],
+                        )
+                    }),
                     mouse: self.mouse,
                     texture_size: pass.second.as_ref().map_or([1.0; 2], |second| {
                         [
@@ -2767,7 +2797,7 @@ impl State {
         self.queue.write_buffer(
             &self.timeline_params_buffer,
             0,
-            &shader::pack_params(&params),
+            &shader::pack_params(&params, 0.0),
         );
         self.queue.write_buffer(
             &self.timeline_uniform_buffer,
@@ -2783,6 +2813,7 @@ impl State {
                 position: 0.0,
                 length: 0.0,
                 change: 0.0,
+                texture_fit: [1.0; 2],
                 mouse: [0.5; 2],
                 texture_size: [1.0; 2],
             }),
@@ -2876,6 +2907,7 @@ impl State {
                 position: 0.0,
                 length: 0.0,
                 change: 0.0,
+                texture_fit: [1.0; 2],
                 mouse: [(left - x) / width, (top - y) / height],
                 texture_size: [(right - left) / width, (bottom - top) / height],
             }),

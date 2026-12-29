@@ -2,6 +2,7 @@
 // the second goes from dark to bright, and is left alone where that is even. Any picture or
 // video in assets/ can be the second: change the name on the texture line.
 // @texture mandelbrot.mp4
+// @fit fill
 // @offset 0 -10 10
 // @speed 1 0 4
 // @param strength 0.25 -1 1

@@ -1,6 +1,7 @@
 // Shows the asset only where a second picture is bright, and a plain color elsewhere. Any
 // picture or video in assets/ can be the second: change the name on the texture line.
 // @texture mandelbrot.mp4
+// @fit fill
 // @offset 0 -10 10
 // @speed 1 0 4
 // @param threshold 0.5 0 1

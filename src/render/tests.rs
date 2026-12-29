@@ -1641,3 +1641,197 @@ fn a_second_video_starts_with_the_change() {
     std::fs::remove_file(&file).ok();
     std::fs::remove_file(&second).ok();
 }
+
+/// Every shader that changes over to a second picture starts on the asset alone and ends on
+/// the second alone, so that nothing jumps at either end.
+#[test]
+fn changes_go_from_the_asset_to_the_second_picture() {
+    let (mut state, _events) = headless();
+    state.handle(Command::Asset(Some(
+        root().join("tests/fixtures/picture.png"),
+    )));
+    let (width, height) = (state.texture.width(), state.texture.height());
+    let mut draw = |source: &str, position: f64| {
+        state.handle(Command::Chain {
+            passes: vec![PassSource {
+                source: source.to_string(),
+                // Whatever was last picked in the app.
+                values: vec![("@fit".to_string(), "fill".to_string())],
+                off: false,
+            }],
+            id: 0,
+            restart: true,
+        });
+        assert!(state.passes[0].error.is_none());
+        let target = state.create_export_target(width, height);
+        let mut targets = state.create_targets(width, height);
+        state.place = [position, LENGTH];
+        state.render_to(&target, &mut targets, 0.0, 0.0, 0).unwrap()
+    };
+    let asset = draw(shader::PASSTHROUGH, 0.0);
+    let second = draw(
+        "// @texture test-pattern.png\n// @fit fill\n\
+         fn shade(uv: vec2f) -> vec4f { return tex(uv); }",
+        0.0,
+    );
+    let off = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(a, b)| a.abs_diff(**b) > 3).count();
+    let mut checked = 0;
+    let shaders = crate::library::Library::open(&root());
+    for path in &shaders.shaders {
+        let source = std::fs::read_to_string(path).unwrap();
+        if shader::compile(&source).unwrap().change.is_none() {
+            continue;
+        }
+        let texture = shader::parse_texture(&source).unwrap().unwrap();
+        let mut source = source.clone();
+        source.replace_range(texture.name_range, "test-pattern.png");
+        let name = shaders.shader_name(path);
+        assert_eq!(off(&draw(&source, 0.0), &asset), 0, "{name} at its start");
+        assert_eq!(off(&draw(&source, LENGTH), &second), 0, "{name} at its end");
+        checked += 1;
+    }
+    assert!(checked >= 5);
+}
+
+/// A second picture of another shape covers the frame, is held within it, or is pulled into
+/// its shape.
+#[test]
+fn a_second_picture_is_fitted_to_the_frame() {
+    // Gray with the place in the picture, or blue where there is a bar.
+    const SOURCE: &str = "// @texture SECOND
+// @fit fill
+fn shade(uv: vec2f) -> vec4f {
+    return vec4f(tex(uv).rg, select(1.0, 0.0, tex_inside(uv)), 1.0);
+}";
+    let second = scratch("fitted.png");
+    // Twice as wide as it is high. Red grows to the right and green down.
+    image::RgbImage::from_fn(200, 100, |x, y| image::Rgb([x as u8, y as u8, 0]))
+        .save(&second)
+        .unwrap();
+    let (mut state, _events) = headless();
+    let mut drawn = |fit: &str, size: (u32, u32), at: (u32, u32)| {
+        state.handle(Command::Chain {
+            passes: vec![PassSource {
+                source: SOURCE.replace("SECOND", &second.display().to_string()),
+                values: vec![("@fit".to_string(), fit.to_string())],
+                off: false,
+            }],
+            id: 0,
+            restart: true,
+        });
+        assert!(state.passes[0].error.is_none());
+        let target = state.create_export_target(size.0, size.1);
+        let mut targets = state.create_targets(size.0, size.1);
+        let pixels = state.render_to(&target, &mut targets, 0.0, 0.0, 0).unwrap();
+        let pixel = &pixels[((at.1 * size.0 + at.0) * 4) as usize..][..4];
+        match state.config.format {
+            wgpu::TextureFormat::Bgra8Unorm => [pixel[2], pixel[1], pixel[0]],
+            _ => [pixel[0], pixel[1], pixel[2]],
+        }
+    };
+    let near = |drawn: [u8; 3], wanted: [u8; 3]| {
+        let close = drawn.iter().zip(wanted).all(|(a, b)| a.abs_diff(b) <= 2);
+        assert!(close, "{drawn:?}, not {wanted:?}");
+    };
+    // Over a square, the middle half of it is seen, or all of it between bars.
+    near(drawn("fill", (100, 100), (0, 0)), [50, 0, 0]);
+    near(drawn("fill", (100, 100), (99, 99)), [149, 99, 0]);
+    near(drawn("fit", (100, 100), (0, 0)), [0, 0, 255]);
+    near(drawn("fit", (100, 100), (0, 26)), [0, 2, 0]);
+    near(drawn("fit", (100, 100), (99, 74)), [199, 98, 0]);
+    near(drawn("fit", (100, 100), (99, 76)), [0, 0, 255]);
+    near(drawn("stretch", (100, 100), (0, 0)), [0, 0, 0]);
+    near(drawn("stretch", (100, 100), (99, 99)), [199, 99, 0]);
+    // Over a frame that is wider still, the other way around.
+    near(drawn("fill", (400, 100), (0, 0)), [0, 25, 0]);
+    near(drawn("fit", (400, 100), (50, 50)), [0, 0, 255]);
+    near(drawn("fit", (400, 100), (200, 50)), [100, 50, 0]);
+    // One of the frame's own shape is seen whole however it is laid.
+    for fit in ["fill", "fit", "stretch"] {
+        near(drawn(fit, (200, 100), (199, 99)), [199, 99, 0]);
+    }
+    std::fs::remove_file(&second).ok();
+}
+
+/// A number can go from one value to another over the part of the video that is kept, the same
+/// in the preview as in the file. The preview is drawn no more often for it than it has to be.
+#[test]
+fn a_number_moves_over_the_video() {
+    let (mut state, _events) = headless();
+    let show = |state: &mut State, level: &str| {
+        state.handle(Command::Chain {
+            passes: vec![PassSource {
+                source: "// @param level 0.5 0 1
+fn shade(uv: vec2f) -> vec4f { return vec4f(vec3f(params.level), 1.0); }"
+                    .to_string(),
+                values: vec![("level".to_string(), level.to_string())],
+                off: false,
+            }],
+            id: 0,
+            restart: true,
+        });
+    };
+    let shown = |state: &mut State| {
+        state.follow(state.place_in_time());
+        let target = state.create_export_target(8, 8);
+        let mut targets = state.create_targets(8, 8);
+        let pixels = state.render_to(&target, &mut targets, 0.0, 0.0, 0).unwrap();
+        (f32::from(pixels[0]) / 2.55).round()
+    };
+    // Four seconds, at 30 frames a second.
+    state.handle(Command::Asset(Some(root().join("tests/fixtures/tone.mp4"))));
+    show(&mut state, "0.2->1");
+    for (time, level) in [(0.0, 20.0), (2.0, 60.0), (3.0, 80.0), (1.0, 40.0)] {
+        state.handle(Command::Seek(time));
+        state.seek();
+        assert_eq!(shown(&mut state), level, "at {time}");
+    }
+    assert!(!state.animates(), "it moves only with the frame");
+
+    // It goes by the part that is kept, and a slider takes hold at once.
+    state.dirty = false;
+    state.handle(Command::Trim(Trim::Set((Some(0.0), Some(2.0)))));
+    state.follow(state.place_in_time());
+    assert!(state.dirty);
+    assert_eq!(shown(&mut state), 60.0);
+    let mut params = state.passes[0].set.clone();
+    shader::set_values(&mut params, &[("level".into(), "1->0".into())]);
+    state.handle(Command::Params { pass: 0, params });
+    assert_eq!(shown(&mut state), 50.0);
+    // Standing still again, it is where it starts.
+    let mut params = state.passes[0].set.clone();
+    shader::set_values(&mut params, &[("level".into(), "0.3".into())]);
+    state.handle(Command::Params { pass: 0, params });
+    assert_eq!(shown(&mut state), 30.0);
+
+    let file = scratch("moving.mp4");
+    std::fs::remove_file(&file).ok();
+    show(&mut state, "0->1");
+    state.export_video(&file, 5.0, None).unwrap().unwrap();
+    let mut video = Video::open(&file).unwrap();
+    let grays = std::iter::from_fn(|| video.next_frame())
+        .map(|frame| {
+            frame
+                .with_bytes(|bytes, stride| bytes[(24 * stride + 32 * 4) as usize])
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(grays.len(), 61);
+    for (index, gray) in grays.iter().enumerate() {
+        let wanted = index as f32 / 60.0 * 255.0;
+        assert!((f32::from(*gray) - wanted).abs() < 6.0, "{index}: {gray}");
+    }
+
+    // Over a picture it moves by itself, and one that stands still is not drawn again.
+    state.handle(Command::Asset(None));
+    state.handle(Command::StillSeconds(2));
+    show(&mut state, "0->1");
+    assert!(state.animates());
+    state.time = 3.0;
+    assert_eq!(shown(&mut state), 50.0);
+    for still in ["0.5", "0.5->0.5"] {
+        show(&mut state, still);
+        assert!(!state.animates(), "{still}");
+    }
+    std::fs::remove_file(&file).ok();
+}

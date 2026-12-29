@@ -1,0 +1,10 @@
+[push]
+@texture = test-pattern.png
+@fit = fill
+@offset = 0
+@speed = 1
+moment = 0.2
+seconds = 1
+smear = 1
+vertical = off
+reverse = on

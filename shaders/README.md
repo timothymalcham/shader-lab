@@ -34,6 +34,17 @@ without recompiling, and letting go writes the new value into the comment as the
 the file always holds what is on screen. For a whole number, wrap it:
 `i32(round(params.radius))`.
 
+Any such number can move over the video. The **→** beside its slider gives it a second slider,
+for where it has got to by the end, and the comment then holds both values:
+
+```wgsl
+// @param strength 0->0.05 0 0.1
+```
+
+It goes evenly from the one to the other over the part between In and Out, or over the length
+of the video an export makes of an image. The shader needs nothing for it: `params.strength`
+is the value at the frame being drawn. Presets and looks hold both values too.
+
 A color is declared with `@color` and a hex value, and shows as a color picker:
 
 ```wgsl
@@ -156,16 +167,18 @@ fn shade(uv: vec2f) -> vec4f {
 }
 ```
 
-- `tex(uv)` stretches the picture over the whole of `uv`. To repeat it at its own size
-  instead, read it with `tex_px` and wrap the coordinates with `%` (see `grain`).
+- `tex(uv)` stretches the picture over the whole of `uv`, unless a `// @fit` line says
+  otherwise, see below. To repeat it at its own size instead, read it with `tex_px` and wrap
+  the coordinates with `%` (see `grain`).
 - `assets/textures/` holds pictures made for this: `noise.png`, 256 pixels square with
   different noise in each channel, and `teal-orange.png`, a color lookup table (see `lut`
   for how a table is read and how to make another).
 - Any image or video in `assets/` can be named. The app shows a menu of them above the
   sliders, and picking one writes its name into the line, or into the look when the pass is
   of one. `blend`
-  lays it over the asset, `transition` goes from one to the other, `displace` bends the
-  asset by it, and `mask` shows the asset where it is bright.
+  lays it over the asset, `displace` bends the asset by it, and `mask` shows the asset where
+  it is bright. `transition`, `push`, `zoom-through`, `glitch-cut` and `luma-wipe` go from
+  one to the other.
 - A video plays in step with the asset. Three seconds into the asset's video it is three
   seconds into the second one, however the preview got there and whatever part is kept or
   exported. A second video that is shorter starts over at its end, and both start over
@@ -174,6 +187,24 @@ fn shade(uv: vec2f) -> vec4f {
 - The file is read when the shader is compiled. After changing it, edit the shader, or
   select another and come back.
 - A line that names no picture is an error on that line. A shader has at most one.
+
+### A second picture of another shape
+
+One more line says how the picture is laid over a frame of another shape, and gives the app
+buttons for it:
+
+```wgsl
+// @texture clip.mp4
+// @fit fill
+```
+
+- `fill` covers the frame and cuts off what sticks out, `fit` shows all of the picture
+  between bars, and `stretch` pulls it into the frame's shape, which is also what happens
+  without the line.
+- `tex` does this by itself, and returns black on the bars. `tex_inside(uv)` tells whether
+  `uv` is on the picture (see `blend`, which leaves the asset alone beside it).
+- `tex_px` and `u.tex_size` are always of the picture as it is.
+- Leave the line out for a picture that is data, such as a lookup table.
 
 ### When a second video plays
 
@@ -214,6 +245,9 @@ fn shade(uv: vec2f) -> vec4f {
   the part between In and Out.
 - A second video starts when the change does, so that it is cut to from its beginning.
   `@offset` then counts from there: at -2, the first 2 seconds of it are skipped.
+- Return the asset at 0 and the second picture at 1, so that nothing jumps at either end.
+  `cargo test` checks this for every shader with the line.
+- The two parameters say when things happen, so they cannot move over the video themselves.
 
 ## The place in the video
 
@@ -250,6 +284,7 @@ every shader. Don't declare bindings, uniforms, or `@vertex` / `@fragment` entry
 | `src_px(px: vec2i) -> vec4f` | The asset's texel at integer pixel coordinates, unfiltered. |
 | `prev(uv: vec2f) -> vec4f` | What this shader drew at `uv` in the frame before, see Feedback. |
 | `tex(uv: vec2f) -> vec4f` | The shader's second picture at `uv`, bilinear, clamped at the edges, see A second picture. |
+| `tex_inside(uv: vec2f) -> bool` | Whether `uv` is on the second picture and not on a bar beside it. |
 | `tex_px(px: vec2i) -> vec4f` | The second picture's texel at integer pixel coordinates, unfiltered. |
 | `u.resolution: vec2f` | Size in pixels of the picture being drawn, which is the asset's size, in the preview as in an export. |
 | `u.asset_size: vec2f` | Size in pixels of what `src` reads: the image or video frame, or in a chain the picture from the shader before. |
@@ -261,6 +296,7 @@ every shader. Don't declare bindings, uniforms, or `@vertex` / `@fragment` entry
 | `u.frame: u32` | Frames drawn since the shader was selected. |
 | `u.mouse: vec2f` | Where the pointer is over the picture in the preview, in the coordinates of `uv`. It stays where the pointer left, and starts at the middle. |
 | `u.tex_size: vec2f` | Size in pixels of the second picture, or 1 by 1 without one. |
+| `u.tex_fit: vec2f` | How much of the second picture `tex` spreads over the frame, across and down. 1 is all of it. |
 | `u.mouse_down: f32` | 1 while the mouse button is held down over the preview, otherwise 0. |
 | `u.level: f32` | How loud the video's sound is at the frame being drawn: 0 for silence, 1 for the loudest the video gets. 0 for an asset without sound. |
 | `params.<name>` | An `f32` declared with `// @param` or `// @toggle`, or a `vec3f` declared with `// @color`, see above. |

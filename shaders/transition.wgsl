@@ -3,6 +3,7 @@
 // with a trim. Any picture or video in assets/ can be the second, and a video starts when the
 // change does.
 // @texture test-pattern.png
+// @fit fill
 // @offset 0 -10 10
 // @speed 1 0 4
 // @param moment 0.5 0 1

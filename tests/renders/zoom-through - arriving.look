@@ -1,0 +1,11 @@
+[zoom-through]
+@texture = test-pattern.png
+@fit = fill
+@offset = 0
+@speed = 1
+moment = 0.1
+seconds = 1
+zoom = 4
+smear = 0.5
+x = 0.5
+y = 0.5
