@@ -1,0 +1,54 @@
+"tests/renders/transition - not yet.look"
+  s_490e4a64191cd7::t_e7f216b4b539f5 1-7
+src/render.rs
+  s_490e4a64191cd7::t_e1260d6115dcdf 63-64,344-345,431-434,543-547,844-845,1007-1011,1080-1086,1091-1100,1102-1108,1576-1578,1635,1679-1687,1708,1714,1716-1726,1728,2070-2071,2169,2742-2743,2835-2836,2953-2954
+  s_490e4a64191cd7::t_e7f216b4b539f5 1087-1090
+README.md
+  s_490e4a64191cd7::t_e7f216b4b539f5 76
+src/lab.rs
+  s_490e4a64191cd7::t_e1260d6115dcdf 105-109,857,899-929,962,1035,1080,1082,1087
+  s_490e4a64191cd7::t_e7f216b4b539f5 16,26,1314-1345,1347-1355,1358,1361-1363,1366-1373,1772-1773,2276,2442,2457-2459,2469
+  s_490e4a64191cd7::t_98098c07e11ac4 1356-1357,1359-1360,1364-1365
+  s_490e4a64191cd7::t_d5eb89803f4307 1346
+tests/renders/lut.look
+  s_490e4a64191cd7::t_e7f216b4b539f5 2
+tests/renders/grain.look
+  s_490e4a64191cd7::t_e7f216b4b539f5 2
+tests/renders/blend.look
+  s_490e4a64191cd7::t_e7f216b4b539f5 2
+shaders/README.md
+  s_490e4a64191cd7::t_fb25a9e2a755e6 119-121
+  s_490e4a64191cd7::t_e7f216b4b539f5 122,164-166,177-199,216-217
+tests/renders/mask.look
+  s_490e4a64191cd7::t_e7f216b4b539f5 2
+shaders/transition.wgsl
+  s_490e4a64191cd7::t_e7f216b4b539f5 1-3,5,41-43,47-51
+src/prelude.wgsl
+  s_490e4a64191cd7::t_4db958b93cdd98 24-28
+tests/renders/displace.look
+  s_490e4a64191cd7::t_e7f216b4b539f5 2
+src/render/tests.rs
+  s_490e4a64191cd7::t_e7f216b4b539f5 26-27,99,181-184,1345-1480
+tests/renders/transition.look
+  s_490e4a64191cd7::t_e7f216b4b539f5 2-4
+src/shader.rs
+  s_490e4a64191cd7::t_4db958b93cdd98 222-245,259-260,271-272,332-333,371-372,375
+"tests/renders/transition - dissolve.look"
+  s_490e4a64191cd7::t_e7f216b4b539f5 2-4
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "710aaf05ae81030e7b2c67826774205f0ce8b3e2",
+  "prompts": {},
+  "sessions": {
+    "s_490e4a64191cd7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8800f54f-5cd4-47f7-9b87-5fb7f45a4559",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
