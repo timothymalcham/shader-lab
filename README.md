@@ -74,7 +74,8 @@ agent, shows up in the app at once.
   `// @texture` line: a lookup table (`lut`), noise (`grain`), or another asset (`blend`,
   `transition`, `displace`, `mask`).
   A menu above the shader's sliders picks which. It can be a video, which plays in step with the asset's own through pausing, stepping,
-  scrubbing, trims and exports.
+  scrubbing, trims and exports, or starts later and plays at a speed of its own. In a
+  transition it starts when the change does.
 - **A video's sound plays with it** in the preview, and stays in step through pausing,
   going to another frame, loops and trims. It is silent while the video is paused or
   stepped through. **Sound** (⇧⌘M) switches it off, which the app remembers.

@@ -26,6 +26,8 @@ struct Uniforms {
     position: f32,
     // How many seconds that part is long.
     length: f32,
+    // How far the change named by the shader's `// @change` line is: 0 before it, 1 after it.
+    change: f32,
 }
 
 // Binding 3 is `params`, generated from the shader's `// @param`, `// @color` and `// @toggle` lines.

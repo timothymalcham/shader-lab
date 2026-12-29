@@ -1,5 +1,7 @@
 [transition]
 @texture = test-pattern.png
+@offset = 0
+@speed = 1
 moment = 0
 seconds = 2
 angle = 20

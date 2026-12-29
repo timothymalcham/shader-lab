@@ -96,7 +96,8 @@ pub struct Param {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ParamKind {
-    /// `// @param name default min max`: an `f32` set with a slider.
+    /// `// @param name default min max`: an `f32` set with a slider. Also what `// @offset`
+    /// and `// @speed` declare, which are for the app and not in `params`.
     Number { value: f32, min: f32, max: f32 },
     /// `// @color name #rrggbb`: a `vec3f` set with a color picker.
     Color([u8; 3]),
@@ -174,16 +175,38 @@ impl ParamKind {
     }
 }
 
-/// The byte offset of each parameter in the uniform, by WGSL's layout rules.
-fn param_offsets(params: &[Param]) -> Vec<usize> {
+/// How many seconds after the asset, or after the shader's change, a second video starts.
+pub const OFFSET: &str = "@offset";
+/// How fast a second video plays.
+pub const SPEED: &str = "@speed";
+
+impl Param {
+    /// Whether this sets how a second video is played, which is the app's to do: the shader
+    /// is not told. Such a parameter goes by its tag, which no other can be named.
+    pub fn is_timing(&self) -> bool {
+        self.name.starts_with('@')
+    }
+}
+
+/// The value of the number of a name.
+pub fn number(params: &[Param], name: &str) -> Option<f32> {
+    params.iter().find_map(|param| match param.kind {
+        ParamKind::Number { value, .. } if param.name == name => Some(value),
+        _ => None,
+    })
+}
+
+/// The parameters that are in the uniform, each with its byte offset by WGSL's layout rules.
+fn packed(params: &[Param]) -> Vec<(&Param, usize)> {
     let mut end = 0usize;
     params
         .iter()
+        .filter(|param| !param.is_timing())
         .map(|param| {
             let (alignment, size) = param.kind.layout();
             let offset = end.next_multiple_of(alignment);
             end = offset + size;
-            offset
+            (param, offset)
         })
         .collect()
 }
@@ -191,7 +214,7 @@ fn param_offsets(params: &[Param]) -> Vec<usize> {
 /// The contents of the uniform that holds `params`.
 pub fn pack_params(params: &[Param]) -> [u8; PARAMS_SIZE] {
     let mut bytes = [0; PARAMS_SIZE];
-    for (param, offset) in params.iter().zip(param_offsets(params)) {
+    for (param, offset) in packed(params) {
         let values = match param.kind {
             ParamKind::Number { value, .. } => vec![value],
             ParamKind::Toggle(on) => vec![f32::from(u8::from(on))],
@@ -258,8 +281,30 @@ pub struct Compiled {
     pub listens: bool,
     /// Whether the shader reads where in the video the frame it draws is.
     pub positioned: bool,
+    /// The parameters that say when the shader's change starts and how long it takes.
+    pub change: Option<Change>,
     /// The second picture the shader reads, with `tex`.
     pub texture: Option<TextureName>,
+}
+
+/// A shader's `// @change` line: the shader goes over from one thing to another once in the
+/// asset, when these two of its parameters say.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    /// The number from 0, for a change that starts with the asset, to 1, for one that is over
+    /// when the asset is.
+    pub moment: String,
+    /// The number of seconds it takes.
+    pub seconds: String,
+}
+
+impl Change {
+    /// How many seconds into an asset of a length the change starts, and how long it takes.
+    pub fn times(&self, params: &[Param], length: f64) -> (f64, f64) {
+        let value = |name| f64::from(number(params, name).unwrap_or_default());
+        let seconds = value(&self.seconds).max(0.0);
+        (value(&self.moment) * (length - seconds).max(0.0), seconds)
+    }
 }
 
 /// A shader's `// @texture` line: a picture in `assets/` for the shader to read beside the
@@ -288,6 +333,7 @@ pub struct CompileError {
 pub fn compile(source: &str) -> Result<Compiled, CompileError> {
     let params = parse_params(source)?;
     let texture = parse_texture(source)?;
+    let change = parse_change(source, &params)?;
     // The prelude goes after the file so that line numbers in errors are the file's own.
     let full = format!("{source}\n{PRELUDE}\n{}", params_declaration(&params));
     let error = |message: String, location: Option<naga::SourceLocation>| {
@@ -329,8 +375,12 @@ pub fn compile(source: &str) -> Result<Compiled, CompileError> {
         blurs: calls(source, "src_blur"),
         pointed: code_lines(source).any(|line| line.contains("u.mouse")),
         listens: code_lines(source).any(|line| line.contains("u.level")),
-        positioned: code_lines(source)
-            .any(|line| line.contains("u.position") || line.contains("u.length")),
+        positioned: code_lines(source).any(|line| {
+            ["u.position", "u.length", "u.change"]
+                .iter()
+                .any(|name| line.contains(name))
+        }),
+        change,
         texture,
     })
 }
@@ -380,7 +430,50 @@ pub fn parse_texture(source: &str) -> Result<Option<TextureName>, CompileError> 
     Ok(texture)
 }
 
-/// Reads the `// @param`, `// @color` and `// @toggle` lines of a shader.
+/// Reads the `// @change` line of a shader, if it has one.
+fn parse_change(source: &str, params: &[Param]) -> Result<Option<Change>, CompileError> {
+    let mut change = None;
+    let mut offset = 0;
+    for (index, line) in source.split_inclusive('\n').enumerate() {
+        let line_start = offset;
+        offset += line.len();
+        let Some(names) = line
+            .trim_start()
+            .strip_prefix("//")
+            .and_then(|comment| comment.trim_start().strip_prefix("@change"))
+        else {
+            continue;
+        };
+        let error = |message: &str| CompileError {
+            message: format!(
+                "error: {message}\n\nA change is declared as:\n\n    // @change moment seconds\n\n\
+                 with the names of two numbers that the shader declares with // @param."
+            ),
+            line: Some(index as u32 + 1),
+            range: Some(line_start..line_start + line.trim_end().len()),
+        };
+        let &[moment, seconds] = &names.split_whitespace().collect::<Vec<_>>()[..] else {
+            return Err(error("a change needs the names of two parameters"));
+        };
+        if [moment, seconds]
+            .iter()
+            .any(|name| number(params, name).is_none())
+        {
+            return Err(error("a change goes by numbers the shader declares"));
+        }
+        if change.is_some() {
+            return Err(error("a shader makes one change, and this is a second"));
+        }
+        change = Some(Change {
+            moment: moment.to_string(),
+            seconds: seconds.to_string(),
+        });
+    }
+    Ok(change)
+}
+
+/// Reads the `// @param`, `// @color` and `// @toggle` lines of a shader, and its `// @offset`
+/// and `// @speed` lines.
 pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
     let mut params: Vec<Param> = Vec::new();
     let mut offset = 0;
@@ -390,7 +483,7 @@ pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
         let Some(comment) = line.trim_start().strip_prefix("//").map(str::trim_start) else {
             continue;
         };
-        let Some((tag, declaration)) = ["@param", "@color", "@toggle"]
+        let Some((tag, declaration)) = ["@param", "@color", "@toggle", OFFSET, SPEED]
             .into_iter()
             .find_map(|tag| Some((tag, comment.strip_prefix(tag)?)))
         else {
@@ -400,7 +493,8 @@ pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
             message: format!(
                 "error: {message}\n\n    {}\n\nParameters are declared as:\n\n    \
                  // @param name default min max\n    // @color name #rrggbb\n    \
-                 // @toggle name on",
+                 // @toggle name on\n    // @offset default min max\n    \
+                 // @speed default min max",
                 line.trim()
             ),
             line: Some(index as u32 + 1),
@@ -408,8 +502,14 @@ pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
         };
 
         let tokens = declaration.split_whitespace().collect::<Vec<_>>();
+        // What sets the timing of a second video goes by its tag.
+        let timing = [OFFSET, SPEED].contains(&tag);
+        let tokens = match timing {
+            true => [&[tag], tokens.as_slice()].concat(),
+            false => tokens,
+        };
         let (name, value, kind) = match (tag, tokens.as_slice()) {
-            ("@param", &[name, value, min, max]) => {
+            ("@param" | OFFSET | SPEED, &[name, value, min, max]) => {
                 let (Ok(default), Ok(min), Ok(max)) =
                     (value.parse::<f32>(), min.parse::<f32>(), max.parse::<f32>())
                 else {
@@ -441,13 +541,14 @@ pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
                 (name, value, ParamKind::Color(color))
             }
             ("@param", _) => return Err(error("a parameter needs a name and three numbers")),
+            (OFFSET | SPEED, _) => return Err(error("this needs three numbers")),
             ("@color", _) => return Err(error("a color needs a name and a value")),
             _ => return Err(error("a toggle needs a name and on or off")),
         };
 
         let is_identifier = name.starts_with(|c: char| c.is_ascii_alphabetic())
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !is_identifier {
+        if !is_identifier && !timing {
             return Err(error("a parameter's name must be an identifier"));
         }
         if params.iter().any(|param| param.name == name) {
@@ -479,14 +580,15 @@ fn parse_hex(text: &str) -> Option<[u8; 3]> {
 /// The uniform that holds the parameters.
 fn params_declaration(params: &[Param]) -> String {
     let mut declaration = String::from("struct SlParams {\n");
-    for param in params {
+    let packed = packed(params);
+    for (param, _) in &packed {
         declaration.push_str(&format!(
             "    {}: {},\n",
             param.name,
             param.kind.wgsl_type()
         ));
     }
-    if params.is_empty() {
+    if packed.is_empty() {
         // A struct needs a member.
         declaration.push_str("    sl_unused: f32,\n");
     }
@@ -655,7 +757,10 @@ mod tests {
             .iter()
             .map(|member| member.offset as usize)
             .collect::<Vec<_>>();
-        assert_eq!(param_offsets(&compiled.params), expected);
+        let offsets = packed(&compiled.params)
+            .into_iter()
+            .map(|(_, offset)| offset);
+        assert_eq!(offsets.collect::<Vec<_>>(), expected);
         assert!(*span as usize <= PARAMS_SIZE);
     }
 
@@ -721,6 +826,43 @@ mod tests {
                     panic!("{}:\n{}", path.display(), error.message);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn timing_is_set_like_a_parameter_but_kept_from_the_shader() {
+        let source = "// @texture a.mp4\n// @offset 2 -10 10\n// @param amount 0.5 0 1\n\
+                      // @speed 9 0 4\n\
+                      fn shade(uv: vec2f) -> vec4f { return tex(uv) * params.amount; }";
+        let params = compile(source).unwrap().params;
+        assert_eq!(number(&params, OFFSET), Some(2.0));
+        assert_eq!(number(&params, SPEED), Some(4.0));
+        assert_eq!(&source[params[0].value_range.clone()], "2");
+        // What the shader reads is where it would be without them.
+        assert_eq!(pack_params(&params)[..4], 0.5f32.to_ne_bytes());
+        assert_eq!(compile("// @offset 1\n").err().unwrap().line, Some(1));
+    }
+
+    #[test]
+    fn a_change_goes_by_two_of_the_numbers() {
+        let source = |line: &str| {
+            format!(
+                "// @param moment 0.5 0 1\n// @param seconds 1 0 5\n// @toggle soft on\n{line}\n\
+                 fn shade(uv: vec2f) -> vec4f {{ return src(uv) * u.change; }}"
+            )
+        };
+        let compiled = compile(&source("// @change moment seconds")).unwrap();
+        assert!(compiled.positioned && !compiled.animated);
+        let change = compiled.change.unwrap();
+        assert_eq!(change.times(&compiled.params, 5.0), (2.0, 1.0));
+        // One longer than the asset starts with it.
+        assert_eq!(change.times(&compiled.params, 0.5), (0.0, 1.0));
+        for wrong in [
+            "// @change moment",
+            "// @change moment soft",
+            "// @change a b",
+        ] {
+            assert_eq!(compile(&source(wrong)).err().unwrap().line, Some(4));
         }
     }
 }

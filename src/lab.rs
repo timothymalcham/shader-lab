@@ -850,14 +850,13 @@ impl Lab {
             .iter()
             .map(|(param, _)| param.clone())
             .collect::<Vec<_>>();
-        let bytes = shader::pack_params(&params);
         match self.chain.get_mut(self.pass) {
             // A pass of a look keeps the value to itself.
             Some(pass) if pass.values.is_some() => {
                 pass.values = Some(shader::values_of(&params, pass.texture()));
                 self.renderer.send(Command::Params {
                     pass: self.pass,
-                    bytes,
+                    params,
                 });
             }
             // The value is on its way to the shader's file, which other passes follow too.
@@ -865,7 +864,8 @@ impl Lab {
                 for (pass, _) in self.chain.iter().enumerate().filter(|(_, pass)| {
                     pass.values.is_none() && Some(&pass.path) == self.shader.as_ref()
                 }) {
-                    self.renderer.send(Command::Params { pass, bytes });
+                    let params = params.clone();
+                    self.renderer.send(Command::Params { pass, params });
                 }
             }
         }
@@ -1162,7 +1162,9 @@ impl Lab {
 
     /// Whether every parameter has the value the preset gives it.
     fn preset_is_active(&self, preset: &Preset) -> bool {
-        self.params.iter().all(|(param, _)| {
+        // How a second video is timed goes with the video, which presets leave alone too.
+        let mut params = self.params.iter().filter(|(param, _)| !param.is_timing());
+        params.all(|(param, _)| {
             preset
                 .value(&param.name)
                 .and_then(|text| param.kind.with_text(text))
@@ -1218,6 +1220,7 @@ impl Lab {
             values: self
                 .params
                 .iter()
+                .filter(|(param, _)| !param.is_timing())
                 .map(|(param, _)| (param.name.clone(), param.kind.text()))
                 .collect(),
         };
@@ -2274,6 +2277,12 @@ impl Lab {
     fn render_shader_side(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let texture = self.render_texture(cx);
+        // Only a video can be timed.
+        let second_moves = self
+            .chain
+            .get(self.pass)
+            .and_then(ChainPass::texture)
+            .is_some_and(|name| render::is_video(Path::new(&name)));
         let rows = self
             .library
             .shaders
@@ -2443,7 +2452,7 @@ impl Lab {
                         this.child(
                             div()
                                 .id("params")
-                                .max_h(px(220.))
+                                .max_h(px(300.))
                                 .overflow_y_scroll()
                                 .flex_none()
                                 .px_3()
@@ -2467,7 +2476,9 @@ impl Lab {
                                     )
                                 })
                                 .children(texture)
-                                .children(self.params.iter().enumerate().map(
+                                .children(self.params.iter().enumerate().filter(
+                                    |(_, (param, _))| second_moves || !param.is_timing(),
+                                ).map(
                                     |(index, (param, control))| {
                                         div()
                                             .h(px(22.))
@@ -2481,7 +2492,11 @@ impl Lab {
                                                     .flex_none()
                                                     .truncate()
                                                     .text_color(theme.muted_foreground)
-                                                    .child(param.name.clone()),
+                                                    .child(match param.name.as_str() {
+                                                        shader::OFFSET => "starts after".into(),
+                                                        shader::SPEED => "speed".into(),
+                                                        name => SharedString::from(name.to_string()),
+                                                    }),
                                             )
                                             .child(match control {
                                                 Control::Slider(slider) => {

@@ -169,10 +169,51 @@ fn shade(uv: vec2f) -> vec4f {
 - A video plays in step with the asset. Three seconds into the asset's video it is three
   seconds into the second one, however the preview got there and whatever part is kept or
   exported. A second video that is shorter starts over at its end, and both start over
-  when the asset does. Over an image it follows `u.time`. Its sound is not used.
+  when the asset does. Over an image it follows `u.time`. Its sound is not used. It can also
+  start later and play at another speed, see below.
 - The file is read when the shader is compiled. After changing it, edit the shader, or
   select another and come back.
 - A line that names no picture is an error on that line. A shader has at most one.
+
+### When a second video plays
+
+Two more lines give the app a slider each for how a second video is timed:
+
+```wgsl
+// @texture clip.mp4
+// @offset 0 -10 10
+// @speed 1 0 4
+//        default min max
+```
+
+- `@offset` is how many seconds after the asset the second video starts. Until then its first
+  frame is on. Below 0, it is already that far in when the asset starts.
+- `@speed` is how fast it plays: 0.5 is half as fast, and at 0 it stands still.
+- The app shows the sliders only while the second picture is a video, and a look holds the
+  values for each pass. The shader is not told them: `tex` reads the frame that is on.
+- Without the lines, the two play together from the start.
+
+## Changing over
+
+For a shader that goes from one thing to another once, such as a transition, name the
+parameters that say when and for how long:
+
+```wgsl
+// @texture clip.mp4
+// @param moment 0.5 0 1
+// @param seconds 1 0.1 5
+// @change moment seconds
+
+fn shade(uv: vec2f) -> vec4f {
+    return mix(src(uv), tex(uv), u.change);
+}
+```
+
+- `u.change` goes from 0 to 1 over that many seconds. With `moment` at 0 the change starts
+  with the asset, and at 1 it is over when the asset is. Like `u.position`, below, it is of
+  the part between In and Out.
+- A second video starts when the change does, so that it is cut to from its beginning.
+  `@offset` then counts from there: at -2, the first 2 seconds of it are skipped.
 
 ## The place in the video
 
@@ -215,6 +256,7 @@ every shader. Don't declare bindings, uniforms, or `@vertex` / `@fragment` entry
 | `u.time: f32` | Seconds since the shader was selected. Stops while paused. |
 | `u.position: f32` | Seconds from the start of the video to the frame being drawn, see The place in the video. |
 | `u.length: f32` | How many seconds long the video is, see The place in the video. |
+| `u.change: f32` | How far the change named by the `// @change` line is, from 0 to 1, see Changing over. |
 | `u.delta: f32` | Seconds since the previous frame. |
 | `u.frame: u32` | Frames drawn since the shader was selected. |
 | `u.mouse: vec2f` | Where the pointer is over the picture in the preview, in the coordinates of `uv`. It stays where the pointer left, and starts at the middle. |

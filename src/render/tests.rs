@@ -24,7 +24,7 @@ const FRAMES: u32 = 6;
 /// The time on the shaders' clock at the first frame, away from zero where much is still.
 const START: f32 = 1.0;
 /// How many seconds shaders are told that the asset is long.
-const LENGTH: f32 = 5.0;
+const LENGTH: f64 = 5.0;
 /// How far a channel may be off before a pixel counts as different. GPUs round differently.
 const CHANNEL_TOLERANCE: u8 = 8;
 /// The share of a picture's pixels that may be different.
@@ -96,7 +96,7 @@ fn render(
     let mut pixels = Vec::new();
     for frame in 0..FRAMES {
         let time = START + frame as f32 / STILL_FRAME_RATE;
-        state.place = [time, LENGTH];
+        state.place = [time.into(), LENGTH];
         pixels = state
             .render_to(&target, &mut targets, time, 1.0 / STILL_FRAME_RATE, frame)
             .map_err(|error| format!("{error:#}"))?;
@@ -1477,4 +1477,167 @@ fn a_pass_has_its_own_second_picture() {
     assert_eq!(kept, width);
     assert!(error.unwrap().contains("assets/nothing.png"));
     assert_eq!(size_read(None), (256, None));
+}
+
+/// Shows a second video alone, with lines that say how it is timed.
+fn show_timed(state: &mut State, second: &Path, lines: &str, values: &[(&str, &str)]) {
+    state.handle(Command::Chain {
+        passes: vec![PassSource {
+            source: format!(
+                "// @texture {}\n{lines}\nfn shade(uv: vec2f) -> vec4f {{ return tex(uv); }}",
+                second.display()
+            ),
+            values: values
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+            off: false,
+        }],
+        id: 0,
+        restart: true,
+    });
+    assert!(state.passes[0].error.is_none());
+}
+
+/// Which frame of its second video the preview shows at a time of the asset's.
+fn second_at(state: &mut State, time: f64) -> usize {
+    state.handle(Command::Seek(time));
+    state.seek();
+    second_shown(state)
+}
+
+/// A second video can start later than the asset, or have started before it, and play faster
+/// or slower, the same in the preview as in the file.
+#[test]
+fn a_second_video_has_an_offset_and_a_speed() {
+    const LINES: &str = "// @offset 0 -10 10\n// @speed 1 0 4";
+    let (mut state, _events) = headless();
+    let second = counting_video("timed.mp4");
+    // Four seconds, at 30 frames a second.
+    state.handle(Command::Asset(Some(root().join("tests/fixtures/tone.mp4"))));
+
+    show_timed(&mut state, &second, LINES, &[]);
+    assert_eq!(second_at(&mut state, 0.5), 15);
+    show_timed(
+        &mut state,
+        &second,
+        LINES,
+        &[("@offset", "1"), ("@speed", "0.5")],
+    );
+    // The first frame waits for the start. Going back and forth makes no difference.
+    for (time, frame) in [(0.0, 0), (0.9, 0), (2.0, 15), (3.0, 30), (1.0, 0), (1.2, 3)] {
+        assert_eq!(second_at(&mut state, time), frame, "at {time}");
+    }
+    show_timed(&mut state, &second, LINES, &[("@offset", "-0.5")]);
+    assert_eq!(second_at(&mut state, 0.0), 15);
+    show_timed(&mut state, &second, LINES, &[("@speed", "2")]);
+    assert_eq!(second_at(&mut state, 0.5), 30);
+    assert_eq!(second_at(&mut state, 1.0), 60 % COUNTED);
+    show_timed(&mut state, &second, LINES, &[("@speed", "0")]);
+    assert_eq!(second_at(&mut state, 3.0), 0);
+
+    // A slider moves it at once, on a frame that stays.
+    let mut params = state.passes[0].set.clone();
+    shader::set_values(&mut params, &[("@speed".into(), "1".into())]);
+    state.handle(Command::Params { pass: 0, params });
+    assert_eq!(
+        second_shown(&mut state),
+        0,
+        "three seconds is twice its length"
+    );
+    assert_eq!(second_at(&mut state, 2.0), 15);
+
+    let file = scratch("timed-export.mp4");
+    std::fs::remove_file(&file).ok();
+    show_timed(
+        &mut state,
+        &second,
+        LINES,
+        &[("@offset", "1.5"), ("@speed", "2")],
+    );
+    state.handle(Command::Trim(Trim::Set((Some(1.0), Some(2.0)))));
+    state.export_video(&file, 5.0, None).unwrap().unwrap();
+    let wanted = (30..=60usize)
+        .map(|frame| frame.saturating_sub(45) * 2)
+        .collect::<Vec<_>>();
+    assert_eq!(seconds_exported(&file), wanted);
+
+    std::fs::remove_file(&file).ok();
+    std::fs::remove_file(&second).ok();
+}
+
+/// Over a picture, a second video that is slowed down or yet to start is not looked at more
+/// often than it changes.
+#[test]
+fn a_timed_second_video_is_waited_for() {
+    let (mut state, _events) = headless();
+    let second = counting_video("waited-for.mp4");
+    state.handle(Command::Asset(None));
+    let mut wait = |values: &[(&str, &str)], time: f64| {
+        show_timed(
+            &mut state,
+            &second,
+            "// @offset 0 -10 10\n// @speed 1 0 4",
+            values,
+        );
+        state.follow(time);
+        state.unpresented = false;
+        state.dirty = false;
+        state
+            .time_until_next_frame()
+            .map(|wait| (wait.as_secs_f64() * 30.0).round())
+    };
+    assert_eq!(wait(&[], 0.0), Some(1.0));
+    assert_eq!(wait(&[("@speed", "0.5")], 0.0), Some(2.0));
+    // It starts in half a second, and its second frame is a frame's time later.
+    assert_eq!(wait(&[("@offset", "0.5")], 0.0), Some(16.0));
+    assert_eq!(wait(&[("@speed", "0")], 0.0), None);
+    std::fs::remove_file(&second).ok();
+}
+
+/// A shader that changes over to a second video has it start with the change, wherever that
+/// is in the part that is kept.
+#[test]
+fn a_second_video_starts_with_the_change() {
+    const LINES: &str = "// @offset 0 -10 10
+// @param moment 1 0 1
+// @param seconds 1 0.1 5
+// @change moment seconds";
+    let (mut state, _events) = headless();
+    let second = counting_video("changed-to.mp4");
+    state.handle(Command::Asset(Some(root().join("tests/fixtures/tone.mp4"))));
+    let progress = |state: &State| state.change(&state.passes[0]);
+
+    // The change takes the last of the four seconds.
+    show_timed(&mut state, &second, LINES, &[]);
+    for (time, frame, change) in [(1.0, 0, 0.0), (3.0, 0, 0.0), (3.5, 15, 0.5), (3.9, 27, 0.9)] {
+        assert_eq!(second_at(&mut state, time), frame, "at {time}");
+        assert!((progress(&state) - change).abs() < 0.001, "at {time}");
+    }
+    // Of a part, it is the last second of the part.
+    state.handle(Command::Trim(Trim::Set((Some(0.5), Some(2.5)))));
+    assert_eq!(second_at(&mut state, 2.0), 15);
+    assert!((progress(&state) - 0.5).abs() < 0.001);
+    // The offset counts from the change.
+    show_timed(&mut state, &second, LINES, &[("@offset", "0.2")]);
+    assert_eq!(second_at(&mut state, 2.0), 9);
+
+    let file = scratch("changed-export.mp4");
+    std::fs::remove_file(&file).ok();
+    show_timed(&mut state, &second, LINES, &[]);
+    state.export_video(&file, 5.0, None).unwrap().unwrap();
+    let wanted = (0..=60usize)
+        .map(|frame| frame.saturating_sub(30))
+        .collect::<Vec<_>>();
+    assert_eq!(seconds_exported(&file), wanted);
+
+    // Over a picture, it starts again every time the preview starts over.
+    state.handle(Command::Asset(None));
+    state.handle(Command::StillSeconds(2));
+    for (time, frame) in [(0.5, 0), (1.5, 15), (2.5, 0), (3.5, 15)] {
+        state.time = time;
+        assert_eq!(second_shown(&mut state), frame, "at {time}");
+    }
+    std::fs::remove_file(&file).ok();
+    std::fs::remove_file(&second).ok();
 }

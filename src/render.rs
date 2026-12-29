@@ -53,10 +53,10 @@ pub enum Command {
         /// Whether this is a different chain rather than an edit, which restarts its clock.
         restart: bool,
     },
-    /// The parameters of one shader of the chain, packed by [`shader::pack_params`].
+    /// The parameters of one shader of the chain.
     Params {
         pass: usize,
-        bytes: [u8; PARAMS_SIZE],
+        params: Vec<Param>,
     },
     /// `None` shows the built-in test card.
     Asset(Option<PathBuf>),
@@ -343,8 +343,7 @@ struct Uniforms {
     level: f32,
     position: f32,
     length: f32,
-    /// The struct is as long in a shader as a whole number of its widest members.
-    _padding: f32,
+    change: f32,
 }
 
 /// How loud the sound of the video is, once a shader has asked.
@@ -406,6 +405,8 @@ struct Second {
 /// A second picture that is a video.
 struct Moving {
     clip: Clip,
+    /// Seconds from the time last shown to when there is another frame to show.
+    until_next: f64,
     /// A frame still where the decoder left it, on its way into the picture's texture.
     incoming: Option<Adopted>,
 }
@@ -430,11 +431,16 @@ struct Pass {
     listens: bool,
     /// Whether the shader reads where in the video it is.
     positioned: bool,
+    /// The change the shader makes once in the asset.
+    change: Option<shader::Change>,
     /// The second picture to read, which may be another than the source names.
     texture: Option<String>,
     /// The picture the shader reads beside what it is drawn over.
     second: Option<Second>,
+    /// The parameters as the source has them.
     params: Vec<Param>,
+    /// The parameters with the values they are set to.
+    set: Vec<Param>,
     /// Why the source as it is now does not compile.
     error: Option<CompileError>,
     uniform_buffer: wgpu::Buffer,
@@ -542,7 +548,7 @@ struct State {
     level: f32,
     /// What they are told of where the frame is: its position in the part of the video that
     /// is kept, and the length of that part.
-    place: [f32; 2],
+    place: [f64; 2],
     /// How many seconds long the video is that an export makes of a picture.
     still_seconds: f32,
 
@@ -1050,21 +1056,23 @@ impl State {
             Some(_) => None,
             None => self
                 .moving()
-                .map(|(_, moving)| moving.borrow().clip.until_next())
+                .map(|(_, _, moving)| moving.borrow().until_next)
+                // One that stands still has no next frame.
+                .filter(|wait| wait.is_finite())
                 .min_by(f64::total_cmp)
                 .map(|wait| Duration::from_secs_f64(wait.min(1.0))),
         };
         [frame, sound, second].into_iter().flatten().min()
     }
 
-    /// The second pictures that are videos, each with the texture it is shown in. There are
-    /// none to see in the asset as it is.
-    fn moving(&self) -> impl Iterator<Item = (&wgpu::Texture, &RefCell<Moving>)> {
+    /// The second pictures that are videos, each with the pass that reads it and the texture
+    /// it is shown in. There are none to see in the asset as it is.
+    fn moving(&self) -> impl Iterator<Item = (&Pass, &wgpu::Texture, &RefCell<Moving>)> {
         self.passes
             .iter()
             .filter(|_| !self.bypass)
-            .filter_map(|pass| pass.second.as_ref())
-            .filter_map(|second| Some((&second.texture, &**second.moving.as_ref()?)))
+            .filter_map(|pass| Some((pass, pass.second.as_ref()?)))
+            .filter_map(|(pass, second)| Some((pass, &second.texture, &**second.moving.as_ref()?)))
     }
 
     /// The time that second pictures are shown at: that of the video's frame on screen, so
@@ -1079,21 +1087,40 @@ impl State {
 
     /// Where a time is in the part of the video that is kept, and how long that part is.
     /// Over a picture, that is the video an export would make of it, over and over.
-    fn place_in_part(&self, time: f64) -> [f32; 2] {
+    fn place_in_part(&self, time: f64) -> [f64; 2] {
         match &self.playback {
             Some(playback) => {
                 let start = self.trim.0.unwrap_or(0.0);
                 let length = self.trim.1.unwrap_or(playback.video.duration) - start;
-                [
-                    (time - start).clamp(0.0, length.max(0.0)) as f32,
-                    length as f32,
-                ]
+                [(time - start).clamp(0.0, length.max(0.0)), length]
             }
-            None => [
-                (time % f64::from(self.still_seconds)) as f32,
-                self.still_seconds,
-            ],
+            None => {
+                let length = f64::from(self.still_seconds);
+                [time % length, length]
+            }
         }
+    }
+
+    /// How far the change that a pass makes is, from 0 to 1.
+    fn change(&self, pass: &Pass) -> f32 {
+        let [position, length] = self.place;
+        pass.change.as_ref().map_or(0.0, |change| {
+            let (start, seconds) = change.times(&pass.set, length);
+            ((position - start) / seconds.max(0.001)).clamp(0.0, 1.0) as f32
+        })
+    }
+
+    /// How many seconds a pass's second video has played, by its own clock, when the asset is
+    /// at a time, and how fast that clock runs. Before the video starts it is below zero.
+    fn played(&self, pass: &Pass, time: f64) -> (f64, f64) {
+        let set = |name, default| f64::from(shader::number(&pass.set, name).unwrap_or(default));
+        let (offset, speed) = (set(shader::OFFSET, 0.0), set(shader::SPEED, 1.0));
+        // A shader that changes over to the video has it start with the change.
+        let since = match &pass.change {
+            Some(change) => self.place[0] - change.times(&pass.set, self.place[1]).0,
+            None => time,
+        };
+        ((since - offset) * speed, speed)
     }
 
     /// Brings everything that goes by the asset's place in time to a time: what shaders are
@@ -1106,9 +1133,13 @@ impl State {
                 .iter()
                 .any(|pass| pass.positioned && pass.pipeline.is_some());
         self.place = place;
-        for (texture, moving) in self.moving() {
+        for (pass, texture, moving) in self.moving() {
             let mut moving = moving.borrow_mut();
-            if let Some(frame) = moving.clip.go_to(time)
+            let (played, speed) = self.played(pass, time);
+            // Its first frame is on until it starts.
+            let shown = moving.clip.go_to(played);
+            moving.until_next = (moving.clip.until_next() - played.min(0.0)) / speed;
+            if let Some(frame) = shown
                 && frame.size() == (texture.width(), texture.height())
             {
                 moving.incoming = self.bring(&frame, texture);
@@ -1587,6 +1618,7 @@ impl State {
                                 0,
                                 &shader::pack_params(&params),
                             );
+                            pass.set.clone_from(&params);
                             Ok(params)
                         }
                     });
@@ -1625,11 +1657,13 @@ impl State {
                     .send(Event::Asset(result.map_err(|error| format!("{error:#}"))))
                     .ok();
             }
-            Command::Params { pass, bytes } => {
+            Command::Params { pass, params } => {
                 if let Some(Some(place)) = self.places.get(pass)
-                    && let Some(pass) = self.passes.get(*place)
+                    && let Some(pass) = self.passes.get_mut(*place)
                 {
+                    let bytes = shader::pack_params(&params);
                     self.queue.write_buffer(&pass.params_buffer, 0, &bytes);
+                    pass.set = params;
                 }
             }
             Command::StillSeconds(seconds) => self.still_seconds = seconds.max(1) as f32,
@@ -1706,6 +1740,7 @@ impl State {
                 compiled.pointed,
                 compiled.listens,
                 compiled.positioned,
+                compiled.change,
                 second,
                 compiled.params,
             ))
@@ -1721,11 +1756,13 @@ impl State {
                 pointed,
                 listens,
                 positioned,
+                change,
                 second,
                 params,
             )) => {
                 pass.listens = listens;
                 pass.positioned = positioned;
+                pass.change = change;
                 pass.pipeline = Some(pipeline);
                 pass.animated = animated;
                 pass.feedback = feedback;
@@ -1772,7 +1809,11 @@ impl State {
                 path,
                 modified,
                 texture,
-                moving: Some(Rc::new(RefCell::new(Moving { clip, incoming }))),
+                moving: Some(Rc::new(RefCell::new(Moving {
+                    clip,
+                    until_next: 0.0,
+                    incoming,
+                }))),
             });
         }
         let limit = self.device.limits().max_texture_dimension_2d;
@@ -1994,7 +2035,7 @@ impl State {
         let asset = (&self.texture, self.incoming.borrow_mut().take());
         let seconds = self
             .moving()
-            .map(|(texture, moving)| (texture, moving.borrow_mut().incoming.take()));
+            .map(|(_, texture, moving)| (texture, moving.borrow_mut().incoming.take()));
         for (texture, incoming) in std::iter::once(asset).chain(seconds) {
             let Some((frame, held)) = incoming else {
                 continue;
@@ -2067,9 +2108,9 @@ impl State {
                     frame,
                     mouse_down: f32::from(self.mouse_down),
                     level: self.level,
-                    position: self.place[0],
-                    length: self.place[1],
-                    _padding: 0.0,
+                    position: self.place[0] as f32,
+                    length: self.place[1] as f32,
+                    change: self.change(pass),
                     mouse: self.mouse,
                     texture_size: pass.second.as_ref().map_or([1.0; 2], |second| {
                         [
@@ -2741,7 +2782,7 @@ impl State {
                 level: 0.0,
                 position: 0.0,
                 length: 0.0,
-                _padding: 0.0,
+                change: 0.0,
                 mouse: [0.5; 2],
                 texture_size: [1.0; 2],
             }),
@@ -2834,7 +2875,7 @@ impl State {
                 level: 0.0,
                 position: 0.0,
                 length: 0.0,
-                _padding: 0.0,
+                change: 0.0,
                 mouse: [(left - x) / width, (top - y) / height],
                 texture_size: [(right - left) / width, (bottom - top) / height],
             }),
@@ -2951,11 +2992,13 @@ fn create_pass(device: &wgpu::Device) -> Pass {
         pointed: false,
         listens: false,
         positioned: false,
+        change: None,
         texture: None,
         second: None,
         feedback: false,
         blurs: false,
         params: Vec::new(),
+        set: Vec::new(),
         error: None,
         uniform_buffer: buffer(size_of::<Uniforms>()),
         params_buffer: buffer(PARAMS_SIZE),

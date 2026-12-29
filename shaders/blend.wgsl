@@ -1,6 +1,8 @@
 // Lays a second picture over the asset, stretched to fit. Any picture or video in assets/ can
 // be the second: change the name on the texture line.
 // @texture test-pattern.png
+// @offset 0 -10 10
+// @speed 1 0 4
 // @param amount 0.5 0 1
 // @toggle multiply off
 // @toggle screen off
