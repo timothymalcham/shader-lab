@@ -1,0 +1,92 @@
+"tests/renders/blend - fitted with bars.look"
+  s_490e4a64191cd7::t_125c04ab777650 1-3,6
+  s_490e4a64191cd7::t_7cb2236f94dbc0 4-5,7-8
+shaders/glitch-cut.wgsl
+  s_490e4a64191cd7::t_125c04ab777650 1-53
+README.md
+  s_490e4a64191cd7::t_f38d432bceebd4 45-49,78-84
+shaders/README.md
+  s_490e4a64191cd7::t_8a0b28c02f13af 37-47,170-172,179-181,191-208,248-250,287,299
+shaders/blend.wgsl
+  s_490e4a64191cd7::t_d3d174a75b542c 1-2,4,20-22
+shaders/luma-wipe.wgsl
+  s_490e4a64191cd7::t_125c04ab777650 1-34
+tests/renders/zoom-through.look
+  s_490e4a64191cd7::t_7cb2236f94dbc0 2-5,9-11
+  s_490e4a64191cd7::t_125c04ab777650 1,6-8
+tests/renders/mask.look
+  s_490e4a64191cd7::t_7cb2236f94dbc0 3
+"tests/renders/zoom-through - arriving.look"
+  s_490e4a64191cd7::t_125c04ab777650 1,6-8
+  s_490e4a64191cd7::t_7cb2236f94dbc0 2-5,9-11
+"tests/renders/transition - dissolve.look"
+  s_490e4a64191cd7::t_7cb2236f94dbc0 3
+shaders/mask.wgsl
+  s_490e4a64191cd7::t_d3d174a75b542c 4
+tests/renders/blend.look
+  s_490e4a64191cd7::t_7cb2236f94dbc0 3
+tests/renders/push.look
+  s_490e4a64191cd7::t_125c04ab777650 1,7-8
+  s_490e4a64191cd7::t_7cb2236f94dbc0 2-6,9-10
+"tests/renders/push - reverse.look"
+  s_490e4a64191cd7::t_7cb2236f94dbc0 2-5,9
+  s_490e4a64191cd7::t_125c04ab777650 1,6-8,10
+src/prelude.wgsl
+  s_490e4a64191cd7::t_d3d174a75b542c 31-33,60-64,66-67,69-76
+src/lab.rs
+  s_490e4a64191cd7::t_d3d174a75b542c 159-161,165-184,757,764,777-807,833,840-868,1199-1203,1225,1252,2316,2517-2521,2539,2544-2578,2580-2596,2620,2625-2628
+  s_490e4a64191cd7::t_e9c2fa0c3f3eff 1760-1766
+"tests/renders/transition - not yet.look"
+  s_490e4a64191cd7::t_7cb2236f94dbc0 3
+shaders/displace.wgsl
+  s_490e4a64191cd7::t_d3d174a75b542c 5
+shaders/push.wgsl
+  s_490e4a64191cd7::t_f34271eaa870f7 4-5,11
+  s_490e4a64191cd7::t_8a0b28c02f13af 17-22,43,45,47-50,52,54
+  s_490e4a64191cd7::t_125c04ab777650 1-3,6-10,12-16,23-42,44,46,51,53,55
+src/render/tests.rs
+  s_490e4a64191cd7::t_125c04ab777650 1644-1657,1660-1837
+  s_490e4a64191cd7::t_f34271eaa870f7 1658-1659
+src/shader.rs
+  s_490e4a64191cd7::t_d3d174a75b542c 95-97,104-111,116-156,176-200,221,224,235,239-243,246,254,264-265,268-271,276-287,300,310-312,316-318,322,341-345,580-581,584-592,600,611,619-621,627-628,632,635-638,643-644,655-658,667,674,689,695-703,817,844,865-873,985
+  s_490e4a64191cd7::t_125c04ab777650 1011-1058
+src/render.rs
+  s_490e4a64191cd7::t_d3d174a75b542c 347,451-462,1028,1147,1632,1677,2109-2116,2135-2143,2800,2816,2910
+shaders/transition.wgsl
+  s_490e4a64191cd7::t_d3d174a75b542c 6
+tests/renders/luma-wipe.look
+  s_490e4a64191cd7::t_125c04ab777650 1,7
+  s_490e4a64191cd7::t_7cb2236f94dbc0 2-6,8-11
+shaders/zoom-through.wgsl
+  s_490e4a64191cd7::t_8a0b28c02f13af 19-24,37,39,41-44,49,54,57
+  s_490e4a64191cd7::t_125c04ab777650 1-18,25-36,38,40,45-48,50-53,55-56,58
+tests/renders/displace.look
+  s_490e4a64191cd7::t_7cb2236f94dbc0 3
+"tests/renders/push - up from below.look"
+  s_490e4a64191cd7::t_7cb2236f94dbc0 2-5,10
+  s_490e4a64191cd7::t_125c04ab777650 1,6-9
+"tests/renders/transition - fitted with bars.look"
+  s_490e4a64191cd7::t_125c04ab777650 1-3,6-7
+  s_490e4a64191cd7::t_7cb2236f94dbc0 4-5,8-10
+tests/renders/glitch-cut.look
+  s_490e4a64191cd7::t_125c04ab777650 1,7
+  s_490e4a64191cd7::t_7cb2236f94dbc0 2-6,8-11
+tests/renders/transition.look
+  s_490e4a64191cd7::t_7cb2236f94dbc0 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "00f7bd2a6fe1fb8d6e8a40ef54adad5589b2f0e2",
+  "prompts": {},
+  "sessions": {
+    "s_490e4a64191cd7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8800f54f-5cd4-47f7-9b87-5fb7f45a4559",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
