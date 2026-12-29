@@ -26,13 +26,15 @@ Pass another folder as the first argument to use that one instead.
 
 ## Where things live
 
-There is no database. The two folders are the whole store.
+There is no database. These folders are the whole store.
 
 - `shaders/` holds one `.wgsl` file per shader. [shaders/README.md](shaders/README.md) says
   how to write one.
 - `assets/` holds images (PNG, JPEG, WebP, GIF, BMP, TIFF) and videos (MP4, MOV, M4V).
+- `looks/` holds chains of shaders with their values, and `sequences/` clips put one after
+  another. [sequences/README.md](sequences/README.md) says how to write one.
 
-Both folders are watched. A file that is added, removed or rewritten, by an editor or an
+The folders are watched. A file that is added, removed or rewritten, by an editor or an
 agent, shows up in the app at once.
 
 ## Using it
@@ -82,6 +84,14 @@ agent, shows up in the app at once.
 - **Transitions** go from the asset to a second picture once: `transition` (a wipe or a
   dissolve), `push`, `zoom-through`, `glitch-cut` and `luma-wipe`. `moment` is when, and
   `seconds` how long it takes. A second video starts when the change does.
+- **Sequences** play several clips and stills one after another as one video, each with its
+  own trim and look, and with a cut or a transition between them. A sequence is a text file:
+  press **New** beside Sequence, or click one, and its text is in the editor. The preview
+  follows every edit from where it is, and a line that cannot be read is underlined while
+  the preview stays as it was. The timeline, stepping, In and Out, and every export work on
+  the whole of it. A look, a shader or a clip that changes on disk changes in the sequence
+  too. Click a shader or a look while a sequence is in the preview to draw it over all of
+  the sequence; click the sequence again to be back at its text. A sequence is silent.
 - **A video's sound plays with it** in the preview, and stays in step through pausing,
   going to another frame, loops and trims. It is silent while the video is paused or
   stepped through. **Sound** (⇧⌘M) switches it off, which the app remembers.
@@ -157,6 +167,8 @@ agent, shows up in the app at once.
 - Nothing is drawn unless something changed. A still image under a shader that doesn't use
   time is drawn once and then left alone. A video is drawn at the video's
   frame rate, and only a shader that uses time is drawn at the display's.
+- A sequence holds the clips that are on screen, and the next one from half a second before
+  it is. The others take no decoder and no picture, however many there are.
 - Video is decoded by the system's hardware decoder. The GPU reads each frame from the
   memory the decoder left it in, so no frame is copied through the app.
 
@@ -167,16 +179,18 @@ agent, shows up in the app at once.
 | `src/main.rs` | Starts the app, binds keys, opens the window. |
 | `src/lab.rs` | The window: lists, editor, preview, and what ties them together. |
 | `src/render.rs` | The preview thread: wgpu, asset loading, the draw loop, export. |
+| `src/render/reel.rs` | Plays a sequence: which clips are in a frame, and drawing them and the transitions. |
 | `src/render/tests.rs` | Draws the cases in `tests/renders/` without a window and compares them with their saved pictures. |
 | `src/shader.rs` | Compiles a shader file with naga and reports errors by line. |
 | `src/prelude.wgsl` | The WGSL appended to every shader. |
 | `src/presets.rs` | The `.presets` file format. |
 | `src/looks.rs` | The `.look` file format. |
+| `src/sequence.rs` | The `.sequence` file format, and what is wrong with a file by line. |
 | `src/session.rs` | The `.session` file, which holds what was open. |
 | `src/video.rs` | Video decoding and encoding, and copying a video's sound into an export. |
 | `src/sound.rs` | Plays a video's sound on the main thread, in step with the renderer's clock. |
 | `src/gif.rs` | Writing animated GIFs: picking their colors and patterning the frames. |
-| `src/library.rs` | Scans and watches `shaders/` and `assets/`. |
+| `src/library.rs` | Scans and watches the folders. |
 
 ## Building
 

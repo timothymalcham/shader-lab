@@ -27,6 +27,8 @@ use std::path::{Path, PathBuf};
 pub struct Session {
     /// The asset's path in `assets/`, or its whole path elsewhere. `None` is the test card.
     pub asset: Option<String>,
+    /// The sequence that was in the preview, as `sequences/` lists it, instead of an asset.
+    pub sequence: Option<String>,
     /// The look that was open.
     pub look: Option<String>,
     /// The pass whose shader was in the editor, counted from zero.
@@ -73,6 +75,7 @@ pub fn parse(text: &str) -> Session {
         let value = value.trim();
         match name.trim() {
             "asset" => session.asset = Some(value.to_string()),
+            "sequence" => session.sequence = Some(value.to_string()),
             "look" => session.look = Some(value.to_string()),
             // The file counts passes as the window numbers them.
             "editing" => session.editing = value.parse::<usize>().unwrap_or(1).saturating_sub(1),
@@ -89,6 +92,9 @@ pub fn format(session: &Session) -> String {
     let mut text = String::new();
     if let Some(asset) = &session.asset {
         text.push_str(&format!("asset = {asset}\n"));
+    }
+    if let Some(sequence) = &session.sequence {
+        text.push_str(&format!("sequence = {sequence}\n"));
     }
     if let Some(look) = &session.look {
         text.push_str(&format!("look = {look}\n"));
@@ -118,6 +124,7 @@ mod tests {
     fn sessions_survive_being_written_and_read() {
         let session = Session {
             asset: Some("clips/a = b.mp4".to_string()),
+            sequence: Some("trip".to_string()),
             look: Some("printed tv".to_string()),
             editing: 1,
             still_seconds: Some(10),

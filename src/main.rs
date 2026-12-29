@@ -6,6 +6,7 @@ mod library;
 mod looks;
 mod presets;
 mod render;
+mod sequence;
 mod session;
 mod shader;
 mod sound;
@@ -39,6 +40,19 @@ fn main() {
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
+        // The editor underlines errors only in a language with a grammar. The text of a sequence
+        // borrows one, and colors nothing by it.
+        LanguageRegistry::singleton().register(
+            "sequence",
+            &LanguageConfig::new(
+                "sequence",
+                tree_sitter_wesl::LANGUAGE.into(),
+                vec![],
+                "",
+                "",
+                "",
+            ),
+        );
         LanguageRegistry::singleton().register(
             "wgsl",
             &LanguageConfig::new(
@@ -79,6 +93,7 @@ fn main() {
             Menu::new("Shader Lab").items([MenuItem::action("Quit Shader Lab", lab::Quit)]),
             Menu::new("Asset").items([
                 MenuItem::action("Open…", lab::OpenAsset),
+                MenuItem::action("New Sequence", lab::NewSequence),
                 MenuItem::separator(),
                 MenuItem::action("Next Asset", lab::NextAsset),
                 MenuItem::action("Previous Asset", lab::PreviousAsset),

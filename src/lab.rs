@@ -7,6 +7,7 @@ use crate::{
     render::{
         self, AssetInfo, Command, Cue, Event, Exported, PassSource, Pixel, Renderer, Strip, Trim,
     },
+    sequence::{self, Plan, Problem},
     session::{self, Session},
     shader::{self, CompileError, Param, ParamKind},
     video::Range,
@@ -49,6 +50,7 @@ actions!(
         PreviousAsset,
         OpenAsset,
         NewShader,
+        NewSequence,
         TogglePause,
         StepForward,
         StepBack,
@@ -189,8 +191,26 @@ pub struct Lab {
     /// Assets opened from outside `assets/`, which last until the app quits.
     opened_assets: Vec<PathBuf>,
     shader: Option<PathBuf>,
-    /// `None` shows the test card.
+    /// `None` shows the test card, or the sequence if one is open.
     asset: Option<PathBuf>,
+
+    /// The sequence in the preview.
+    sequence: Option<PathBuf>,
+    /// Whether the editor has the sequence's text, and not a shader's. The chain is empty
+    /// then, and one with shaders in it is drawn over the whole sequence.
+    sequence_open: bool,
+    /// The chain that was open before the sequence's text, with the pass being edited and the
+    /// look. It comes back with the next asset.
+    set_aside: Option<(Vec<ChainPass>, usize, Option<String>)>,
+    /// The sequence as the preview last got it.
+    plan: Option<Plan>,
+    /// The id of the newest version of the sequence, and that of the one before it was opened.
+    sequence_id: u64,
+    sequence_since: u64,
+    /// Whether the preview has shown the sequence, in this version or an earlier one.
+    sequence_shown: bool,
+    /// What keeps the newest version from being played.
+    problems: Vec<Problem>,
 
     /// The shaders the asset is drawn through, in order. `shader` is the one at `pass`.
     chain: Vec<ChainPass>,
@@ -375,6 +395,14 @@ impl Lab {
             opened_assets: Vec::new(),
             shader: None,
             asset: None,
+            sequence: None,
+            sequence_open: false,
+            set_aside: None,
+            plan: None,
+            sequence_id: 0,
+            sequence_since: 0,
+            sequence_shown: false,
+            problems: Vec::new(),
             chain: Vec::new(),
             pass: 0,
             chain_error: None,
@@ -425,9 +453,10 @@ impl Lab {
         };
         match session::load(root) {
             Some(session) => this.restore(session, window, cx),
-            None => this.select_asset(this.library.assets.first().cloned(), cx),
+            None => this.select_asset(this.library.assets.first().cloned(), window, cx),
         }
         if this.chain.is_empty()
+            && !this.sequence_open
             && let Some(shader) = this.library.shaders.first().cloned()
         {
             this.select_shader(shader, window, cx);
@@ -560,7 +589,12 @@ impl Lab {
     ) {
         let path = self.chain[index].path.clone();
         let source = std::fs::read_to_string(&path).unwrap_or_default();
+        let from_sequence = std::mem::take(&mut self.sequence_open);
+        self.set_aside = None;
         self.editor.update(cx, |editor, cx| {
+            if from_sequence {
+                editor.set_highlighter("wgsl", cx);
+            }
             editor.set_value(source.clone(), window, cx)
         });
         self.on_disk = source.clone();
@@ -571,11 +605,152 @@ impl Lab {
         cx.notify();
     }
 
-    fn select_asset(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+    fn select_asset(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.write_unsaved(cx);
+        self.sequence = None;
+        self.plan = None;
+        self.problems.clear();
+        // The text of the sequence goes with it, and the shaders from before are back.
+        if self.sequence_open {
+            let (mut chain, mut pass, look) = self.set_aside.take().unwrap_or_default();
+            chain.retain(|pass| pass.path.exists());
+            if chain.is_empty() {
+                chain.extend(self.library.shaders.first().cloned().map(ChainPass::new));
+            }
+            pass = pass.min(chain.len().saturating_sub(1));
+            self.chain = chain;
+            self.look = look;
+            if self.chain.is_empty() {
+                self.sequence_open = false;
+            } else {
+                self.edit_pass(pass, true, window, cx);
+            }
+        }
         self.asset = path.clone();
         self.asset_error = None;
         self.renderer.send(Command::Asset(path));
         cx.notify();
+    }
+
+    /// Shows a sequence as its file has it, and puts its text in the editor.
+    fn open_sequence(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.write_unsaved(cx);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        if !self.chain.is_empty() {
+            let chain = std::mem::take(&mut self.chain);
+            self.set_aside = Some((chain, self.pass, self.look.take()));
+        }
+        self.pass = 0;
+        self.look = None;
+        self.shader = None;
+        self.chain_error = None;
+        self.params.clear();
+        self._param_subscriptions.clear();
+        self.presets.clear();
+        self.asset = None;
+        self.asset_error = None;
+        self.sequence_open = true;
+        let another = self.sequence.as_ref() != Some(&path);
+        self.sequence = Some(path);
+        self.editor.update(cx, |editor, cx| {
+            editor.set_highlighter("sequence", cx);
+            editor.set_value(text.clone(), window, cx)
+        });
+        self.on_disk = text.clone();
+        self.compile(String::new(), another);
+        if another {
+            self.plan = None;
+            self.sequence_shown = false;
+            self.sequence_since = self.sequence_id;
+        }
+        self.show_sequence(&text, cx);
+        cx.notify();
+    }
+
+    /// Has the preview play the sequence as `text` describes it, if it is not doing so.
+    fn show_sequence(&mut self, text: &str, cx: &mut Context<Self>) {
+        match sequence::read(text, &self.library) {
+            Ok(plan) => {
+                if self.plan.as_ref() != Some(&plan) {
+                    self.sequence_id += 1;
+                    self.renderer.send(Command::Sequence {
+                        plan: Box::new(plan.clone()),
+                        id: self.sequence_id,
+                        restart: !self.sequence_shown,
+                    });
+                    self.plan = Some(plan);
+                }
+                self.tell_problems(Vec::new(), cx);
+            }
+            Err(problems) => {
+                // What the preview has to say of an earlier version is of no use now.
+                self.sequence_id += 1;
+                self.plan = None;
+                if !self.sequence_shown {
+                    self.renderer.send(Command::Asset(None));
+                }
+                self.tell_problems(problems, cx);
+            }
+        }
+    }
+
+    /// Shows what is wrong with the sequence, under its text if that is in the editor.
+    fn tell_problems(&mut self, problems: Vec<Problem>, cx: &mut Context<Self>) {
+        self.problems = problems;
+        if !self.sequence_open {
+            return;
+        }
+        let text = self.editor.read(cx).value().to_string();
+        // The whole of a problem's line, without the space around what is on it.
+        let range = |line: usize| {
+            let content = text.lines().nth(line.saturating_sub(1)).unwrap_or_default();
+            let start = content.as_ptr() as usize - text.as_ptr() as usize;
+            let indent = content.len() - content.trim_start().len();
+            start + indent..start + content.trim_end().len().max(indent)
+        };
+        let marks = self
+            .problems
+            .iter()
+            .map(|problem| (range(problem.line), problem.message.clone()))
+            .collect::<Vec<_>>();
+        self.error = self.problems.first().map(|first| CompileError {
+            message: self
+                .problems
+                .iter()
+                .map(|problem| format!("line {}: {}", problem.line, problem.message))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            line: Some(first.line as u32),
+            range: None,
+        });
+        self.mark(marks, cx);
+        cx.notify();
+    }
+
+    /// Underlines parts of the editor's text, each with what is wrong with it.
+    fn mark(&self, marks: Vec<(std::ops::Range<usize>, String)>, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            let text = editor.text().clone();
+            let source = text.to_string();
+            if let Some(diagnostics) = editor.diagnostics_mut() {
+                diagnostics.reset(&text);
+                for (range, message) in marks {
+                    diagnostics.push(gpui_base::input::Diagnostic::new(
+                        position(&source, range.start)..position(&source, range.end),
+                        message,
+                    ));
+                }
+            }
+            cx.notify();
+        });
+    }
+
+    fn new_sequence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.library.unused_sequence_path();
+        if std::fs::write(&path, sequence::template(&self.library)).is_ok() {
+            self.library.rescan();
+            self.open_sequence(path, window, cx);
+        }
     }
 
     /// Shows the chain, with `source` as the text of the shader being edited.
@@ -606,13 +781,17 @@ impl Lab {
         });
     }
 
-    /// Writes the editor's text to the shader's file, if it has edits the file lacks.
+    /// Writes the editor's text to its file, if it has edits the file lacks.
     fn write_unsaved(&mut self, cx: &App) {
         self.save = None;
         if !std::mem::take(&mut self.unsaved) {
             return;
         }
-        let Some(path) = &self.shader else {
+        let open = match self.sequence_open {
+            true => &self.sequence,
+            false => &self.shader,
+        };
+        let Some(path) = open else {
             return;
         };
         let source = self.editor.read(cx).value().to_string();
@@ -635,10 +814,14 @@ impl Lab {
 
     /// Shows the editor's text at once, and writes it to the file when edits pause.
     fn source_changed(&mut self, cx: &mut Context<Self>) {
-        if self.shader.is_none() {
+        let source = self.editor.read(cx).value().to_string();
+        if self.sequence_open {
+            self.show_sequence(&source, cx);
+        } else if self.shader.is_some() {
+            self.compile(source, false);
+        } else {
             return;
         }
-        self.compile(self.editor.read(cx).value().to_string(), false);
         self.unsaved = true;
         self.save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
@@ -662,7 +845,8 @@ impl Lab {
                 return;
             }
             Event::Chain { id, results } => {
-                if id != self.compile_id {
+                // The text in the editor is not a shader's while a sequence's is.
+                if id != self.compile_id || self.sequence_open {
                     return;
                 }
                 self.chain_error = results
@@ -681,24 +865,25 @@ impl Lab {
                     Some(Err(error)) => self.error = Some(error),
                     None => self.error = None,
                 }
-                let error = self.error.clone();
-                self.editor.update(cx, |editor, cx| {
-                    let text = editor.text().clone();
-                    let source = text.to_string();
-                    if let Some(diagnostics) = editor.diagnostics_mut() {
-                        diagnostics.reset(&text);
-                        if let Some(error) = &error
-                            && let Some(range) = &error.range
-                        {
-                            let summary = error.message.lines().next().unwrap_or_default();
-                            diagnostics.push(gpui_base::input::Diagnostic::new(
-                                position(&source, range.start)..position(&source, range.end),
-                                summary.to_string(),
-                            ));
-                        }
-                    }
-                    cx.notify();
+                let marks = self.error.iter().filter_map(|error| {
+                    let summary = error.message.lines().next().unwrap_or_default();
+                    Some((error.range.clone()?, summary.to_string()))
                 });
+                self.mark(marks.collect(), cx);
+            }
+            Event::Sequence { id, problems } => {
+                if self.sequence.is_none() || id <= self.sequence_since {
+                    return;
+                }
+                self.sequence_shown |= problems.is_empty();
+                if id != self.sequence_id {
+                    return;
+                }
+                if !problems.is_empty() {
+                    // The same text is worth another try, as when a file has come back.
+                    self.plan = None;
+                }
+                self.tell_problems(problems, cx);
             }
             Event::Asset(Ok(info)) => {
                 self.asset_info = Some(info);
@@ -1022,6 +1207,10 @@ impl Lab {
     /// What is open, as the next start of the app is to find it.
     fn session_now(&self) -> Session {
         Session {
+            sequence: self
+                .sequence
+                .as_ref()
+                .map(|path| self.library.sequence_name(path)),
             asset: self.asset.as_ref().map(|path| {
                 path.strip_prefix(&self.library.assets_dir)
                     .unwrap_or(path)
@@ -1063,7 +1252,14 @@ impl Lab {
             }
             None => None,
         };
-        self.select_asset(asset, cx);
+        let sequence = session.sequence.as_ref().and_then(|name| {
+            let mut sequences = self.library.sequences.iter();
+            sequences.find(|path| self.library.sequence_name(path) == *name)
+        });
+        match sequence.cloned() {
+            Some(path) => self.open_sequence(path, window, cx),
+            None => self.select_asset(asset, window, cx),
+        }
         if let Some(seconds) = session.still_seconds.filter(|seconds| *seconds > 0) {
             self.still_seconds = seconds;
             self.renderer.send(Command::StillSeconds(seconds));
@@ -1407,6 +1603,13 @@ impl Lab {
     fn library_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.library.rescan();
         self.looks = looks::load_all(&self.library.looks_dir);
+        if let Some(path) = self.sequence.clone() {
+            self.sequence_changed(path, window, cx);
+        }
+        if self.sequence_open {
+            cx.notify();
+            return;
+        }
 
         // Passes go with their files, and the others follow what is on disk.
         let edited = self.shader.clone();
@@ -1465,13 +1668,40 @@ impl Lab {
             .asset
             .as_ref()
             .is_some_and(|asset| self.assets().any(|path| path == asset));
-        if !asset_is_listed && (self.asset.is_some() || !self.library.assets.is_empty()) {
-            self.select_asset(self.library.assets.first().cloned(), cx);
+        if self.sequence.is_none()
+            && !asset_is_listed
+            && (self.asset.is_some() || !self.library.assets.is_empty())
+        {
+            self.select_asset(self.library.assets.first().cloned(), window, cx);
         }
         cx.notify();
     }
 
-    fn add_assets(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    /// Picks up a change to the sequence, or to a clip, a look or a shader it may use.
+    fn sequence_changed(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            // It goes with its file, and so does what of it was not yet saved.
+            self.save = None;
+            self.unsaved = false;
+            self.select_asset(self.library.assets.first().cloned(), window, cx);
+            return;
+        };
+        if !self.sequence_open {
+            self.show_sequence(&text, cx);
+            return;
+        }
+        if text != self.on_disk {
+            self.save = None;
+            self.unsaved = false;
+            self.on_disk = text.clone();
+            self.editor
+                .update(cx, |editor, cx| editor.set_value(text, window, cx));
+        }
+        let text = self.editor.read(cx).value().to_string();
+        self.show_sequence(&text, cx);
+    }
+
+    fn add_assets(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let mut first = None;
         for path in paths.into_iter().filter(|path| render::is_asset(path)) {
             if !self.assets().any(|known| *known == path) {
@@ -1480,7 +1710,7 @@ impl Lab {
             first.get_or_insert(path);
         }
         if let Some(first) = first {
-            self.select_asset(Some(first), cx);
+            self.select_asset(Some(first), window, cx);
         }
     }
 
@@ -1491,22 +1721,23 @@ impl Lab {
         }
     }
 
-    fn step_asset(&mut self, step: isize, cx: &mut Context<Self>) {
+    fn step_asset(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(path) = stepped(self.assets(), self.asset.as_ref(), step) {
-            self.select_asset(Some(path), cx);
+            self.select_asset(Some(path), window, cx);
         }
     }
 
-    fn open_asset(&mut self, cx: &mut Context<Self>) {
+    fn open_asset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
             prompt: Some("Open".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = paths.await {
-                this.update(cx, |this, cx| this.add_assets(paths, cx)).ok();
+                this.update_in(cx, |this, window, cx| this.add_assets(paths, window, cx))
+                    .ok();
             }
         })
         .detach();
@@ -1602,6 +1833,12 @@ impl Lab {
         if matches!(self.export, Export::Running { .. }) {
             return;
         }
+        // What is in the preview then is the last version that could be played.
+        if self.sequence.is_some() && !self.problems.is_empty() {
+            self.export = Export::Failed("the sequence has errors".to_string());
+            cx.notify();
+            return;
+        }
         let stem = |path: &Option<PathBuf>, fallback: &str| {
             path.as_deref()
                 .and_then(Path::file_stem)
@@ -1619,7 +1856,12 @@ impl Lab {
             true => "original".to_string(),
             false => drawn.join("+"),
         };
-        let name = format!("{}-{shader}", stem(&self.asset, "test-card"));
+        let name = match &self.sequence {
+            // A sequence has its looks in it.
+            Some(_) if self.chain.is_empty() => stem(&self.sequence, "sequence"),
+            Some(_) => format!("{}-{shader}", stem(&self.sequence, "sequence")),
+            None => format!("{}-{shader}", stem(&self.asset, "test-card")),
+        };
         let extension = match kind {
             Kind::Png => "png",
             Kind::Mp4 => "mp4",
@@ -1827,16 +2069,38 @@ impl Lab {
             )
             .enumerate()
             .map(|(index, (path, name))| {
-                let selected = self.asset == path;
+                let selected = self.sequence.is_none() && self.asset == path;
                 row(("asset", index), name, selected, cx).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.select_asset(path.clone(), cx);
+                    move |this, _, window, cx| {
+                        this.select_asset(path.clone(), window, cx);
+                    },
+                ))
+            })
+            .collect::<Vec<_>>();
+
+        let sequences = self
+            .library
+            .sequences
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let selected = self.sequence.as_ref() == Some(path);
+                let (name, path) = (self.library.sequence_name(path), path.clone());
+                row(("sequence", index), name, selected, cx).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.open_sequence(path.clone(), window, cx);
                     },
                 ))
             })
             .collect::<Vec<_>>();
 
         let status = match (&self.asset_error, &self.asset_info) {
+            _ if self.sequence.is_some() && !self.problems.is_empty() => {
+                match self.sequence_shown {
+                    true => "Showing the last version that worked".to_string(),
+                    false => "The sequence has errors".to_string(),
+                }
+            }
             (Some(error), _) => error.clone(),
             (None, Some(info)) => {
                 let mut status = format!("{} × {}", info.width, info.height);
@@ -1856,7 +2120,10 @@ impl Lab {
         };
         // An export's outcome takes the status's place until the next one.
         let (status, failed) = match &self.export {
-            Export::Idle => (status, self.asset_error.is_some()),
+            Export::Idle => (
+                status,
+                self.asset_error.is_some() || !self.problems.is_empty(),
+            ),
             Export::Running { video: false, .. } => ("Exporting…".to_string(), false),
             Export::Running { progress, .. } => {
                 (format!("Exporting {:.0}%", progress * 100.0), false)
@@ -1979,12 +2246,29 @@ impl Lab {
                 list("assets", cx)
                     .border_r_1()
                     .child(
+                        header("Sequence", cx).child(
+                            Button::new("new-sequence")
+                                .label("New")
+                                .ghost()
+                                .xsmall()
+                                .tooltip("Clips one after another, as one video")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.new_sequence(window, cx)
+                                    }),
+                                ),
+                        ),
+                    )
+                    .children(sequences)
+                    .child(
                         header("Asset", cx).child(
                             Button::new("open-asset")
                                 .label("Open…")
                                 .ghost()
                                 .xsmall()
-                                .on_click(cx.listener(|this, _, _, cx| this.open_asset(cx))),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.open_asset(window, cx)),
+                                ),
                         ),
                     )
                     .children(rows),
@@ -2112,8 +2396,11 @@ impl Lab {
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_split(cx))),
                             )
                             .when(
-                                self.asset_info
-                                    .is_some_and(|info| info.video_seconds.is_some()),
+                                // A sequence is silent.
+                                self.sequence.is_none()
+                                    && self
+                                        .asset_info
+                                        .is_some_and(|info| info.video_seconds.is_some()),
                                 |row| {
                                     row.child(
                                         Button::new("sound")
@@ -2435,6 +2722,23 @@ impl Lab {
             .map(|look| look.name.clone());
 
         let (status, status_color) = match (&self.shader, &self.error, &self.chain_error) {
+            (None, None, _) if self.sequence_open => {
+                let clips = self.plan.as_ref().map_or(0, |plan| plan.clips.len());
+                let seconds = self.asset_info.and_then(|info| info.video_seconds);
+                let mut status = match clips {
+                    1 => "1 clip".to_string(),
+                    _ => format!("{clips} clips"),
+                };
+                // It is not known until the preview has opened them.
+                if let Some(seconds) = seconds {
+                    status.push_str(&format!(", {seconds:.2} s"));
+                }
+                (status, theme.success)
+            }
+            (None, Some(error), _) if self.sequence_open => (
+                format!("Error on line {}", error.line.unwrap_or(1)),
+                theme.danger,
+            ),
             (None, ..) => ("No shader".to_string(), theme.muted_foreground),
             (Some(_), None, None) => ("Compiled".to_string(), theme.success),
             (Some(_), None, Some(name)) => (format!("Error in {name}"), theme.danger),
@@ -2710,10 +3014,17 @@ impl Render for Lab {
                     this.step_shader(-1, window, cx)
                 }),
             )
-            .on_action(cx.listener(|this, _: &NextAsset, _, cx| this.step_asset(1, cx)))
-            .on_action(cx.listener(|this, _: &PreviousAsset, _, cx| this.step_asset(-1, cx)))
-            .on_action(cx.listener(|this, _: &OpenAsset, _, cx| this.open_asset(cx)))
+            .on_action(
+                cx.listener(|this, _: &NextAsset, window, cx| this.step_asset(1, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PreviousAsset, window, cx| this.step_asset(-1, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &OpenAsset, window, cx| this.open_asset(window, cx)))
             .on_action(cx.listener(|this, _: &NewShader, window, cx| this.new_shader(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &NewSequence, window, cx| this.new_sequence(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &TogglePause, _, cx| this.toggle_pause(cx)))
             .on_action(cx.listener(|this, _: &StepForward, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &StepBack, _, cx| this.step(-1, cx)))
@@ -2747,8 +3058,8 @@ impl Render for Lab {
                 this.write_session();
                 cx.quit();
             }))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.add_assets(paths.paths().to_vec(), cx);
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.add_assets(paths.paths().to_vec(), window, cx);
             }))
             .child(
                 h_resizable("sides")

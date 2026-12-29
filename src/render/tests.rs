@@ -1835,3 +1835,428 @@ fn shade(uv: vec2f) -> vec4f { return vec4f(vec3f(params.level), 1.0); }"
     }
     std::fs::remove_file(&file).ok();
 }
+
+/// A shader that puts what it is drawn over in one channel, to tell two clips apart where
+/// both are on screen.
+fn only(channel: &str) -> PassSource {
+    PassSource {
+        source: format!(
+            "fn shade(uv: vec2f) -> vec4f {{
+                var color = vec4f(0.0, 0.0, 0.0, 1.0);
+                color.{channel} = src(uv).g;
+                return color;
+            }}"
+        ),
+        values: Vec::new(),
+        off: false,
+    }
+}
+
+/// A transition that shows both clips at once, and how far it is in blue.
+const BOTH: &str = "// @texture none.png
+// @param moment 0.5 0 1
+// @param seconds 0.4 0.1 2
+// @change moment seconds
+fn shade(uv: vec2f) -> vec4f { return vec4f(src(uv).r, tex(uv).g, u.change, 1.0); }";
+
+/// A clip of a part of a file, in seconds.
+fn clip(path: &Path, from: f64, seconds: Option<f64>) -> crate::sequence::Clip {
+    crate::sequence::Clip {
+        line: 1,
+        path: path.to_path_buf(),
+        modified: None,
+        from,
+        seconds,
+        fit: shader::Fit::Fit,
+        passes: Vec::new(),
+        change: None,
+    }
+}
+
+fn leads(source: &str, seconds: Option<f64>) -> Option<crate::sequence::Change> {
+    Some(crate::sequence::Change {
+        line: 2,
+        shader: "both".to_string(),
+        source: source.to_string(),
+        values: Vec::new(),
+        seconds,
+    })
+}
+
+fn plan(clips: Vec<crate::sequence::Clip>) -> Plan {
+    Plan {
+        size: None,
+        rate: None,
+        clips,
+    }
+}
+
+/// The middle pixel of the asset in the preview, in red, green and blue.
+fn asset_pixel(state: &State) -> [u8; 3] {
+    let (width, height) = (state.texture.width(), state.texture.height());
+    let encoder = state.device.create_command_encoder(&Default::default());
+    let pixels = state.read_back(encoder, &state.texture).unwrap();
+    let pixel = &pixels[((height / 2 * width + width / 2) * 4) as usize..][..4];
+    match state.texture.format() {
+        wgpu::TextureFormat::Bgra8Unorm => [pixel[2], pixel[1], pixel[0]],
+        _ => [pixel[0], pixel[1], pixel[2]],
+    }
+}
+
+/// The clips of a sequence follow each other frame by frame, the same in the preview as in
+/// the file, and however a frame is gone to.
+#[test]
+fn a_sequence_plays_its_clips_in_order() {
+    let first = counting_video("sequence-first.mp4");
+    let (mut state, _events) = headless();
+    let two = plan(vec![clip(&first, 1.0, None), clip(&first, 0.2, Some(0.3))]);
+    assert_eq!(state.show_sequence(two, true), []);
+    let wanted = (30..45).chain(6..15).collect::<Vec<_>>();
+
+    let file = scratch("sequence.mp4");
+    std::fs::remove_file(&file).ok();
+    state.export_video(&file, 5.0, None).unwrap().unwrap();
+    assert_eq!(seconds_exported(&file), wanted);
+
+    let shown = |state: &mut State, frame: usize| {
+        state.handle(Command::Seek(frame as f64 / 30.0));
+        state.seek();
+        counted(asset_pixel(state)[1])
+    };
+    for frame in [0, 14, 15, 23, 3, 20, 16, 14] {
+        assert_eq!(shown(&mut state, frame), wanted[frame], "frame {frame}");
+    }
+    // Played on from there, it goes over the cut, and after the last frame starts over.
+    let mut played = Vec::new();
+    // A hair on, so that the steps do not add up to just before a frame.
+    state.advance_video(0.001);
+    for _ in 0..12 {
+        state.advance_video(1.0 / 30.0);
+        played.push(counted(asset_pixel(&state)[1]));
+    }
+    assert_eq!(played[..9], wanted[15..24]);
+    assert!(played[9..].contains(&30), "{played:?}");
+
+    // A kept part goes by the sequence's time.
+    state.handle(Command::Trim(Trim::Set((
+        Some(13.0 / 30.0),
+        Some(16.0 / 30.0),
+    ))));
+    std::fs::remove_file(&file).ok();
+    state.export_video(&file, 5.0, None).unwrap().unwrap();
+    assert_eq!(seconds_exported(&file), wanted[13..17]);
+    std::fs::remove_file(&file).ok();
+    std::fs::remove_file(first).ok();
+}
+
+/// Both clips play on through a transition, each through its own look, and it takes its time
+/// out of theirs.
+#[test]
+fn a_transition_has_both_clips_in_it() {
+    let video = counting_video("sequence-transition.mp4");
+    let (mut state, _events) = headless();
+    let make = |seconds| {
+        let mut before = clip(&video, 0.0, Some(1.0));
+        before.passes = vec![only("r")];
+        before.change = leads(BOTH, seconds);
+        let mut after = clip(&video, 0.5, Some(1.0));
+        after.passes = vec![only("g")];
+        plan(vec![before, after])
+    };
+    // As long as the shader has it, and then as long as the sequence does.
+    for (seconds, frames) in [(None, 12), (Some(0.2), 6)] {
+        assert_eq!(state.show_sequence(make(seconds), true), []);
+        let playback = state.playback.as_ref().unwrap();
+        assert_eq!(
+            (playback.source.duration() * 30.0).round() as usize,
+            60 - frames
+        );
+        let starts = 30 - frames;
+        for frame in [starts - 1, starts, starts + 3, 29, 30, 40, starts + 1] {
+            state.handle(Command::Seek(frame as f64 / 30.0));
+            state.seek();
+            let [red, green, blue] = asset_pixel(&state);
+            if frame < 30 {
+                assert_eq!(counted(red), frame, "the first clip at {frame}");
+            } else {
+                assert_eq!(red, 0, "the first clip is over at {frame}");
+            }
+            if frame >= starts {
+                assert_eq!(counted(green), 15 + frame - starts, "the second at {frame}");
+            }
+            let done = match frame {
+                _ if frame < starts || frame >= 30 => 0.0,
+                _ => (frame - starts) as f32 / frames as f32,
+            };
+            assert!((f32::from(blue) / 255.0 - done).abs() < 0.01, "{blue}");
+        }
+    }
+    std::fs::remove_file(video).ok();
+}
+
+/// A clip's look is told the clip's own place and time, whatever is before it.
+#[test]
+fn a_look_goes_by_its_own_clip() {
+    let video = counting_video("sequence-look.mp4");
+    let picture = root().join("tests/fixtures/picture.png");
+    let (mut state, _events) = headless();
+    let mut second = clip(&picture, 0.0, Some(2.0));
+    second.passes = vec![PassSource {
+        source: "// @param grows 0->1 0 1
+fn shade(uv: vec2f) -> vec4f {
+    return vec4f(u.position / u.length, u.time / 2.0, params.grows, 1.0);
+}"
+        .to_string(),
+        values: Vec::new(),
+        off: false,
+    }];
+    let sequence = plan(vec![clip(&video, 0.0, Some(1.0)), second]);
+    assert_eq!(state.show_sequence(sequence, true), []);
+    for (time, along) in [(1.0, 0.0), (2.0, 0.5), (2.5, 0.75)] {
+        state.handle(Command::Seek(time));
+        state.seek();
+        for channel in asset_pixel(&state) {
+            let off = (f32::from(channel) / 255.0 - along).abs();
+            assert!(off < 0.01, "{:?} at {time}", asset_pixel(&state));
+        }
+    }
+    std::fs::remove_file(video).ok();
+}
+
+/// Clips of other shapes are laid over the frame, whose size is the first clip's or the
+/// sequence's own.
+#[test]
+fn clips_are_fitted_to_the_frame() {
+    let video = counting_video("sequence-fit.mp4");
+    let picture = root().join("tests/fixtures/picture.png");
+    let (mut state, _events) = headless();
+    let mut wide = clip(&picture, 0.0, Some(1.0));
+    wide.passes = vec![PassSource {
+        source: "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }".to_string(),
+        values: Vec::new(),
+        off: false,
+    }];
+    let white_rows = |state: &mut State, fit| {
+        let mut wide = wide.clone();
+        wide.fit = fit;
+        let sequence = plan(vec![clip(&video, 0.0, Some(0.5)), wide]);
+        assert_eq!(state.show_sequence(sequence, true), []);
+        assert_eq!((state.texture.width(), state.texture.height()), (64, 48));
+        state.handle(Command::Seek(1.0));
+        state.seek();
+        let encoder = state.device.create_command_encoder(&Default::default());
+        let pixels = state.read_back(encoder, &state.texture).unwrap();
+        // It is opaque, bars and all.
+        assert!(pixels.chunks_exact(4).all(|pixel| pixel[3] == 255));
+        pixels
+            .chunks_exact(64 * 4)
+            .filter(|row| row[32 * 4] == 255)
+            .count()
+    };
+    // The picture is 480 × 300, which across 64 pixels is 40 high.
+    assert_eq!(white_rows(&mut state, shader::Fit::Fit), 40);
+    assert_eq!(white_rows(&mut state, shader::Fit::Fill), 48);
+    assert_eq!(white_rows(&mut state, shader::Fit::Stretch), 48);
+
+    let mut sized = plan(vec![clip(&video, 0.0, None)]);
+    sized.size = Some((100, 50));
+    sized.rate = Some(10.0);
+    assert_eq!(state.show_sequence(sized, true), []);
+    assert_eq!((state.texture.width(), state.texture.height()), (100, 50));
+    // At a rate of its own, it shows the frame each of its frames falls on.
+    let file = scratch("sequence-rate.mp4");
+    std::fs::remove_file(&file).ok();
+    state.export_video(&file, 5.0, None).unwrap().unwrap();
+    let shown = seconds_exported(&file);
+    assert_eq!(shown.len(), 15);
+    std::fs::remove_file(&file).ok();
+    std::fs::remove_file(video).ok();
+}
+
+/// An edit goes on from where the sequence was, and one that cannot be played leaves the
+/// last one that could.
+#[test]
+fn a_sequence_is_edited_while_it_plays() {
+    let video = counting_video("sequence-edit.mp4");
+    let (mut state, events) = headless();
+    let first = plan(vec![clip(&video, 0.0, Some(1.0)), clip(&video, 0.5, None)]);
+    assert_eq!(state.show_sequence(first.clone(), true), []);
+    state.handle(Command::Paused(true));
+    state.handle(Command::Seek(0.5));
+    state.seek();
+    assert_eq!(counted(asset_pixel(&state)[1]), 15);
+
+    // The clips change places.
+    let mut turned = first.clone();
+    turned.clips.reverse();
+    assert_eq!(state.show_sequence(turned, false), []);
+    assert_eq!(counted(asset_pixel(&state)[1]), 30);
+
+    let lines = |problems: Vec<Problem>| {
+        problems
+            .into_iter()
+            .map(|problem| problem.line)
+            .collect::<Vec<_>>()
+    };
+    let broken = |change: &dyn Fn(&mut Plan)| {
+        let mut plan = first.clone();
+        plan.clips[1].line = 5;
+        change(&mut plan);
+        plan
+    };
+    let cases: [Plan; 6] = [
+        broken(&|plan| plan.clips[1].from = 9.0),
+        broken(&|plan| plan.clips[1].seconds = Some(9.0)),
+        broken(&|plan| plan.clips[1].path = scratch("nothing.mp4")),
+        broken(&|plan| {
+            let mut look = only("r");
+            look.source.push('}');
+            plan.clips[1].passes = vec![look];
+        }),
+        broken(&|plan| plan.clips[0].change = leads(BOTH, Some(1.2))),
+        // A shader that is no transition.
+        broken(&|plan| plan.clips[0].change = leads(&only("r").source, None)),
+    ];
+    for (case, line) in cases.into_iter().zip([5, 5, 5, 5, 2, 2]) {
+        assert_eq!(lines(state.show_sequence(case, false)), [line]);
+        assert_eq!(counted(asset_pixel(&state)[1]), 30, "it stays as it was");
+    }
+    // One that is opened with an error does not leave another in its place.
+    let case = broken(&|plan| plan.clips[1].from = 9.0);
+    assert_eq!(lines(state.show_sequence(case, true)), [5]);
+    assert!(state.playback.is_none());
+    assert!(matches!(
+        events
+            .try_iter()
+            .filter(|event| matches!(event, Event::Asset(_)))
+            .last(),
+        Some(Event::Asset(Err(_)))
+    ));
+    std::fs::remove_file(video).ok();
+}
+
+/// However many clips there are, only those on screen and the one that is next are held, and
+/// nothing is drawn while a sequence stands still.
+#[test]
+fn a_sequence_holds_only_the_clips_it_shows() {
+    let video = counting_video("sequence-many.mp4");
+    let picture = root().join("tests/fixtures/picture.png");
+    let (mut state, _events) = headless();
+    let clips = (0..12)
+        .map(|index| {
+            let path = if index % 3 == 2 { &picture } else { &video };
+            let mut clip = clip(path, 0.0, Some(1.2));
+            clip.change = (index < 11).then(|| leads(BOTH, None)).flatten();
+            clip
+        })
+        .collect();
+    assert_eq!(state.show_sequence(plan(clips), true), []);
+    let mut most = 0;
+    for _ in 0..200 {
+        state.advance_video(1.0 / 20.0);
+        let Some(Playback {
+            source: Source::Sequence(reel),
+            ..
+        }) = &state.playback
+        else {
+            panic!("it is a sequence");
+        };
+        most = most.max(reel.loaded());
+    }
+    assert!((2..=3).contains(&most), "{most} clips were held at once");
+
+    state.handle(Command::Paused(true));
+    state.dirty = false;
+    state.unpresented = false;
+    assert_eq!(state.time_until_next_frame(), None);
+    std::fs::remove_file(video).ok();
+}
+
+/// How long the preview is held up by each frame of a sequence, for a look at the numbers:
+/// `cargo test --release hitches -- --ignored --nocapture`.
+#[test]
+#[ignore = "it measures and has nothing to hold the result against"]
+fn sequence_hitches() {
+    let video = root().join("assets/mandelbrot.mp4");
+    let picture = root().join("assets/mandelbrot.png");
+    let push = std::fs::read_to_string(root().join("shaders/push.wgsl")).unwrap();
+    let (mut state, _events) = headless();
+    let clips = [&video, &picture, &video, &picture]
+        .into_iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let mut clip = clip(path, 0.0, Some(2.0));
+            clip.passes = vec![only("r")];
+            clip.change = (index < 3).then(|| leads(&push, Some(0.5))).flatten();
+            clip
+        })
+        .collect::<Vec<_>>();
+    let opened = Instant::now();
+    assert_eq!(state.show_sequence(plan(clips.clone()), true), []);
+    println!("opened in {:?}", opened.elapsed());
+    let edited = Instant::now();
+    assert_eq!(state.show_sequence(plan(clips), false), []);
+    println!("opened again after an edit in {:?}", edited.elapsed());
+    let mut times = (0..190)
+        .map(|frame| {
+            let start = Instant::now();
+            state.advance_video(1.0 / 30.0);
+            state
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            (start.elapsed(), frame)
+        })
+        .collect::<Vec<_>>();
+    times.sort();
+    println!("half the frames take up to {:?}", times[95].0);
+    println!("the longest: {:?}", &times[182..]);
+}
+
+/// Every transition in `shaders/` leads from one clip to the next: it starts as the first
+/// and is close to the second when it ends.
+#[test]
+fn every_transition_can_lead_to_the_next_clip() {
+    let picture = root().join("assets/mandelbrot.png");
+    let other = root().join("assets/test-pattern.png");
+    let (mut state, _events) = headless();
+    for shader in [
+        "transition",
+        "push",
+        "zoom-through",
+        "glitch-cut",
+        "luma-wipe",
+    ] {
+        let source = std::fs::read_to_string(root().join(format!("shaders/{shader}.wgsl")));
+        let mut before = clip(&picture, 0.0, Some(3.0));
+        before.change = leads(&source.unwrap(), Some(1.0));
+        let sequence = plan(vec![before, clip(&other, 0.0, Some(3.0))]);
+        assert_eq!(state.show_sequence(sequence, true), [], "{shader}");
+        let mut frame = |number: u32| {
+            state.handle(Command::Seek(f64::from(number) / 30.0));
+            state.seek();
+            let encoder = state.device.create_command_encoder(&Default::default());
+            state.read_back(encoder, &state.texture).unwrap()
+        };
+        let difference = |a: &[u8], b: &[u8]| {
+            let total: u64 = a
+                .iter()
+                .zip(b)
+                .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                .sum();
+            total as f64 / a.len() as f64
+        };
+        let (alone, starts, middle, over) = (frame(10), frame(60), frame(75), frame(90));
+        assert!(
+            difference(&alone, &starts) < 1.0,
+            "{shader} starts elsewhere"
+        );
+        assert!(difference(&alone, &middle) > 3.0, "{shader} does nothing");
+        assert!(difference(&over, &middle) > 3.0, "{shader} jumps");
+        let ends = frame(89);
+        assert!(
+            difference(&ends, &over) < difference(&middle, &over),
+            "{shader} does not get there"
+        );
+    }
+}

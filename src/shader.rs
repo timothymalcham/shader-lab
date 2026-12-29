@@ -10,7 +10,7 @@ pub const PASSTHROUGH: &str = "fn shade(uv: vec2f) -> vec4f { return src(uv); }"
 /// the part of the picture that is in view, which starts at `u.mouse` and is `u.tex_size` of
 /// the whole: this shader has no pointer and no second picture to need those for. Its second
 /// picture is the asset as it is, shown left of a line `u.time` of the way across the
-/// picture, and nowhere when that is below zero.
+/// picture, and nowhere when that is below zero. It is opaque whatever the shaders return.
 pub const SHOW: &str = "fn shade(uv: vec2f) -> vec4f {
     let at = u.mouse + uv * u.tex_size;
     let shaded = textureSample(src_tex, src_smp, at);
@@ -18,7 +18,7 @@ pub const SHOW: &str = "fn shade(uv: vec2f) -> vec4f {
     // How far right of the line this is, in pixels of the screen.
     let right = (at.x - u.time) * u.resolution.x;
     if u.time < 0.0 {
-        return shaded;
+        return vec4f(shaded.rgb, 1.0);
     }
     if abs(right) < 0.75 {
         return vec4f(1.0);
@@ -140,7 +140,7 @@ impl Fit {
         }
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    pub fn parse(text: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|fit| fit.text() == text)
     }
 
