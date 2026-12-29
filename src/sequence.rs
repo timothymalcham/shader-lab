@@ -15,6 +15,11 @@
 //! seconds = 0.5
 //! smear = 0.8
 //!
+//! [ocean.mp4]
+//! from = 4
+//! look = printed tv
+//! crt.curvature = 0.3
+//!
 //! [beach.jpg]
 //! seconds = 3
 //! look = slow-zoom
@@ -24,6 +29,9 @@
 //! The sections are in the order they play. One named after a file in `assets/` is a clip, and
 //! one named after a shader is the transition from the clip before it to the clip after it,
 //! which are both on screen while it lasts. Clips without one between them follow with a cut.
+//!
+//! A line like `crt.curvature` sets a parameter of one shader of a clip's look, for that clip
+//! alone. The second time a shader is in a look, it goes by `crt 2`.
 //!
 //! Unlike the other files of the library, this one is written by hand, so that whatever
 //! cannot be read in it is told with its line.
@@ -86,8 +94,40 @@ pub struct Clip {
     pub fit: Fit,
     /// The shaders it is drawn through, at its own size.
     pub passes: Vec<PassSource>,
+    /// Where they are from.
+    pub look: Option<ClipLook>,
     /// What leads from it to the clip after it. `None` is a cut.
     pub change: Option<Change>,
+}
+
+/// The look of a clip, or the shader it has instead, by the name in the file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipLook {
+    pub name: String,
+    /// One for each of the clip's passes.
+    pub passes: Vec<LookPass>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LookPass {
+    /// What the pass goes by in lines that set it, before the dot.
+    pub key: String,
+    /// What the look sets it to, without the clip's own lines.
+    pub saved: Vec<(String, String)>,
+}
+
+/// A pass of a look as it is put together for a clip.
+struct Dressed {
+    key: String,
+    source: String,
+    off: bool,
+    saved: Vec<(String, String)>,
+    own: Vec<(String, String)>,
+}
+
+/// What a line that sets the shader of a clip's look starts with, and what of it it sets.
+pub fn of_look(name: &str) -> Option<(&str, &str)> {
+    name.rsplit_once('.')
 }
 
 /// A transition from one clip to the next.
@@ -244,6 +284,7 @@ fn read_clip(section: Section, library: &Library, tell: &mut impl FnMut(usize, S
         seconds: (!video).then_some(STILL_SECONDS),
         fit: Fit::Fit,
         passes: Vec::new(),
+        look: None,
         change: None,
         path,
     };
@@ -252,6 +293,9 @@ fn read_clip(section: Section, library: &Library, tell: &mut impl FnMut(usize, S
     }
     let mut to = None;
     let mut seconds = None;
+    let mut look = None;
+    // The look can be named under the lines that set it.
+    let mut own = Vec::new();
     for Setting { line, name, value } in section.settings {
         match name {
             "from" | "to" if !video => tell(
@@ -268,25 +312,47 @@ fn read_clip(section: Section, library: &Library, tell: &mut impl FnMut(usize, S
                 _ => tell(line, format!("“{value}” is not a number of seconds")),
             },
             "look" => match read_look(value, library) {
-                Ok(passes) => clip.passes = passes,
-                Err(message) => tell(line, message),
+                Ok(passes) => look = Some((value, passes)),
+                Err(message) => {
+                    tell(line, message);
+                    look = Some((value, Vec::new()));
+                }
             },
             "fit" => match Fit::parse(value) {
                 Some(fit) => clip.fit = fit,
                 None => tell(line, "fit is fill, fit or stretch".to_string()),
             },
-            _ => tell(
-                line,
-                match video {
-                    true => {
-                        format!("there is no “{name}” for a clip: it has from, to, look and fit")
-                    }
-                    false => {
-                        format!("there is no “{name}” for a still: it has seconds, look and fit")
-                    }
-                },
-            ),
+            _ => own.push(Setting { line, name, value }),
         }
+    }
+    for Setting { line, name, value } in own {
+        if let Err(message) = set_look(look.as_mut(), name, value, video) {
+            tell(line, message);
+        }
+    }
+    if let Some((name, passes)) = look {
+        let (mut sources, mut kept) = (Vec::new(), Vec::new());
+        for pass in passes.into_iter().filter(|pass| !pass.off) {
+            let mut values = pass.own;
+            let set = |name: &String| values.iter().any(|(own, _)| own == name);
+            let rest = pass.saved.iter().filter(|(name, _)| !set(name));
+            let rest = rest.cloned().collect::<Vec<_>>();
+            values.extend(rest);
+            sources.push(PassSource {
+                source: pass.source,
+                values,
+                off: false,
+            });
+            kept.push(LookPass {
+                key: pass.key,
+                saved: pass.saved,
+            });
+        }
+        clip.passes = sources;
+        clip.look = Some(ClipLook {
+            name: name.to_string(),
+            passes: kept,
+        });
     }
     match (to, seconds) {
         (Some(_), Some((line, _))) => tell(
@@ -303,35 +369,116 @@ fn read_clip(section: Section, library: &Library, tell: &mut impl FnMut(usize, S
     clip
 }
 
+/// Sets what a line of a clip names of its look, or says why it cannot.
+fn set_look(
+    look: Option<&mut (&str, Vec<Dressed>)>,
+    name: &str,
+    value: &str,
+    video: bool,
+) -> Result<(), String> {
+    let has = |pass: &Dressed, name: &str| {
+        let params = shader::parse_params(&pass.source).unwrap_or_default();
+        params.into_iter().find(|param| param.name == name)
+    };
+    let Some((key, param)) = of_look(name) else {
+        // It may be meant for the look.
+        let pass = look.and_then(|(_, passes)| {
+            let mut passes = passes.iter();
+            passes.find(|pass| has(pass, name).is_some())
+        });
+        return Err(match (pass, video) {
+            (Some(pass), _) => format!("to set “{name}” of the look, write {}.{name}", pass.key),
+            (None, true) => {
+                format!("there is no “{name}” for a clip: it has from, to, look and fit")
+            }
+            (None, false) => {
+                format!("there is no “{name}” for a still: it has seconds, look and fit")
+            }
+        });
+    };
+    let Some((look, passes)) = look else {
+        return Err(format!("the clip has no look for “{name}” to set"));
+    };
+    if passes.is_empty() {
+        // The look itself is what is wrong.
+        return Ok(());
+    }
+    let Some(pass) = passes.iter_mut().find(|pass| pass.key == key) else {
+        return Err(format!("the look “{look}” has no “{key}”"));
+    };
+    let known = match param == shader::TEXTURE {
+        true => shader::parse_texture(&pass.source).is_ok_and(|texture| texture.is_some()),
+        false => match has(pass, param) {
+            Some(param) if param.kind.with_text(value).is_none() => {
+                return Err(format!("“{value}” is not a value for “{name}”"));
+            }
+            found => found.is_some(),
+        },
+    };
+    // What is wrong with the shader itself is told when it is compiled.
+    if !known && shader::parse_params(&pass.source).is_ok() {
+        return Err(format!("“{key}” has no “{param}”"));
+    }
+    // The last line holds, which is the one that the app changes.
+    pass.own.retain(|(own, _)| own != param);
+    pass.own.push((param.to_string(), value.to_string()));
+    Ok(())
+}
+
+/// How a clip names a shader for its look: by its file if there is a look of the same name.
+pub fn shader_look(name: &str, library: &Library) -> String {
+    match looks::path(&library.looks_dir, name).exists() {
+        true => format!("{name}{SHADER_EXTENSION}"),
+        false => name.to_string(),
+    }
+}
+
+/// What tells a shader from a look of the same name.
+const SHADER_EXTENSION: &str = ".wgsl";
+
 /// The passes of the look of a name, or of the shader of that name on its own.
-fn read_look(name: &str, library: &Library) -> Result<Vec<PassSource>, String> {
+fn read_look(name: &str, library: &Library) -> Result<Vec<Dressed>, String> {
     let saved = std::fs::read_to_string(looks::path(&library.looks_dir, name)).ok();
+    let shader = name.strip_suffix(SHADER_EXTENSION).unwrap_or(name);
     let passes = match saved {
         Some(text) => looks::parse(&text),
-        None if library.shader_path(name).is_some() => vec![looks::Pass {
-            shader: name.to_string(),
+        None if library.shader_path(shader).is_some() => vec![looks::Pass {
+            shader: shader.to_string(),
             off: false,
             values: None,
         }],
         None => return Err(format!("there is no look and no shader named “{name}”")),
     };
+    let mut before: Vec<String> = Vec::new();
     passes
         .into_iter()
-        .filter(|pass| !pass.off)
         .map(|pass| {
+            let earlier = before.iter().filter(|name| **name == pass.shader).count();
+            let key = match earlier {
+                0 => pass.shader.clone(),
+                _ => format!("{} {}", pass.shader, earlier + 1),
+            };
+            before.push(pass.shader.clone());
             let source = library
                 .shader_path(&pass.shader)
-                .and_then(|path| std::fs::read_to_string(path).ok())
-                .ok_or_else(|| {
-                    format!(
+                .and_then(|path| std::fs::read_to_string(path).ok());
+            let source = match source {
+                Some(source) => source,
+                // One that is switched off is not missed.
+                None if pass.off => String::new(),
+                None => {
+                    return Err(format!(
                         "the look “{name}” needs “{}”, which is not in shaders/",
                         pass.shader
-                    )
-                })?;
-            Ok(PassSource {
+                    ));
+                }
+            };
+            Ok(Dressed {
+                key,
                 source,
-                values: pass.values.unwrap_or_default(),
-                off: false,
+                off: pass.off,
+                saved: pass.values.unwrap_or_default(),
+                own: Vec::new(),
             })
         })
         .collect()
@@ -390,7 +537,11 @@ fn read_change(
             Some(param) if param.kind.with_text(value).is_none() => {
                 tell(line, format!("“{value}” is not a value for “{name}”"));
             }
-            Some(_) => change.values.push((name.to_string(), value.to_string())),
+            Some(_) => {
+                // The last line holds, which is the one that the app changes.
+                change.values.retain(|(other, _)| other != name);
+                change.values.push((name.to_string(), value.to_string()));
+            }
         }
     }
     Some(change)
@@ -505,9 +656,55 @@ seconds = 2
             [("soft".to_string(), "0.2->0.8".to_string())]
         );
         assert_eq!((second.seconds, second.fit), (Some(5.0), Fit::Fill));
+        let look = second.look.as_ref().unwrap();
+        assert_eq!((look.name.as_str(), look.passes.len()), ("dim", 1));
         assert_eq!(second.passes.len(), 1);
         assert!(second.change.is_none());
         assert_eq!((third.from, third.seconds), (0.0, Some(2.0)));
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn a_clip_sets_the_look_for_itself() {
+        let (root, library) = library("sequence-own");
+        let text = "\
+[a.mp4]
+dim.by = 0.7
+look = dark
+wipe.soft = 0.4
+dim 2.by = 0.1
+dim 2.by = 0.3
+
+[a.mp4]
+look = dark
+";
+        let plan = read(text, &library).unwrap();
+        let by = |clip: usize, pass: usize| {
+            let pass = &plan.clips[clip].passes[pass];
+            let mut params = shader::parse_params(&pass.source).unwrap();
+            shader::set_values(&mut params, &pass.values);
+            shader::number(&params, "by").unwrap()
+        };
+        assert_eq!((by(0, 0), by(0, 1)), (0.7, 0.3));
+        assert_eq!(
+            (by(1, 0), by(1, 1)),
+            (0.2, 0.5),
+            "the other keeps the look's"
+        );
+        let look = plan.clips[0].look.as_ref().unwrap();
+        let keys = look.passes.iter().map(|pass| pass.key.as_str());
+        assert_eq!(keys.collect::<Vec<_>>(), ["dim", "dim 2"]);
+        let saved = [("by".to_string(), "0.2".to_string())];
+        assert_eq!(look.passes[0].saved, saved);
+
+        // A look can have the name of a shader, and the extension tells them apart.
+        assert_eq!(shader_look("dim", &library), "dim");
+        std::fs::write(library.looks_dir.join("dim.look"), "[wipe]\n").unwrap();
+        assert_eq!(shader_look("dim", &library), "dim.wgsl");
+        for (name, key) in [("dim", "wipe"), ("dim.wgsl", "dim")] {
+            let plan = read(&format!("[b.png]\nlook = {name}"), &library).unwrap();
+            assert_eq!(plan.clips[0].look.as_ref().unwrap().passes[0].key, key);
+        }
         std::fs::remove_dir_all(root).ok();
     }
 
@@ -538,6 +735,16 @@ seconds = 2
             [3, 4, 5]
         );
         assert_eq!(lines("[a.mp4]\n[nothing]\n[b.png]"), [2]);
+        // What sets a look has to name something of it.
+        assert_eq!(lines("[a.mp4]\ndim.by = 1"), [2]);
+        assert_eq!(
+            lines(
+                "[a.mp4]\nlook = dim\nwipe.soft = 1\ndim.hue = 1\ndim.by = red\n\
+                 dim.@texture = b.png\nby = 1"
+            ),
+            [3, 4, 5, 6, 7]
+        );
+        assert_eq!(lines("[a.mp4]\nlook = none\ndim.by = 1"), [2]);
         std::fs::remove_dir_all(root).ok();
     }
 

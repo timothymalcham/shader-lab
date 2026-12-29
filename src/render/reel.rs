@@ -76,6 +76,26 @@ enum Picture {
     Failed,
 }
 
+/// Whether two clips show the same through the same.
+fn is_same(one: &ClipPlan, other: &ClipPlan) -> bool {
+    one.passes == other.passes && is_set_apart(one, other)
+}
+
+/// Whether two clips differ at most in what the shaders of their looks are set to.
+fn is_set_apart(one: &ClipPlan, other: &ClipPlan) -> bool {
+    let shaders = |clip: &ClipPlan| {
+        let passes = clip.passes.iter();
+        passes
+            .map(|pass| {
+                // Another second picture has to be read, which can fail.
+                let texture = shader::chosen_texture(&pass.source, &pass.values);
+                (pass.source.clone(), texture, pass.off)
+            })
+            .collect::<Vec<_>>()
+    };
+    (&one.path, one.modified) == (&other.path, other.modified) && shaders(one) == shaders(other)
+}
+
 /// A state for the new reel: one to go on using from the old, or a new one.
 enum Made {
     Kept(usize),
@@ -157,22 +177,27 @@ impl Reel {
 
         // The clips' looks, and the transitions between them.
         let same_sides = old_sides.is_some();
-        let mut made = Vec::new();
+        // A clip that is as it was goes before one whose look is only set to something else,
+        // which is no reason to compile it or read the file again.
+        let find = |clip: &ClipPlan, used: &[usize], same: fn(&ClipPlan, &ClipPlan) -> bool| {
+            let old = old.as_ref()?;
+            (0..old.parts.len()).find(|at| !used.contains(at) && same(&old.plan.clips[*at], clip))
+        };
+        let mut kept_parts = vec![None; plan.clips.len()];
         let mut used = Vec::new();
+        for same in [is_same, is_set_apart] {
+            for (clip, kept) in plan.clips.iter().zip(&mut kept_parts) {
+                if kept.is_none() {
+                    *kept = find(clip, &used, same);
+                    used.extend(*kept);
+                }
+            }
+        }
+        let mut made = Vec::new();
         let mut used_changes = Vec::new();
         for (index, clip) in plan.clips.iter().enumerate() {
-            let same = |other: &ClipPlan| {
-                (&other.path, other.modified, &other.passes)
-                    == (&clip.path, clip.modified, &clip.passes)
-            };
-            let kept = old.as_ref().and_then(|old| {
-                (0..old.parts.len()).find(|at| !used.contains(at) && same(&old.plan.clips[*at]))
-            });
-            let state = match kept {
-                Some(at) => {
-                    used.push(at);
-                    Made::Kept(at)
-                }
+            let state = match kept_parts[index] {
+                Some(at) => Made::Kept(at),
                 None => {
                     let mut state = host.sibling();
                     for result in state.set_chain(clip.passes.clone(), true) {
@@ -294,7 +319,8 @@ impl Reel {
             let (mut state, picture) = match state {
                 Made::New(state) => (*state, Picture::Away),
                 Made::Kept(at) => {
-                    let part = kept[at].take().expect(once);
+                    let mut part = kept[at].take().expect(once);
+                    part.state.set_chain(clip.passes.clone(), false);
                     (part.state, part.picture)
                 }
             };
@@ -458,6 +484,13 @@ impl Reel {
             _ => after.draw(frame, rate, output, self.size),
         }
         result
+    }
+
+    /// The compiled shader each clip is drawn through first.
+    #[cfg(test)]
+    pub(super) fn pipelines(&self) -> Vec<Option<wgpu::RenderPipeline>> {
+        let first = |part: &Part| part.state.passes[0].pipeline.clone();
+        self.parts.iter().map(first).collect()
     }
 
     /// How many clips hold a picture.

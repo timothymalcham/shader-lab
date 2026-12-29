@@ -26,9 +26,9 @@ fit = fill
 To change the order, move a section, or swap the names of two.
 
 The strip under the preview in the app does the same by dragging: it adds, moves, trims and
-takes out clips, cuts them in two, puts transitions between them and sets those, and writes
-that here. A clip moves with its own lines and the notes right above it. Transitions stay in
-their places, and lead between the clips that are there now.
+takes out clips, cuts them in two, gives them looks, puts transitions between them and sets
+those, and writes that here. A clip moves with its own lines and the notes right above it.
+Transitions stay in their places, and lead between the clips that are there now.
 
 ## The whole sequence
 
@@ -55,7 +55,28 @@ included, or a whole path from `/`. The same file can be in a sequence many time
 A look draws at the clip's own size before the clip is fitted to the frame, just as it does
 over the clip alone. Its clock, and the place that `fade` and `slow-zoom` go by, are those of
 the clip and not of the sequence. A shader named by itself has the values its file has, which
-its sliders in the app change. Save a look to give a clip values of its own.
+its sliders in the app change.
+
+### Setting the look for one clip
+
+A line with a dot sets one parameter of one shader of the look, for this clip and no other:
+
+```text
+[ocean.mp4]
+look = printed tv
+halftone.cell = 6
+crt.curvature = 0.1->0.4
+```
+
+Before the dot is the shader as `shaders/` lists it, also where the look is a shader by
+itself. If a look has the same shader more than once, the second goes by `crt 2` and the third
+by `crt 3`. After it is the name of a parameter, with a value as the shader's file spells it;
+`0.1->0.4` goes from one to the other over the clip. `@texture` is the second picture, and
+`@fit`, `@offset` and `@speed` are how it is shown. What has no line is as the look has it, and
+follows the look when that changes.
+
+If a look and a shader have the same name, `look = crt` is the look and `look = crt.wgsl` the
+shader.
 
 ## Transitions
 

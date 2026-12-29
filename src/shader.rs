@@ -348,7 +348,7 @@ pub fn set_values(params: &mut [Param], values: &[(String, String)]) {
 }
 
 /// What the second picture goes by among a pass's own values. No parameter can have the name.
-const TEXTURE: &str = "@texture";
+pub const TEXTURE: &str = "@texture";
 
 /// The second picture of a pass with values of its own: the one they name, or else the
 /// shader's. `None` for a shader that reads no second picture.

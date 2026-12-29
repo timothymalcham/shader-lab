@@ -1869,6 +1869,7 @@ fn clip(path: &Path, from: f64, seconds: Option<f64>) -> crate::sequence::Clip {
         seconds,
         fit: shader::Fit::Fit,
         passes: Vec::new(),
+        look: None,
         change: None,
     }
 }
@@ -2261,6 +2262,56 @@ fn a_transition_follows_its_sliders() {
     assert_eq!(red(Some("1"), false), 255);
     assert_eq!(red(None, false), 51);
     assert_eq!(red(Some("0.6"), true), 153);
+}
+
+/// Clips of one picture through one shader are each set for themselves, while they play, and
+/// draw what they do when the sequence is opened that way.
+#[test]
+fn clips_set_a_look_for_themselves() {
+    let picture = root().join("tests/fixtures/picture.png");
+    let source = "// @param tint 0.2 0 1\n\
+                  fn shade(uv: vec2f) -> vec4f { return vec4f(params.tint); }";
+    let make = |tints: &[&str]| {
+        let clips = tints.iter().map(|tint| {
+            let mut clip = clip(&picture, 0.0, Some(1.0));
+            clip.passes = vec![PassSource {
+                source: source.to_string(),
+                values: vec![("tint".to_string(), tint.to_string())],
+                off: false,
+            }];
+            clip
+        });
+        plan(clips.collect())
+    };
+    let shown = |state: &mut State, tints: &[&str], restart| {
+        assert_eq!(state.show_sequence(make(tints), restart).0, []);
+        (0..tints.len())
+            .map(|clip| {
+                state.handle(Command::Seek(clip as f64 + 0.5));
+                state.seek();
+                asset_pixel(state)[0]
+            })
+            .collect::<Vec<_>>()
+    };
+    let compiled = |state: &State| match &state.playback.as_ref().unwrap().source {
+        Source::Sequence(reel) => reel.pipelines(),
+        Source::Video(_) => panic!("it is a sequence"),
+    };
+    let (mut state, _events) = headless();
+    assert_eq!(shown(&mut state, &["0.2", "0.6"], true), [51, 153]);
+    let before = compiled(&state);
+    // Moving a slider compiles nothing, and leaves the other clip alone.
+    assert_eq!(shown(&mut state, &["0.2", "1"], false), [51, 255]);
+    assert_eq!(shown(&mut state, &["0", "1"], false), [0, 255]);
+    assert!(compiled(&state) == before);
+    // A clip that was there keeps its own when another is taken out or put before it.
+    assert_eq!(shown(&mut state, &["1"], false), [255]);
+    assert!(compiled(&state)[0] == before[1]);
+    assert_eq!(
+        shown(&mut state, &["0.6", "1", "0->1"], false),
+        [153, 255, 128]
+    );
+    assert!(compiled(&state)[1] == before[1]);
 }
 
 /// However many clips there are, only those on screen and the one that is next are held, and

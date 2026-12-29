@@ -1,10 +1,11 @@
 //! Changes to the text of a sequence that the strip in the window makes: a clip put in, moved,
-//! trimmed, cut in two or taken out, and a transition put in, set or taken out. Everything else in the text stays as it was written, notes and empty
-//! lines included.
+//! trimmed, cut in two, given a look or taken out, and a transition put in, set or taken out.
+//! Everything else in the text stays as it was written, notes and empty lines included.
 //!
 //! Clips are counted from zero, and transitions are not counted. A gap is counted by the clip
 //! after it, so that the last one has the number of clips there are.
 
+use super::of_look;
 use crate::{
     render,
     strip::{Cut, Edge, Spot},
@@ -247,6 +248,34 @@ pub fn has(text: &str, spot: Spot, name: &str) -> bool {
     setting(text, spot, name).is_some()
 }
 
+/// Gives a clip a look, or takes the one it has. What the clip set of another look goes with it.
+pub fn dress(text: &str, index: usize, look: Option<&str>) -> String {
+    let spot = Spot::Clip(index);
+    let old = setting(text, spot, "look").map(|(_, value)| &text[value]);
+    if old == look {
+        return text.to_string();
+    }
+    set(&undress(text, index, ""), spot, "look", look)
+}
+
+/// Takes out what a clip sets of its look, of the shaders whose lines start with `key`.
+pub fn undress(text: &str, index: usize, key: &str) -> String {
+    let mut text = text.to_string();
+    let own = |text: &str| {
+        let block = find(text, Spot::Clip(index))?;
+        text.get(block.body..block.range.end)?
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .filter_map(|line| Some(line.split_once('=')?.0.trim()))
+            .find(|name| of_look(name).is_some_and(|(of, _)| key.is_empty() || of == key))
+            .map(str::to_string)
+    };
+    while let Some(name) = own(&text) {
+        text = set(&text, Spot::Clip(index), &name, None);
+    }
+    text
+}
+
 /// Has the transition after a clip take a number of seconds.
 pub fn stretch(text: &str, index: usize, seconds: f64) -> String {
     set(text, Spot::Change(index), "seconds", Some(&number(seconds)))
@@ -331,16 +360,20 @@ fn set(text: &str, spot: Spot, name: &str, value: Option<&str>) -> String {
         (Some((line, _)), None) => text.replace_range(line, ""),
         (None, None) => {}
         (None, Some(value)) => {
-            // `to` goes under `from`, what a transition is set to under how long it takes, and
-            // everything else right under the name.
-            let above = match (spot, name) {
-                (Spot::Clip(_), "to") => Some("from"),
-                (Spot::Change(_), _) => Some("seconds"),
-                _ => None,
+            // `to` goes under `from`, a look under both, what is set of either a look or a
+            // transition under that, and everything else right under the name.
+            let above: &[&str] = match (spot, name) {
+                (Spot::Clip(_), "to") => &["from"],
+                (Spot::Clip(_), "look") => &["from", "to", "seconds"],
+                (Spot::Clip(_), name) if of_look(name).is_some() => &["look"],
+                (Spot::Change(_), _) => &["seconds"],
+                _ => &[],
             };
             let above = above
-                .and_then(|above| setting(&text, spot, above))
-                .map(|(line, _)| line.end);
+                .iter()
+                .filter_map(|above| setting(&text, spot, above))
+                .map(|(line, _)| line.end)
+                .max();
             if let Some(at) = above.or_else(|| find(&text, spot).map(|block| block.body)) {
                 let line = format!("{name} = {value}\n");
                 let line = match text[..at].ends_with('\n') {
@@ -605,5 +638,47 @@ seconds = 3
             split("[a.mp4]\nseconds = 3", 0, [cut(0.0, 1.0), cut(1.0, 2.0)]),
             "[a.mp4]\nseconds = 1\n\n[a.mp4]\nfrom = 1\nseconds = 2"
         );
+    }
+
+    #[test]
+    fn a_clip_is_given_a_look_and_sets_it() {
+        let look = |text: &str, index| {
+            let (_, value) = setting(text, Spot::Clip(index), "look")?;
+            Some(text[value].to_string())
+        };
+        let text = dress(TEXT, 0, Some("printed tv"));
+        assert!(text.contains("from = 1\nto = 4\nlook = printed tv\n# A note of its own.\n"));
+        assert_eq!(dress(&text, 0, None), TEXT);
+
+        let set = put(&text, Spot::Clip(0), "crt.curvature", "0.3");
+        let set = put(&set, Spot::Clip(0), "crt 2.glow", "1");
+        let lines = "look = printed tv\ncrt 2.glow = 1\ncrt.curvature = 0.3\n# A note";
+        assert!(set.contains(lines), "{set}");
+        let again = put(&set, Spot::Clip(0), "crt.curvature", "0.4");
+        assert_eq!(again, set.replace("0.3", "0.4"));
+
+        // The same look again keeps what is set of it, and another does not.
+        assert_eq!(dress(&set, 0, Some("printed tv")), set);
+        assert_eq!(
+            dress(&set, 0, Some("dim")),
+            text.replace("printed tv", "dim")
+        );
+        assert_eq!(undress(&set, 0, ""), text);
+        let one = undress(&set, 0, "crt");
+        assert_eq!(one, set.replace("crt.curvature = 0.3\n", ""));
+
+        // A file without a line break at its end, and a clip without a line of its own.
+        let text = dress("[a.mp4]", 0, Some("dim"));
+        let set = put(&text, Spot::Clip(0), "dim.by", "1");
+        assert_eq!(set, "[a.mp4]\nlook = dim\ndim.by = 1\n");
+        assert_eq!(
+            look(&dress(TEXT, 1, Some("dim")), 1).as_deref(),
+            Some("dim")
+        );
+        assert_eq!(dress(TEXT, 9, Some("dim")), TEXT);
+
+        // Both halves of a clip that is cut have it.
+        let halves = split(&set, 0, [cut(0.0, 1.0), cut(1.0, 1.0)]);
+        assert_eq!(halves.matches("look = dim\ndim.by = 1").count(), 2);
     }
 }

@@ -150,6 +150,7 @@ struct Track {
 /// A clip in the strip as it is written there.
 struct ClipLabel {
     name: String,
+    look: Option<String>,
     /// The transition to the next clip.
     change: Option<String>,
 }
@@ -200,6 +201,31 @@ impl Render for ChangeDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         dragged(&self.name, cx)
     }
+}
+
+/// A look, or a shader by itself, on its way to a clip in the strip.
+#[derive(Clone)]
+struct LookDrag {
+    name: String,
+    /// How a clip names it.
+    look: String,
+}
+
+impl Render for LookDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        dragged(&self.name, cx)
+    }
+}
+
+/// What the sliders under the text of a sequence set: a transition, or a shader of the look of
+/// a clip.
+struct Target<'a> {
+    spot: Spot,
+    /// What the names of its lines start with.
+    prefix: String,
+    /// Its parameters without what the sequence sets.
+    params: Vec<Param>,
+    values: &'a [(String, String)],
 }
 
 /// The name of what is dragged, at the pointer.
@@ -299,11 +325,15 @@ pub struct Lab {
     layout_id: u64,
     labels: Vec<ClipLabel>,
     /// The clip or the transition of the strip that was last clicked. The sliders under the
-    /// text of a sequence are those of the transition.
+    /// text of a sequence are those of the transition, or of the clip's look.
     spot: Option<Spot>,
+    /// The shader of that look that has its sliders shown.
+    look_pass: usize,
     hold: Option<Hold>,
     /// The gap that a file or a shader being dragged over the strip would go in.
     drop_gap: Option<usize>,
+    /// The clip that a look being dragged over the strip would go on.
+    drop_clip: Option<usize>,
     /// The slider that was moved on while the preview was busy with its last move.
     param_waiting: Option<usize>,
     /// Why a key did nothing, in the place of the status for a while.
@@ -510,8 +540,10 @@ impl Lab {
             layout_id: 0,
             labels: Vec::new(),
             spot: None,
+            look_pass: 0,
             hold: None,
             drop_gap: None,
+            drop_clip: None,
             param_waiting: None,
             note: None,
             note_over: None,
@@ -781,7 +813,7 @@ impl Lab {
             self.sequence_since = self.sequence_id;
         }
         self.show_sequence(&text, cx);
-        self.show_change(window, cx);
+        self.show_target(window, cx);
         cx.notify();
     }
 
@@ -1012,6 +1044,7 @@ impl Lab {
                         .iter()
                         .map(|clip| ClipLabel {
                             name: name(&clip.path),
+                            look: clip.look.as_ref().map(|look| look.name.clone()),
                             change: clip.change.as_ref().map(|change| change.shader.clone()),
                         })
                         .collect();
@@ -1032,7 +1065,7 @@ impl Lab {
                 }
                 match self.param_waiting.take() {
                     Some(index) => self.show_param(index, cx),
-                    None => self.show_change(window, cx),
+                    None => self.show_target(window, cx),
                 }
             }
             Event::Cut(time) => self.cut_clip(time, window, cx),
@@ -1288,6 +1321,17 @@ impl Lab {
     /// of a parameter, it goes into the look when the pass is of one, and otherwise into the
     /// shader's file.
     fn set_texture(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sequence_open {
+            if let (Some((index, _, look)), Some(text)) =
+                (self.selected_pass(), self.sequence_text(cx))
+                && self.second().as_ref() != Some(&name)
+            {
+                let line = format!("{}.{}", look.key, shader::TEXTURE);
+                let text = edit::put(&text, Spot::Clip(index), &line, &name);
+                self.change_sequence(text, window, cx);
+            }
+            return;
+        }
         let source = self.editor.read(cx).value().to_string();
         let Some(pass) = self.chain.get_mut(self.pass) else {
             return;
@@ -1705,9 +1749,83 @@ impl Lab {
             )
     }
 
+    /// What the sliders of the selected clip's look are of, and what to do with it.
+    fn render_look_title(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (index, clip, look) = self.selected_look().filter(|_| self.sequence_open)?;
+        let shown = self.look_pass.min(look.passes.len().saturating_sub(1));
+        // Lines of the clip's own add to what the look has, or stand in for it.
+        let is_set = |at: usize| {
+            let (pass, look) = (clip.passes.get(at), look.passes.get(at));
+            pass.zip(look)
+                .is_some_and(|(pass, look)| pass.values != look.saved)
+        };
+        let passes = (look.passes.len() > 1).then(|| {
+            div().flex().flex_wrap().flex_none().gap_1().children(
+                look.passes.iter().enumerate().map(|(at, pass)| {
+                    let mark = if is_set(at) { " •" } else { "" };
+                    Button::new(("look-pass", at))
+                        .label(format!("{}{mark}", pass.key))
+                        .ghost()
+                        .xsmall()
+                        .selected(at == shown)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_look_pass(at, window, cx);
+                        }))
+                }),
+            )
+        });
+        let name = self.labels.get(index).map(|label| label.name.as_str());
+        let title = format!("{} on {}", look.name, name.unwrap_or("the clip"));
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pb_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(title),
+                        )
+                        .when(is_set(shown), |this| {
+                            this.child(
+                                Button::new("reset-look")
+                                    .label("Reset")
+                                    .ghost()
+                                    .xsmall()
+                                    .tooltip("Go back to the values it has everywhere else")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reset_look(window, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("undress-clip")
+                                .label("Take off")
+                                .ghost()
+                                .xsmall()
+                                .tooltip("Show the clip as it is")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.dress_clip(index, None, window, cx);
+                                })),
+                        ),
+                )
+                .children(passes),
+        )
+    }
+
     /// The menu that picks the second picture of the shader on screen, if it reads one.
     fn render_texture(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
-        let current = self.chain.get(self.pass)?.texture()?;
+        let current = self.second()?;
         let theme = cx.theme();
         // An asset from outside the folder goes by its whole path.
         let names = self
@@ -2207,37 +2325,71 @@ impl Lab {
         Some((index, clip.change.as_ref()?))
     }
 
-    /// Puts the sliders of the selected transition under the text of the sequence, or none.
-    fn show_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The look of the clip that is selected in the strip, with what it is drawn through.
+    fn selected_look(&self) -> Option<(usize, &sequence::Clip, &sequence::ClipLook)> {
+        let Some(Spot::Clip(index)) = self.spot else {
+            return None;
+        };
+        let clip = self.plan.as_ref()?.clips.get(index)?;
+        Some((index, clip, clip.look.as_ref()?))
+    }
+
+    /// The shader of the selected clip's look whose sliders are shown.
+    fn selected_pass(&self) -> Option<(usize, &PassSource, &sequence::LookPass)> {
+        let (index, clip, look) = self.selected_look()?;
+        let at = self.look_pass.min(look.passes.len().checked_sub(1)?);
+        Some((index, clip.passes.get(at)?, look.passes.get(at)?))
+    }
+
+    fn target(&self) -> Option<Target<'_>> {
+        if let Some((index, change)) = self.selected_change() {
+            return Some(Target {
+                spot: Spot::Change(index),
+                prefix: String::new(),
+                params: shader::transition_params(&change.source),
+                values: &change.values,
+            });
+        }
+        let (index, pass, look) = self.selected_pass()?;
+        let mut params = shader::parse_params(&pass.source).unwrap_or_default();
+        shader::set_values(&mut params, &look.saved);
+        Some(Target {
+            spot: Spot::Clip(index),
+            prefix: format!("{}.", look.key),
+            params,
+            values: &pass.values,
+        })
+    }
+
+    /// Puts the sliders of what is selected in the strip under the text of the sequence.
+    fn show_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.sequence_open {
             return;
         }
-        let params = self.selected_change().map(|(_, change)| {
-            let mut params = shader::transition_params(&change.source);
-            shader::set_values(&mut params, &change.values);
+        let params = self.target().map(|target| {
+            let mut params = target.params;
+            shader::set_values(&mut params, target.values);
             params
         });
         self.set_params(params.unwrap_or_default(), window, cx);
     }
 
-    /// The sequence with a slider of the selected transition where it is now.
+    /// The sequence with a slider where it is now.
     fn param_text(&self, index: usize, cx: &App) -> Option<String> {
         let (param, _) = self.params.get(index)?;
-        let (at, change) = self.selected_change()?;
+        let target = self.target()?;
         let text = self.sequence_text(cx)?;
-        let spot = Spot::Change(at);
-        // What the shader's file has goes without saying.
+        let name = format!("{}{}", target.prefix, param.name);
+        // What the shader's file or the look has goes without saying.
         let same = |own: &Param| own.name == param.name && own.kind == param.kind;
-        if !edit::has(&text, spot, &param.name)
-            && shader::transition_params(&change.source).iter().any(same)
-        {
+        if !edit::has(&text, target.spot, &name) && target.params.iter().any(same) {
             return Some(text);
         }
-        Some(edit::put(&text, spot, &param.name, &param.kind.text()))
+        Some(edit::put(&text, target.spot, &name, &param.kind.text()))
     }
 
-    /// Shows the selected transition with a slider where it is now. The text is left as it is
-    /// until the slider is let go of.
+    /// Shows the sequence with a slider where it is now. The text is left as it is until the
+    /// slider is let go of.
     fn show_param(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.layout_id != self.sequence_id {
             self.param_waiting = Some(index);
@@ -2246,12 +2398,89 @@ impl Lab {
         }
     }
 
+    /// The second picture of the shader whose sliders are shown, if it reads one.
+    fn second(&self) -> Option<String> {
+        if !self.sequence_open {
+            return self.chain.get(self.pass)?.texture();
+        }
+        // That of a transition is the clip after it.
+        let (_, pass, _) = self.selected_pass()?;
+        shader::chosen_texture(&pass.source, &pass.values)
+    }
+
+    fn select_look_pass(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.look_pass = at;
+        self.param_waiting = None;
+        self.show_target(window, cx);
+        cx.notify();
+    }
+
+    /// Has the selected clip draw through the look as it is saved again.
+    fn reset_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some((index, _, look)), Some(text)) = (self.selected_pass(), self.sequence_text(cx))
+        else {
+            return;
+        };
+        let text = edit::undress(&text, index, &look.key);
+        self.change_sequence(text, window, cx);
+    }
+
+    /// Follows a look that is dragged over the strip.
+    fn drag_look(
+        &mut self,
+        position: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let along = f64::from(position.x - bounds.origin.x) / f64::from(bounds.size.width);
+        let clip = self
+            .layout_now()
+            .filter(|_| bounds.contains(&position))
+            .and_then(|layout| layout.clip_at(along * f64::from(layout.frames())));
+        if self.drop_clip != clip {
+            self.drop_clip = clip;
+            cx.notify();
+        }
+    }
+
+    /// Gives a clip a look, or with `None` takes the one it has.
+    fn dress_clip(
+        &mut self,
+        index: usize,
+        look: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(layout), Some(text)) = (self.layout_now(), self.sequence_text(cx)) else {
+            return;
+        };
+        // The clip is gone to if it is not on screen by itself already.
+        let time = match self.paused {
+            true => layout.middle(index),
+            false => layout.time_at(index, Edge::Start),
+        };
+        let there = self.paused && layout.is_alone(index, self.position);
+        self.spot = Some(Spot::Clip(index));
+        self.look_pass = 0;
+        self.strip_focus.focus(window, cx);
+        let text = edit::dress(&text, index, look);
+        self.change_sequence(text.clone(), window, cx);
+        self.show_in_text(&text, Spot::Clip(index), cx);
+        if !there {
+            self.go_to(time);
+        }
+        self.show_target(window, cx);
+        cx.notify();
+    }
+
     fn clear_strip(&mut self) {
         self.layout = None;
         self.labels.clear();
         self.spot = None;
+        self.look_pass = 0;
         self.hold = None;
         self.drop_gap = None;
+        self.drop_clip = None;
         self.param_waiting = None;
         self.position = 0.0;
         self.strip_edits.clear();
@@ -2350,7 +2579,7 @@ impl Lab {
     ) {
         self.strip_focus.focus(window, cx);
         self.hold = None;
-        self.spot = None;
+        let before = self.spot.take();
         if let (Some(layout), Some(text)) = (self.layout_now().cloned(), self.sequence_text(cx)) {
             let in_frames = f64::from(layout.frames()) / f64::from(bounds.size.width.max(px(1.)));
             let at = f64::from(position.x - bounds.origin.x) * in_frames;
@@ -2374,7 +2603,10 @@ impl Lab {
                 });
             }
         }
-        self.show_change(window, cx);
+        if self.spot != before {
+            self.look_pass = 0;
+        }
+        self.show_target(window, cx);
         cx.notify();
     }
 
@@ -2519,7 +2751,7 @@ impl Lab {
                 Spot::Change(index) => edit::join(&text, index),
             };
             self.change_sequence(text, window, cx);
-            self.show_change(window, cx);
+            self.show_target(window, cx);
         }
     }
 
@@ -2646,7 +2878,15 @@ impl Lab {
                     (true, Some(_)) => {
                         format!("{:.2}–{:.2} s", place.from, place.from + place.seconds)
                     }
-                    _ => format!("{:.2} s", place.seconds),
+                    _ => match &label.look {
+                        Some(look) => format!("{:.2} s · {look}", place.seconds),
+                        None => format!("{:.2} s", place.seconds),
+                    },
+                };
+                // Where a look would go is marked as what is selected is.
+                let selected = match self.drop_clip {
+                    Some(clip) => clip == index,
+                    None => selected,
                 };
                 div()
                     .absolute()
@@ -2922,6 +3162,14 @@ impl Lab {
                         this.drag_change(event.event.position, event.bounds, cx);
                     }),
                 )
+                .on_drag_move(cx.listener(|this, event: &DragMoveEvent<LookDrag>, _, cx| {
+                    this.drag_look(event.event.position, event.bounds, cx);
+                }))
+                .on_drop(cx.listener(|this, drag: &LookDrag, window, cx| {
+                    if let Some(index) = this.drop_clip.take() {
+                        this.dress_clip(index, Some(&drag.look), window, cx);
+                    }
+                }))
                 .on_drop(cx.listener(|this, drag: &ChangeDrag, window, cx| {
                     this.drop_change(drag, window, cx);
                 }))
@@ -3564,9 +3812,7 @@ impl Lab {
         let has_second = texture.is_some();
         // Only a video can be timed.
         let second_moves = self
-            .chain
-            .get(self.pass)
-            .and_then(ChainPass::texture)
+            .second()
             .is_some_and(|name| render::is_video(Path::new(&name)));
         let rows = self
             .library
@@ -3588,8 +3834,20 @@ impl Lab {
                         name: name.clone(),
                         seconds: *seconds,
                     });
+                // Any other goes on a clip.
+                let look = (self.sequence.is_some() && change.is_none()).then(|| LookDrag {
+                    look: sequence::shader_look(&name, &self.library),
+                    name: name.clone(),
+                });
                 let (path, added) = (path.clone(), path.clone());
                 row(("shader", index), name, selected, cx)
+                    .when_some(look, |row, look| {
+                        row.on_drag(look, |look, _, _, cx| cx.new(|_| look.clone()))
+                            .tooltip(|window, cx| {
+                                let tip = "Drag it onto a clip to draw the clip through it";
+                                gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+                            })
+                    })
                     .when_some(change, |row, change| {
                         row.on_drag(change, |change, _, _, cx| cx.new(|_| change.clone()))
                             .tooltip(|window, cx| {
@@ -3625,7 +3883,18 @@ impl Lab {
                     true => format!("{} •", look.name),
                     false => look.name.clone(),
                 };
+                let drag = self.sequence.is_some().then(|| LookDrag {
+                    name: look.name.clone(),
+                    look: look.name.clone(),
+                });
                 row(("look", index), name, open || active, cx)
+                    .when_some(drag, |row, look| {
+                        row.on_drag(look, |look, _, _, cx| cx.new(|_| look.clone()))
+                            .tooltip(|window, cx| {
+                                let tip = "Drag it onto a clip to draw the clip through it";
+                                gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+                            })
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_look(index, window, cx);
                     }))
@@ -3705,6 +3974,7 @@ impl Lab {
                     change.shader, from.name, to.name
                 ))
             });
+        let look_title = self.render_look_title(cx);
         let edited_look = self
             .looks
             .iter()
@@ -3781,9 +4051,13 @@ impl Lab {
                     })
                     // A sequence with an error is not in the preview to be changed.
                     .when(
-                        texture.is_some()
-                            || !self.params.is_empty()
-                                && !(self.sequence_open && !self.problems.is_empty()),
+                        match self.sequence_open {
+                            true => {
+                                self.problems.is_empty()
+                                    && (change_title.is_some() || look_title.is_some())
+                            }
+                            false => texture.is_some() || !self.params.is_empty(),
+                        },
                         |this| {
                         this.child(
                             div()
@@ -3811,6 +4085,7 @@ impl Lab {
                                             .child(title),
                                     )
                                 })
+                                .children(look_title)
                                 .when(self.pass_has_own_values(), |this| {
                                     this.child(
                                         div()
@@ -3875,9 +4150,10 @@ impl Lab {
                                                                         .ghost()
                                                                         .xsmall()
                                                                         .selected(to.is_some())
-                                                                        .tooltip(match self.sequence_open {
-                                                                            true => "Go from one value to another over the transition",
-                                                                            false => "Go from one value to another over the video",
+                                                                        .tooltip(match (self.sequence_open, self.spot) {
+                                                                            (true, Some(Spot::Change(_))) => "Go from one value to another over the transition",
+                                                                            (true, _) => "Go from one value to another over the clip",
+                                                                            _ => "Go from one value to another over the video",
                                                                         })
                                                                         .on_click(cx.listener(
                                                                             move |this, _, window, cx| {

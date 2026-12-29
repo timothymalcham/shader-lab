@@ -103,6 +103,12 @@ agent, shows up in the app at once.
   end of the blue block to have it take longer or shorter. While it is selected and the
   sequence's text is in the editor, its sliders are under the text, and set it for this place
   alone.
+- **Looks go on the strip** too: drag a look, or a shader that is no transition, onto a clip
+  to draw the clip through it. With the sequence's text in the editor, click the clip for its
+  sliders. What they set is that clip's alone: it is saved in the sequence, and the look and
+  the shader stay as they are everywhere else. A look of several shaders has a button for
+  each, with a **•** on those the clip sets. **Reset** goes back to the look's own values,
+  and **Take off** shows the clip as it is.
 - **Cut** makes two clips of the one in the preview, before the frame that is on screen: press
   **C** or the button. Both have the look, which starts over with the second.
 - **A video's sound plays with it** in the preview, and stays in step through pausing,

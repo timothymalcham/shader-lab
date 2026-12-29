@@ -74,6 +74,34 @@ impl Layout {
         (start < end).then_some((start, end))
     }
 
+    /// The clip that is nearest to a place along the strip, given in frames. Each has half of
+    /// the transitions beside it.
+    pub fn clip_at(&self, at: f64) -> Option<usize> {
+        let starts = |index: usize| {
+            let middle = f64::from(self.overlap_before(index)) / 2.0;
+            f64::from(self.places[index].start) + middle
+        };
+        (0..self.places.len())
+            .rev()
+            .find(|index| *index == 0 || starts(*index) <= at)
+    }
+
+    /// The time of the frame halfway through what only a clip is in.
+    pub fn middle(&self, index: usize) -> f64 {
+        let (start, end) = self.own(index).unwrap_or_else(|| {
+            let start = self.places.get(index).map_or(0, |place| place.start);
+            (start, start)
+        });
+        f64::from(start + (end - start) / 2) / f64::from(self.rate)
+    }
+
+    /// Whether only this clip is on screen at a time.
+    pub fn is_alone(&self, index: usize, time: f64) -> bool {
+        let frame = (time * f64::from(self.rate)).round() as u32;
+        self.own(index)
+            .is_some_and(|(start, end)| (start..end).contains(&frame))
+    }
+
     /// What is at a place along the strip, given in frames, and its edge if that is within
     /// `reach`. Clips and transitions lie side by side, and each edge is taken from its own
     /// side.
@@ -438,5 +466,30 @@ mod tests {
         assert_eq!(layout.time_at(1, Edge::Start), 3.0);
         assert_eq!(layout.time_at(1, Edge::End), 4.4);
         assert_eq!(layout.time_at(2, Edge::Start), 4.5);
+    }
+
+    #[test]
+    fn a_look_goes_to_the_clip_under_it() {
+        // The first two share frames 25 to 30, and the last starts at 45.
+        let layout = layout();
+        let at = [
+            (-3.0, 0),
+            (27.0, 0),
+            (28.0, 1),
+            (44.0, 1),
+            (45.0, 2),
+            (99.0, 2),
+        ];
+        for (at, clip) in at {
+            assert_eq!(layout.clip_at(at), Some(clip), "{at}");
+        }
+        assert_eq!(layout.middle(0), 1.2);
+        assert!(layout.is_alone(0, 2.4) && !layout.is_alone(0, 2.5));
+        assert!(layout.is_alone(1, 3.0) && !layout.is_alone(1, 4.5));
+        let none = Layout {
+            places: Vec::new(),
+            ..layout
+        };
+        assert_eq!(none.clip_at(0.0), None);
     }
 }
