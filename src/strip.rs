@@ -29,6 +29,14 @@ pub enum Edge {
     End,
 }
 
+/// Something in the strip that can be taken hold of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Spot {
+    Clip(usize),
+    /// A transition, counted by the clip before it.
+    Change(usize),
+}
+
 /// What of its file a clip shows after a trim.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cut {
@@ -51,47 +59,53 @@ impl Layout {
         self.places.iter().map(Place::end).max().unwrap_or(0).max(1)
     }
 
-    /// The clip at a place along the strip, given in frames, and its edge if that is within
-    /// `reach`. At a cut the two edges are in one place, and each is taken from its own side.
-    pub fn at(&self, at: f64, reach: f64) -> Option<(usize, Option<Edge>)> {
-        let mut nearest: Option<(f64, usize, Edge)> = None;
-        for (index, place) in self.places.iter().enumerate() {
-            // Some of a short clip is left to move it by.
-            let reach = reach.min(f64::from(place.frames) / 4.0);
-            let (start, end) = (f64::from(place.start), f64::from(place.end()));
-            // Outside of the clip only where no other clip begins or ends.
-            let others = |edge: u32| {
-                self.places.iter().enumerate().any(|(other, place)| {
-                    other != index && (place.start == edge || place.end() == edge)
-                })
-            };
-            for (edge, away, shared) in [
-                (Edge::Start, at - start, others(place.start)),
-                (Edge::End, end - at, others(place.end())),
-            ] {
-                let far = away.abs();
-                if far <= reach
-                    && (away >= 0.0 || !shared)
-                    && nearest.is_none_or(|(nearest, ..)| far < nearest)
-                {
-                    nearest = Some((far, index, edge));
-                }
+    /// The frames of the transition after a clip, up to the first that is not in it.
+    pub fn change(&self, index: usize) -> Option<(u32, u32)> {
+        let (place, after) = (self.places.get(index)?, self.places.get(index + 1)?);
+        (place.overlap > 0).then(|| (after.start, place.end()))
+    }
+
+    /// The frames that only this clip is in, up to the first that is not one. There are none
+    /// of a clip that its transitions take all of.
+    pub fn own(&self, index: usize) -> Option<(u32, u32)> {
+        let place = self.places.get(index)?;
+        let start = place.start + self.overlap_before(index);
+        let end = place.end().saturating_sub(place.overlap);
+        (start < end).then_some((start, end))
+    }
+
+    /// What is at a place along the strip, given in frames, and its edge if that is within
+    /// `reach`. Clips and transitions lie side by side, and each edge is taken from its own
+    /// side.
+    pub fn at(&self, at: f64, reach: f64) -> Option<(Spot, Option<Edge>)> {
+        let edge = |(start, end): (u32, u32)| {
+            let (start, end) = (f64::from(start), f64::from(end));
+            // Some of a short one is left to take hold of the whole by.
+            let reach = reach.min((end - start) / 4.0);
+            match at {
+                _ if at < start || at >= end => None,
+                _ if at - start <= reach => Some(Some(Edge::Start)),
+                _ if end - at <= reach => Some(Some(Edge::End)),
+                _ => Some(None),
             }
-        }
-        if let Some((_, index, edge)) = nearest {
-            return Some((index, Some(edge)));
-        }
-        // Half of a transition is each clip's. One that is longer than its clip is an error,
-        // and leaves the clip to be taken hold of all the same.
-        let holds = |place: &Place| at >= f64::from(place.start) && at < f64::from(place.end());
-        let index = self
-            .places
-            .iter()
-            .position(|place| {
-                holds(place) && at < f64::from(place.end()) - f64::from(place.overlap) / 2.0
-            })
-            .or_else(|| self.places.iter().rposition(holds))?;
-        Some((index, None))
+        };
+        // One that is longer than its clips is an error, and is there to be made shorter.
+        let changes = (0..self.places.len())
+            .find_map(|index| Some((Spot::Change(index), edge(self.change(index)?)?)));
+        let clips = || {
+            (0..self.places.len())
+                .find_map(|index| Some((Spot::Clip(index), edge(self.own(index)?)?)))
+        };
+        // The two ends can be reached from beyond them, where nothing else is.
+        let ends = || {
+            let (last, end) = (self.places.len().checked_sub(1)?, f64::from(self.frames()));
+            match at {
+                _ if at < 0.0 && at >= -reach => Some((Spot::Clip(0), Some(Edge::Start))),
+                _ if at >= end && at - end <= reach => Some((Spot::Clip(last), Some(Edge::End))),
+                _ => None,
+            }
+        };
+        changes.or_else(clips).or_else(ends)
     }
 
     /// The gap between clips that is nearest to a place along the strip, counted by the clip
@@ -113,6 +127,85 @@ impl Layout {
             (None, _) => 0.0,
             (Some(before), Some(after)) => f64::from(after.start) + f64::from(before.overlap) / 2.0,
         }
+    }
+
+    /// The gap for a transition that is nearest to a place along the strip. It has a clip on
+    /// either side, with frames to spare for one.
+    pub fn joint(&self, at: f64) -> Option<usize> {
+        let far = |gap: usize| (self.gap_at(gap) - at).abs();
+        (1..self.places.len())
+            .filter(|gap| self.room(gap - 1) > 0)
+            .min_by(|one, other| far(*one).total_cmp(&far(*other)))
+    }
+
+    /// The most frames that the transition after a clip can have.
+    fn room(&self, index: usize) -> u32 {
+        let (Some(before), Some(after)) = (self.places.get(index), self.places.get(index + 1))
+        else {
+            return 0;
+        };
+        let before = before.frames.saturating_sub(self.overlap_before(index));
+        before.min(after.frames.saturating_sub(after.overlap))
+    }
+
+    /// How many seconds a new transition in a gap takes, which are `own` where that leaves the
+    /// clips beside it something to themselves.
+    pub fn change_seconds(&self, gap: usize, own: f64) -> f64 {
+        let half = (self.room(gap.saturating_sub(1)) / 2).max(1);
+        own.min(f64::from(half) / f64::from(self.rate))
+    }
+
+    /// How many seconds the transition after a clip takes with an edge moved by a number of
+    /// seconds, to the right if positive. `None` is no change.
+    pub fn stretch(&self, index: usize, edge: Edge, by: f64) -> Option<f64> {
+        let rate = f64::from(self.rate);
+        let now = self.places.get(index)?.overlap;
+        let longer = match edge {
+            Edge::Start => -by,
+            Edge::End => by,
+        };
+        let frames = (f64::from(now) + longer * rate)
+            .round()
+            .clamp(1.0, f64::from(self.room(index).max(1)));
+        (frames != f64::from(now)).then_some(frames / rate)
+    }
+
+    /// The clip that is in two pieces when it is cut before the frame at a time, and what
+    /// each of them shows. `None` during a transition, which takes a whole clip on each side,
+    /// and where one clip already ends and another starts.
+    pub fn cut(&self, time: f64) -> Option<(usize, [Cut; 2])> {
+        let rate = f64::from(self.rate);
+        let frame = (time * rate).round() as u32;
+        let index = (0..self.places.len()).find(|index| {
+            let place = &self.places[*index];
+            let start = place.start + self.overlap_before(*index);
+            (start..=place.end().saturating_sub(place.overlap)).contains(&frame)
+                && (place.start + 1..place.end()).contains(&frame)
+        })?;
+        let place = &self.places[index];
+        let first = f64::from(frame - place.start) / rate;
+        let still = place.whole.is_none();
+        let piece = |from: f64, seconds: f64| Cut {
+            from: if still { 0.0 } else { from },
+            seconds,
+            still,
+            to_the_end: false,
+        };
+        Some((
+            index,
+            [
+                piece(place.from, first),
+                piece(place.from + first, place.seconds - first),
+            ],
+        ))
+    }
+
+    /// Whether two clips are on screen at a time.
+    pub fn is_during_change(&self, time: f64) -> bool {
+        let frame = (time * f64::from(self.rate)).round() as u32;
+        (0..self.places.len())
+            .filter_map(|index| self.change(index))
+            .any(|(start, end)| (start..end).contains(&frame))
     }
 
     /// How many frames of a clip are part of the transition before it.
@@ -167,6 +260,24 @@ impl Layout {
         };
         f64::from(frame) / f64::from(self.rate)
     }
+
+    /// The same clips with the transition after one of them so many seconds long. What comes
+    /// after the two clips beside it is left where it was.
+    pub fn with_change(&self, index: usize, seconds: f64) -> Self {
+        let mut layout = self.clone();
+        let frames = ((seconds * f64::from(self.rate)).round() as u32).max(1);
+        if index + 1 < layout.places.len() {
+            layout.places[index].overlap = frames;
+            layout.places[index + 1].start = layout.places[index].end().saturating_sub(frames);
+        }
+        layout
+    }
+
+    /// The time of the frame halfway through the transition after a clip.
+    pub fn halfway(&self, index: usize) -> f64 {
+        let (start, end) = self.change(index).unwrap_or_default();
+        f64::from(start + (end - start) / 2) / f64::from(self.rate)
+    }
 }
 
 #[cfg(test)]
@@ -196,20 +307,24 @@ mod tests {
 
     #[test]
     fn an_edge_is_taken_from_its_own_side() {
+        use Edge::{End, Start};
+        use Spot::{Change, Clip};
         let layout = layout();
         assert_eq!(layout.frames(), 75);
-        assert_eq!(layout.at(10.0, 2.0), Some((0, None)));
-        assert_eq!(layout.at(1.0, 2.0), Some((0, Some(Edge::Start))));
+        assert_eq!(layout.at(10.0, 2.0), Some((Clip(0), None)));
+        assert_eq!(layout.at(1.0, 2.0), Some((Clip(0), Some(Start))));
         // At the cut.
-        assert_eq!(layout.at(44.5, 2.0), Some((1, Some(Edge::End))));
-        assert_eq!(layout.at(45.5, 2.0), Some((2, Some(Edge::Start))));
-        // The clips of a transition end and begin at its other side.
-        assert_eq!(layout.at(24.5, 2.0), Some((1, Some(Edge::Start))));
-        assert_eq!(layout.at(30.5, 2.0), Some((0, Some(Edge::End))));
-        assert_eq!(layout.at(27.2, 1.0), Some((0, None)));
-        assert_eq!(layout.at(27.8, 1.0), Some((1, None)));
+        assert_eq!(layout.at(44.5, 2.0), Some((Clip(1), Some(End))));
+        assert_eq!(layout.at(45.5, 2.0), Some((Clip(2), Some(Start))));
+        // On either side of both ends of the transition.
+        assert_eq!(layout.at(24.5, 2.0), Some((Clip(0), Some(End))));
+        assert_eq!(layout.at(25.5, 2.0), Some((Change(0), Some(Start))));
+        assert_eq!(layout.at(27.5, 2.0), Some((Change(0), None)));
+        assert_eq!(layout.at(29.5, 2.0), Some((Change(0), Some(End))));
+        assert_eq!(layout.at(30.5, 2.0), Some((Clip(1), Some(Start))));
         // The end of all is within reach from beyond it, and nothing else is there.
-        assert_eq!(layout.at(76.0, 2.0), Some((2, Some(Edge::End))));
+        assert_eq!(layout.at(76.0, 2.0), Some((Clip(2), Some(End))));
+        assert_eq!(layout.at(-1.0, 2.0), Some((Clip(0), Some(Start))));
         assert_eq!(layout.at(80.0, 2.0), None);
     }
 
@@ -218,8 +333,65 @@ mod tests {
         let mut layout = layout();
         layout.places.truncate(1);
         layout.places[0].frames = 4;
-        assert_eq!(layout.at(2.0, 10.0), Some((0, None)));
-        assert_eq!(layout.at(0.5, 10.0), Some((0, Some(Edge::Start))));
+        layout.places[0].overlap = 0;
+        assert_eq!(layout.at(2.0, 10.0), Some((Spot::Clip(0), None)));
+        assert_eq!(
+            layout.at(0.5, 10.0),
+            Some((Spot::Clip(0), Some(Edge::Start)))
+        );
+    }
+
+    #[test]
+    fn a_transition_takes_what_its_clips_can_spare() {
+        let mut layout = layout();
+        let stretch = |layout: &Layout, edge, by| layout.stretch(0, edge, by);
+        assert_eq!(stretch(&layout, Edge::Start, -0.32), Some(0.8));
+        assert_eq!(stretch(&layout, Edge::End, -0.2), Some(0.3));
+        assert_eq!(stretch(&layout, Edge::End, 0.04), None);
+        // Not longer than a clip beside it, or shorter than a frame.
+        assert_eq!(stretch(&layout, Edge::End, 9.0), Some(2.0));
+        assert_eq!(stretch(&layout, Edge::Start, 9.0), Some(0.1));
+        assert_eq!(layout.halfway(0), 2.7);
+        assert_eq!(layout.with_change(0, 1.0).change(0), Some((20, 30)));
+
+        // One can go at either gap between clips, and not at the ends.
+        assert_eq!(layout.joint(0.0), Some(1));
+        assert_eq!(layout.joint(44.0), Some(2));
+        assert_eq!(layout.joint(75.0), Some(2));
+        // The still has 1.5 s left beside the transition before it.
+        assert_eq!(layout.change_seconds(2, 0.5), 0.5);
+        assert_eq!(layout.change_seconds(2, 1.0), 0.7);
+        // With nothing left there is no place for another.
+        layout.places[0].overlap = 20;
+        layout.places[1].start = 10;
+        assert_eq!(layout.joint(75.0), Some(1));
+        assert_eq!(layout.own(1), None);
+        // One that is too long can be made to fit.
+        layout.places[0].overlap = 25;
+        layout.places[1].start = 5;
+        assert_eq!(stretch(&layout, Edge::End, -0.1), Some(2.0));
+        layout.places.truncate(1);
+        assert_eq!(layout.joint(0.0), None);
+    }
+
+    #[test]
+    fn a_clip_is_cut_where_it_is_alone() {
+        let layout = layout();
+        let pieces = |time| {
+            let (index, cuts) = layout.cut(time)?;
+            let round = |value: f64| (value * 1000.0).round() / 1000.0;
+            Some((index, cuts.map(|cut| (round(cut.from), round(cut.seconds)))))
+        };
+        assert_eq!(pieces(1.2), Some((0, [(1.0, 1.2), (2.2, 1.8)])));
+        assert_eq!(pieces(3.5), Some((1, [(0.0, 1.0), (0.0, 1.0)])));
+        assert_eq!(pieces(4.6), Some((2, [(0.0, 0.1), (0.1, 2.9)])));
+        // Not where there is a cut, nor inside of the transition, but on either side of it.
+        assert_eq!(pieces(0.0), None);
+        assert_eq!(pieces(4.5), None);
+        assert_eq!(pieces(2.7), None);
+        assert_eq!(pieces(2.5), Some((0, [(1.0, 2.5), (3.5, 0.5)])));
+        assert_eq!(pieces(3.0), Some((1, [(0.0, 0.5), (0.0, 1.5)])));
+        assert_eq!(pieces(7.5), None);
     }
 
     #[test]

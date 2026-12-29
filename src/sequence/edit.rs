@@ -1,5 +1,5 @@
 //! Changes to the text of a sequence that the strip in the window makes: a clip put in, moved,
-//! trimmed or taken out. Everything else in the text stays as it was written, notes and empty
+//! trimmed, cut in two or taken out, and a transition put in, set or taken out. Everything else in the text stays as it was written, notes and empty
 //! lines included.
 //!
 //! Clips are counted from zero, and transitions are not counted. A gap is counted by the clip
@@ -7,7 +7,7 @@
 
 use crate::{
     render,
-    strip::{Cut, Edge},
+    strip::{Cut, Edge, Spot},
 };
 use std::{ops::Range, path::Path};
 
@@ -72,17 +72,26 @@ fn blocks(text: &str) -> Vec<Block> {
     blocks
 }
 
+/// The section of a clip, or of the transition after one.
+fn find(text: &str, spot: Spot) -> Option<Block> {
+    let mut blocks = blocks(text).into_iter();
+    match spot {
+        Spot::Clip(index) => blocks.filter(|block| block.clip).nth(index),
+        Spot::Change(index) => {
+            blocks.by_ref().filter(|block| block.clip).nth(index)?;
+            blocks.next().filter(|block| !block.clip)
+        }
+    }
+}
+
 /// How many clips the text has.
 pub fn clips(text: &str) -> usize {
     blocks(text).iter().filter(|block| block.clip).count()
 }
 
-/// Where the section of a clip starts, without the notes above it.
-pub fn place(text: &str, index: usize) -> Option<usize> {
-    let block = blocks(text)
-        .into_iter()
-        .filter(|block| block.clip)
-        .nth(index)?;
+/// Where a section starts, without the notes above it.
+pub fn place(text: &str, spot: Spot) -> Option<usize> {
+    let block = find(text, spot)?;
     let header = text[..block.body].trim_end();
     Some(header.rfind('\n').map_or(0, |newline| newline + 1))
 }
@@ -167,10 +176,107 @@ pub fn remove(text: &str, index: usize) -> String {
     text
 }
 
+/// Puts the transition of a shader in a gap between two clips. One that is there already gives
+/// way to it, and only leaves its length and its notes.
+pub fn lead(text: &str, gap: usize, shader: &str, seconds: f64) -> String {
+    let Some(before) = gap.checked_sub(1) else {
+        return text.to_string();
+    };
+    let spot = Spot::Change(before);
+    let (Some(old), Some(start)) = (find(text, spot), place(text, spot)) else {
+        let Some(next) = find(text, Spot::Clip(gap)) else {
+            return text.to_string();
+        };
+        let at = next.range.start;
+        let length = number(seconds);
+        return format!(
+            "{}[{shader}]\nseconds = {length}\n\n{}",
+            &text[..at],
+            &text[at..]
+        );
+    };
+    let end = old.body.min(text.len());
+    let header = text[start..end].trim_end();
+    if header.trim_matches(['[', ']', ' ', '\t']).eq(shader) {
+        return text.to_string();
+    }
+    let body = text.get(end..old.range.end).unwrap_or_default();
+    // What the other shader is set to means nothing to this one.
+    let kept = body
+        .split_inclusive('\n')
+        .filter(|line| {
+            let name = line.split_once('=').map(|(name, _)| name.trim());
+            line.trim_start().starts_with('#') || name.is_none_or(|name| name == "seconds")
+        })
+        .collect::<String>();
+    let rest = &text[end + body.len()..];
+    // The last line that was kept can have been followed by one that was not.
+    let kept = match rest.starts_with('\n') {
+        true => kept.trim_end_matches('\n'),
+        false => &kept,
+    };
+    let between = &text[start + header.len()..end];
+    // Without lines of its own the section ends with its name.
+    let (between, rest) = match kept.is_empty() {
+        true if !body.is_empty() => ("", rest),
+        _ => (between, rest),
+    };
+    let text = format!("{}[{shader}]{between}{kept}{rest}", &text[..start]);
+    match setting(&text, spot, "seconds") {
+        Some(_) => text,
+        None => set(&text, spot, "seconds", Some(&number(seconds))),
+    }
+}
+
+/// Takes the transition after a clip out, which leaves a cut.
+pub fn join(text: &str, index: usize) -> String {
+    let Some(block) = find(text, Spot::Change(index)) else {
+        return text.to_string();
+    };
+    let rest = text[block.range.end..].trim_start();
+    format!("{}{rest}", &text[..block.range.start])
+}
+
+/// Sets a line of a section to a value, which is as it is written.
+pub fn put(text: &str, spot: Spot, name: &str, value: &str) -> String {
+    set(text, spot, name, Some(value))
+}
+
+/// Whether a section has a line for `name`.
+pub fn has(text: &str, spot: Spot, name: &str) -> bool {
+    setting(text, spot, name).is_some()
+}
+
+/// Has the transition after a clip take a number of seconds.
+pub fn stretch(text: &str, index: usize, seconds: f64) -> String {
+    set(text, Spot::Change(index), "seconds", Some(&number(seconds)))
+}
+
+/// Makes two clips of one, each with its look and the like, and a cut between them. The notes
+/// stay with the first, and what leads to the next clip goes with the second.
+pub fn split(text: &str, index: usize, [first, second]: [Cut; 2]) -> String {
+    let spot = Spot::Clip(index);
+    let (Some(block), Some(start)) = (find(text, spot), place(text, spot)) else {
+        return text.to_string();
+    };
+    let copy = text[start..block.range.end]
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (before, after) = text.split_at(block.range.end);
+    let text = format!("{before}\n\n{copy}{after}");
+    let text = trim(&text, index + 1, Edge::Start, second);
+    trim(&text, index, Edge::End, first)
+}
+
 /// Writes where a clip starts and ends after one of its edges was moved.
 pub fn trim(text: &str, index: usize, edge: Edge, cut: Cut) -> String {
-    let set = |text: &str, name: &str, value: Option<f64>| set(text, index, name, value);
-    let has = |name: &str| setting(text, index, name).is_some();
+    let spot = Spot::Clip(index);
+    let set = |text: &str, name: &str, value: Option<f64>| {
+        set(text, spot, name, value.map(number).as_deref())
+    };
+    let has = |name: &str| has(text, spot, name);
     if cut.still {
         return set(text, "seconds", Some(cut.seconds));
     }
@@ -190,12 +296,9 @@ pub fn trim(text: &str, index: usize, edge: Edge, cut: Cut) -> String {
     }
 }
 
-/// Where the last line of a clip that sets `name` is, with its line break, and where its value.
-fn setting(text: &str, index: usize, name: &str) -> Option<(Range<usize>, Range<usize>)> {
-    let block = blocks(text)
-        .into_iter()
-        .filter(|block| block.clip)
-        .nth(index)?;
+/// Where the last line of a section that sets `name` is, with its line break, and where its value.
+fn setting(text: &str, spot: Spot, name: &str) -> Option<(Range<usize>, Range<usize>)> {
+    let block = find(text, spot)?;
     let mut start = block.body;
     let mut found = None;
     for line in text.get(block.body..block.range.end)?.split_inclusive('\n') {
@@ -220,28 +323,26 @@ fn setting(text: &str, index: usize, name: &str) -> Option<(Range<usize>, Range<
     found
 }
 
-/// Sets a number of seconds of a clip, or takes the line out.
-fn set(text: &str, index: usize, name: &str, value: Option<f64>) -> String {
+/// Sets a line of a section, or takes it out.
+fn set(text: &str, spot: Spot, name: &str, value: Option<&str>) -> String {
     let mut text = text.to_string();
-    match (setting(&text, index, name), value) {
-        (Some((_, place)), Some(value)) => text.replace_range(place, &seconds(value)),
+    match (setting(&text, spot, name), value) {
+        (Some((_, place)), Some(value)) => text.replace_range(place, value),
         (Some((line, _)), None) => text.replace_range(line, ""),
         (None, None) => {}
         (None, Some(value)) => {
-            // `to` goes under `from`, and everything else right under the name.
-            let above = match name {
-                "to" => setting(&text, index, "from").map(|(line, _)| line.end),
+            // `to` goes under `from`, what a transition is set to under how long it takes, and
+            // everything else right under the name.
+            let above = match (spot, name) {
+                (Spot::Clip(_), "to") => Some("from"),
+                (Spot::Change(_), _) => Some("seconds"),
                 _ => None,
             };
-            let body = || {
-                let block = blocks(&text)
-                    .into_iter()
-                    .filter(|block| block.clip)
-                    .nth(index);
-                block.map(|block| block.body)
-            };
-            if let Some(at) = above.or_else(body) {
-                let line = format!("{name} = {}\n", seconds(value));
+            let above = above
+                .and_then(|above| setting(&text, spot, above))
+                .map(|(line, _)| line.end);
+            if let Some(at) = above.or_else(|| find(&text, spot).map(|block| block.body)) {
+                let line = format!("{name} = {value}\n");
                 let line = match text[..at].ends_with('\n') {
                     true => line,
                     false => format!("\n{line}"),
@@ -253,9 +354,10 @@ fn set(text: &str, index: usize, name: &str, value: Option<f64>) -> String {
     text
 }
 
-/// A time as it is written by hand, to the millisecond.
-fn seconds(value: f64) -> String {
-    let text = format!("{value:.3}");
+/// A number of seconds as it is written by hand. Four digits are enough to tell a frame from
+/// the one before it, which three are not for a third of a hundredth.
+fn number(seconds: f64) -> String {
+    let text = format!("{seconds:.4}");
     text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
@@ -365,7 +467,7 @@ seconds = 3
         let trimmed = trim(TEXT, 0, Edge::Start, cut(1.5, 2.5));
         assert_eq!(trimmed, TEXT.replace("from = 1", "from = 1.5"));
         let trimmed = trim(TEXT, 0, Edge::End, cut(1.0, 2.0 + 1.0 / 30.0));
-        assert_eq!(trimmed, TEXT.replace("to = 4", "to = 3.033"));
+        assert_eq!(trimmed, TEXT.replace("to = 4", "to = 3.0333"));
         // The start and the end of the video are not written.
         assert_eq!(
             trim(TEXT, 0, Edge::Start, cut(0.0, 4.0)),
@@ -410,9 +512,98 @@ seconds = 3
 
     #[test]
     fn a_clip_is_found_in_the_text() {
-        assert_eq!(place(TEXT, 0), TEXT.find("[a.mp4]"));
-        assert_eq!(place(TEXT, 2), TEXT.find("[c.mp4]"));
-        assert_eq!(place("[a.mp4]", 0), Some(0));
-        assert_eq!(place(TEXT, 3), None);
+        assert_eq!(place(TEXT, Spot::Clip(0)), TEXT.find("[a.mp4]"));
+        assert_eq!(place(TEXT, Spot::Clip(2)), TEXT.find("[c.mp4]"));
+        assert_eq!(place("[a.mp4]", Spot::Clip(0)), Some(0));
+        assert_eq!(place(TEXT, Spot::Clip(3)), None);
+        // A transition goes by the clip before it.
+        assert_eq!(place(TEXT, Spot::Change(0)), TEXT.find("[push]"));
+        assert_eq!(place(TEXT, Spot::Change(1)), None);
+        assert_eq!(place(TEXT, Spot::Change(2)), None);
+    }
+
+    #[test]
+    fn a_transition_is_put_between_two_clips() {
+        assert_eq!(
+            lead(TEXT, 2, "fade", 1.0 / 3.0),
+            TEXT.replace("[c.mp4]", "[fade]\nseconds = 0.3333\n\n[c.mp4]")
+        );
+        assert_eq!(
+            lead("[a.mp4]\n[b.png]", 1, "wipe", 1.0),
+            "[a.mp4]\n[wipe]\nseconds = 1\n\n[b.png]"
+        );
+        // Before the first clip and after the last there is no place for one.
+        assert_eq!(lead(TEXT, 0, "wipe", 1.0), TEXT);
+        assert_eq!(lead(TEXT, 3, "wipe", 1.0), TEXT);
+
+        // Another takes the place of the one that is there, for as long.
+        assert_eq!(lead(TEXT, 1, "wipe", 1.0), TEXT.replace("[push]", "[wipe]"));
+        assert_eq!(lead(TEXT, 1, "push", 1.0), TEXT);
+        let set = "[a.mp4]\n\n# Quick.\n[push]\nsmear = 1\n# Not less.\nseconds = 0.4\nangle = 3\n\n[b.png]\n";
+        assert_eq!(
+            lead(set, 1, "wipe", 1.0),
+            "[a.mp4]\n\n# Quick.\n[wipe]\n# Not less.\nseconds = 0.4\n\n[b.png]\n"
+        );
+        for text in [
+            "[a.mp4]\n\n[push]\n\n[b.png]\n",
+            "[a.mp4]\n\n[push]\nsmear = 1\n\n[b.png]\n",
+        ] {
+            assert_eq!(
+                lead(text, 1, "wipe", 1.0),
+                "[a.mp4]\n\n[wipe]\nseconds = 1\n\n[b.png]\n"
+            );
+        }
+    }
+
+    #[test]
+    fn a_transition_is_set_and_taken_out() {
+        let change = Spot::Change(0);
+        assert_eq!(
+            stretch(TEXT, 0, 0.8),
+            TEXT.replace("seconds = 0.5", "seconds = 0.8")
+        );
+        assert_eq!(
+            put(TEXT, change, "smear", "0.2->1"),
+            TEXT.replace("seconds = 0.5\n", "seconds = 0.5\nsmear = 0.2->1\n")
+        );
+        assert_eq!(
+            put("[a.mp4]\n[push]\n[b.png]\n", change, "smear", "1"),
+            "[a.mp4]\n[push]\nsmear = 1\n[b.png]\n"
+        );
+        assert!(has(TEXT, change, "seconds") && !has(TEXT, change, "smear"));
+        assert_eq!(join(TEXT, 0), TEXT.replace("[push]\nseconds = 0.5\n\n", ""));
+        assert_eq!(join(TEXT, 1), TEXT);
+    }
+
+    #[test]
+    fn a_clip_is_cut_in_two() {
+        let halves = split(TEXT, 0, [cut(1.0, 1.5), cut(2.5, 1.5)]);
+        assert_eq!(
+            halves,
+            TEXT.replace(
+                "to = 4\n# A note of its own.\n",
+                "to = 2.5\n# A note of its own.\n\n[a.mp4]\nfrom = 2.5\nto = 4\n"
+            )
+        );
+        // The end of the video is not written, and the look goes with both.
+        assert!(
+            split(TEXT, 2, [cut(0.0, 2.0), cut(2.0, 3.0)])
+                .ends_with("[c.mp4]\nto = 2\nlook = dim\n\n[c.mp4]\nfrom = 2\nlook = dim\n")
+        );
+        let still = |seconds| Cut {
+            still: true,
+            ..cut(0.0, seconds)
+        };
+        assert_eq!(
+            split(TEXT, 1, [still(1.0), still(2.0)]),
+            TEXT.replace(
+                "[b.png]\nseconds = 3\n",
+                "[b.png]\nseconds = 1\n\n[b.png]\nseconds = 2\n"
+            )
+        );
+        assert_eq!(
+            split("[a.mp4]\nseconds = 3", 0, [cut(0.0, 1.0), cut(1.0, 2.0)]),
+            "[a.mp4]\nseconds = 1\n\n[a.mp4]\nfrom = 1\nseconds = 2"
+        );
     }
 }

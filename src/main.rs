@@ -79,10 +79,12 @@ fn main() {
             KeyBinding::new("space", lab::TogglePause, Some("Preview")),
             KeyBinding::new("right", lab::StepForward, Some("Preview")),
             KeyBinding::new("left", lab::StepBack, Some("Preview")),
+            KeyBinding::new("c", lab::CutClip, Some("Preview")),
             // And these to the strip of clips.
             KeyBinding::new("space", lab::TogglePause, Some("Strip")),
             KeyBinding::new("right", lab::StepForward, Some("Strip")),
             KeyBinding::new("left", lab::StepBack, Some("Strip")),
+            KeyBinding::new("c", lab::CutClip, Some("Strip")),
             KeyBinding::new("backspace", lab::RemoveClip, Some("Strip")),
             KeyBinding::new("delete", lab::RemoveClip, Some("Strip")),
             KeyBinding::new("cmd-z", lab::UndoClip, Some("Strip")),
@@ -122,6 +124,7 @@ fn main() {
                 MenuItem::action("Start Video at This Frame", lab::TrimStart),
                 MenuItem::action("End Video at This Frame", lab::TrimEnd),
                 MenuItem::action("Keep the Whole Video", lab::TrimClear),
+                MenuItem::action("Cut Clip at This Frame", lab::CutClip),
             ]),
             Menu::new("Shader").items([
                 MenuItem::action("New Shader", lab::NewShader),

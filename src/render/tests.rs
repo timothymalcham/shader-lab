@@ -2190,6 +2190,79 @@ fn a_trim_in_the_strip_can_be_played() {
     std::fs::remove_file(video).ok();
 }
 
+/// Cutting a clip in two changes no frame of the sequence, wherever it is cut, with the times
+/// as they are written in the text.
+#[test]
+fn a_cut_leaves_every_frame_as_it_was() {
+    use crate::{library::Library, sequence};
+
+    let video = counting_video("sequence-cut.mp4");
+    let library = Library::open(&root());
+    let (mut state, _events) = headless();
+    let mut show = |text: &str, restart| {
+        let plan = sequence::read(text, &library).unwrap();
+        let (problems, layout) = state.show_sequence(plan, restart);
+        assert_eq!(problems, [], "{text}");
+        let layout = layout.unwrap();
+        let shown = (0..layout.frames())
+            .map(|frame| {
+                state.handle(Command::Seek(f64::from(frame) / 30.0));
+                state.seek();
+                counted(asset_pixel(&state)[1])
+            })
+            .collect::<Vec<_>>();
+        (layout, shown)
+    };
+    for trim in ["", "from = 0.2\nto = 1.1\n", "seconds = 0.7\n"] {
+        let mut text = format!("[{}]\n{trim}", video.display());
+        let (mut layout, whole) = show(&text, true);
+        assert_eq!(layout.cut(0.0), None);
+        // Each time in what is left of the last cut.
+        for (cuts, frame) in [1, 2, 6, 7, 11, 17].into_iter().enumerate() {
+            let (index, pieces) = layout.cut(f64::from(frame) / 30.0).unwrap();
+            assert_eq!(index, cuts);
+            text = sequence::edit::split(&text, index, pieces);
+            let (after, shown) = show(&text, false);
+            assert_eq!(shown, whole, "{text}");
+            assert_eq!(after.places.len(), cuts + 2);
+            assert_eq!(after.places[cuts + 1].start, frame);
+            layout = after;
+        }
+    }
+    std::fs::remove_file(video).ok();
+}
+
+/// A transition that is set to something else while it is in the preview draws what it does
+/// when it is opened that way, and is itself again when the line is taken out.
+#[test]
+fn a_transition_follows_its_sliders() {
+    let picture = root().join("tests/fixtures/picture.png");
+    let source = format!(
+        "// @param tint 0.2 0 1\n{}",
+        BOTH.replace("return ", "return params.tint + 0.0 * ")
+    );
+    let make = |tint: Option<&str>| {
+        let mut before = clip(&picture, 0.0, Some(1.0));
+        before.change = leads(&source, Some(0.5));
+        if let (Some(change), Some(tint)) = (&mut before.change, tint) {
+            change.values = vec![("tint".to_string(), tint.to_string())];
+        }
+        plan(vec![before, clip(&picture, 0.0, Some(1.0))])
+    };
+    let (mut state, _events) = headless();
+    let mut red = |tint, restart| {
+        assert_eq!(state.show_sequence(make(tint), restart).0, []);
+        state.handle(Command::Seek(0.7));
+        state.seek();
+        asset_pixel(&state)[0]
+    };
+    assert_eq!(red(None, true), 51);
+    assert_eq!(red(Some("0.6"), false), 153);
+    assert_eq!(red(Some("1"), false), 255);
+    assert_eq!(red(None, false), 51);
+    assert_eq!(red(Some("0.6"), true), 153);
+}
+
 /// However many clips there are, only those on screen and the one that is next are held, and
 /// nothing is drawn while a sequence stands still.
 #[test]

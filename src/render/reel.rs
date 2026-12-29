@@ -191,10 +191,10 @@ impl Reel {
                 .as_ref()
                 .zip(sides.as_ref())
                 .and_then(|(change, sides)| {
+                    // Other values are no reason to compile the shader again.
                     let same = |other: &ClipPlan| {
-                        other.change.as_ref().is_some_and(|other| {
-                            (&other.source, &other.values) == (&change.source, &change.values)
-                        })
+                        let other = other.change.as_ref();
+                        other.is_some_and(|other| other.source == change.source)
                     };
                     let kept = old.as_ref().filter(|_| same_sides).and_then(|old| {
                         (0..old.parts.len()).find(|at| {
@@ -301,10 +301,15 @@ impl Reel {
             let seconds = |frames: u32| f64::from(frames) / f64::from(rate);
             state.part = Some((clip.from, seconds(frames)));
             state.video_path = is_video(&clip.path).then(|| clip.path.clone());
-            let change = change.map(|(state, frames, own)| {
+            let change = change.zip(clip.change.as_ref()).map(|(made, change)| {
+                let (state, frames, own) = made;
                 let mut state = match state {
                     Made::New(state) => *state,
-                    Made::Kept(at) => kept_changes[at].take().expect(once).state,
+                    Made::Kept(at) => {
+                        let mut state = kept_changes[at].take().expect(once).state;
+                        state.set_chain(vec![pass_of(change)], false);
+                        state
+                    }
                 };
                 set_length(&mut state, seconds(frames));
                 Transition { state, own }
@@ -628,14 +633,7 @@ fn open_change(
     state.texture = sides[0].clone();
     state.texture_mips = state.create_mips(&state.texture);
     state.stand_in = Some(sides[1].clone());
-    let results = state.set_chain(
-        vec![PassSource {
-            source: change.source.clone(),
-            values: change.values.clone(),
-            off: false,
-        }],
-        true,
-    );
+    let results = state.set_chain(vec![pass_of(change)], true);
     if let Some(Err(error)) = results.first() {
         return Err(format!(
             "“{}” has an error: {}",
@@ -652,6 +650,15 @@ fn open_change(
     };
     let own = shader::number(&pass.set, &times.seconds).map_or(1.0, f64::from);
     Ok((state, own))
+}
+
+/// The shader of a transition with its values.
+fn pass_of(change: &Change) -> PassSource {
+    PassSource {
+        source: change.source.clone(),
+        values: change.values.clone(),
+        off: false,
+    }
 }
 
 /// Has a transition start at once and take all of its time on screen, `seconds`.

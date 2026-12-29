@@ -93,11 +93,18 @@ agent, shows up in the app at once.
   too. Click a shader or a look while a sequence is in the preview to draw it over all of
   the sequence; click the sequence again to be back at its text. A sequence is silent.
 - **The strip** under the preview of a sequence has its clips, as long as they are on the
-  timeline above. Drag a file onto it, from the Asset list or from the Finder, to add a clip.
-  Drag a clip to move it, or one of its edges to trim it, with the frame at the edge in the
-  preview. Click a clip to go to it, in the preview and in the text, and press its **×** or
-  Delete to take it out. Every one of these changes the text, and nothing in it but the lines
-  it has to. Command-Z takes it back.
+  timeline above, and its transitions in blue. Drag a file onto it, from the Asset list or
+  from the Finder, to add a clip. Drag a clip to move it, or one of its edges to trim it, with
+  the frame at the edge in the preview. Click a clip or a transition to go to it, in the
+  preview and in the text, and press its **×** or Delete to take it out. Every one of these
+  changes the text, and nothing in it but the lines it has to. Command-Z takes it back.
+- **Transitions go on the strip** from the Shader list: drag one between two clips, or onto a
+  transition to have it take its place. Only shaders that can be one can be dragged. Drag an
+  end of the blue block to have it take longer or shorter. While it is selected and the
+  sequence's text is in the editor, its sliders are under the text, and set it for this place
+  alone.
+- **Cut** makes two clips of the one in the preview, before the frame that is on screen: press
+  **C** or the button. Both have the look, which starts over with the second.
 - **A video's sound plays with it** in the preview, and stays in step through pausing,
   going to another frame, loops and trims. It is silent while the video is paused or
   stepped through. **Sound** (⇧⌘M) switches it off, which the app remembers.

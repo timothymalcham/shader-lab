@@ -1,6 +1,6 @@
 //! The shaders and assets on disk. The folders are the whole store: there is no database.
 
-use crate::{render, sequence};
+use crate::{render, sequence, shader};
 use anyhow::Result;
 use notify::Watcher as _;
 use std::path::{Path, PathBuf};
@@ -12,6 +12,8 @@ pub struct Library {
     pub sequences_dir: PathBuf,
     /// Every `.wgsl` file under `shaders/`, sorted by path.
     pub shaders: Vec<PathBuf>,
+    /// Those of them that can be a transition, with how many seconds each takes.
+    pub transitions: Vec<(PathBuf, f64)>,
     /// Every image and video under `assets/`, sorted by path.
     pub assets: Vec<PathBuf>,
     /// Every `.sequence` file under `sequences/`, sorted by path.
@@ -26,6 +28,7 @@ impl Library {
             looks_dir: root.join("looks"),
             sequences_dir: root.join("sequences"),
             shaders: Vec::new(),
+            transitions: Vec::new(),
             assets: Vec::new(),
             sequences: Vec::new(),
         };
@@ -42,6 +45,14 @@ impl Library {
             path.extension()
                 .is_some_and(|extension| extension == "wgsl")
         });
+        self.transitions = self
+            .shaders
+            .iter()
+            .filter_map(|path| {
+                let source = std::fs::read_to_string(path).ok()?;
+                Some((path.clone(), shader::transition_seconds(&source)?))
+            })
+            .collect();
         self.assets = files_in(&self.assets_dir, &render::is_asset);
         self.sequences = files_in(&self.sequences_dir, &sequence::is_sequence);
     }

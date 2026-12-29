@@ -577,6 +577,29 @@ fn parse_change(source: &str, params: &[Param]) -> Result<Option<Change>, Compil
     Ok(change)
 }
 
+/// How many seconds a shader takes to go from one picture to another. `None` for one that
+/// does not do that, and cannot be a transition.
+pub fn transition_seconds(source: &str) -> Option<f64> {
+    parse_texture(source).ok()??;
+    let params = parse_params(source).ok()?;
+    let change = parse_change(source, &params).ok()??;
+    number(&params, &change.seconds).map(f64::from)
+}
+
+/// What there is to set about a shader as a transition: all but when it happens and how long
+/// it takes, which its place between two clips says, and how its second picture is shown.
+pub fn transition_params(source: &str) -> Vec<Param> {
+    let mut params = parse_params(source).unwrap_or_default();
+    let change = parse_change(source, &params).ok().flatten();
+    params.retain(|param| {
+        let timing = change
+            .as_ref()
+            .is_some_and(|change| [&change.moment, &change.seconds].contains(&&param.name));
+        !timing && !param.is_for_second()
+    });
+    params
+}
+
 /// Reads the `// @param`, `// @color` and `// @toggle` lines of a shader, and its `// @fit`,
 /// `// @offset` and `// @speed` lines.
 pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
@@ -1045,6 +1068,22 @@ mod tests {
         }
         let negative = parse_params("// @param x -0.5->-1 -1 1").unwrap();
         assert_eq!(negative[0].kind.text(), "-0.5->-1");
+    }
+
+    #[test]
+    fn a_transition_is_told_from_other_shaders() {
+        let source = "// @texture a.png\n// @param moment 0.5 0 1\n// @param seconds 0.8 0 5\n\
+                      // @param soft 0.1 0 1\n// @fit fill\n// @change moment seconds\n";
+        let seconds = transition_seconds(source).unwrap();
+        assert!((seconds - 0.8).abs() < 1e-6);
+        // Its place between two clips says the rest.
+        let names = transition_params(source)
+            .into_iter()
+            .map(|param| param.name);
+        assert_eq!(names.collect::<Vec<_>>(), ["soft"]);
+        for line in ["// @texture a.png\n", "// @change moment seconds\n"] {
+            assert_eq!(transition_seconds(&source.replace(line, "")), None);
+        }
     }
 
     #[test]

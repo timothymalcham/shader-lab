@@ -10,7 +10,7 @@ use crate::{
     sequence::{self, Plan, Problem, edit},
     session::{self, Session},
     shader::{self, CompileError, Param, ParamKind},
-    strip::{Edge, Layout},
+    strip::{Edge, Layout, Spot},
     video::Range,
 };
 use anyhow::{Context as _, Result};
@@ -68,6 +68,7 @@ actions!(
         TrimStart,
         TrimEnd,
         TrimClear,
+        CutClip,
         RemoveClip,
         UndoClip,
         RedoClip,
@@ -153,9 +154,9 @@ struct ClipLabel {
     change: Option<String>,
 }
 
-/// A clip of the strip that is held by the pointer.
+/// A clip or a transition of the strip that is held by the pointer.
 struct Hold {
-    index: usize,
+    spot: Spot,
     /// The edge that is being moved. `None` moves the whole clip.
     edge: Option<Edge>,
     /// The sequence as it was when the clip was taken hold of, which every move goes by.
@@ -183,20 +184,41 @@ struct AssetDrag {
 
 impl Render for AssetDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        div()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
-            .text_color(theme.popover_foreground)
-            .text_xs()
-            .child(self.name.clone())
+        dragged(&self.name, cx)
     }
 }
 
+/// A shader from the list on its way to a gap in the strip, to be the transition there.
+#[derive(Clone)]
+struct ChangeDrag {
+    name: String,
+    /// How long it takes by itself.
+    seconds: f64,
+}
+
+impl Render for ChangeDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        dragged(&self.name, cx)
+    }
+}
+
+/// The name of what is dragged, at the pointer.
+fn dragged(name: &str, cx: &App) -> gpui::Div {
+    let theme = cx.theme();
+    div()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.popover)
+        .text_color(theme.popover_foreground)
+        .text_xs()
+        .child(name.to_string())
+}
+
+/// How long the status has something to say about a key that did nothing.
+const NOTE_TIME: Duration = Duration::from_secs(3);
 /// How tall the strip of a sequence's clips is, in points.
 const STRIP_HEIGHT: f32 = 44.0;
 /// How far a clip has to be pulled before it leaves its place.
@@ -276,11 +298,17 @@ pub struct Lab {
     layout: Option<Layout>,
     layout_id: u64,
     labels: Vec<ClipLabel>,
-    /// The clip of the strip that was last clicked.
-    clip: Option<usize>,
+    /// The clip or the transition of the strip that was last clicked. The sliders under the
+    /// text of a sequence are those of the transition.
+    spot: Option<Spot>,
     hold: Option<Hold>,
-    /// The gap that a file being dragged over the strip would go in.
+    /// The gap that a file or a shader being dragged over the strip would go in.
     drop_gap: Option<usize>,
+    /// The slider that was moved on while the preview was busy with its last move.
+    param_waiting: Option<usize>,
+    /// Why a key did nothing, in the place of the status for a while.
+    note: Option<&'static str>,
+    note_over: Option<Task<()>>,
     /// What the strip changed while the editor had a shader's text, before and after, and what
     /// of it was undone. The editor keeps the rest among its own changes.
     strip_edits: Vec<(String, String)>,
@@ -481,9 +509,12 @@ impl Lab {
             layout: None,
             layout_id: 0,
             labels: Vec::new(),
-            clip: None,
+            spot: None,
             hold: None,
             drop_gap: None,
+            param_waiting: None,
+            note: None,
+            note_over: None,
             strip_edits: Vec::new(),
             strip_undone: Vec::new(),
             strip_focus: cx.focus_handle(),
@@ -750,6 +781,7 @@ impl Lab {
             self.sequence_since = self.sequence_id;
         }
         self.show_sequence(&text, cx);
+        self.show_change(window, cx);
         cx.notify();
     }
 
@@ -983,7 +1015,10 @@ impl Lab {
                             change: clip.change.as_ref().map(|change| change.shader.clone()),
                         })
                         .collect();
-                    self.clip = self.clip.filter(|clip| *clip < layout.places.len());
+                    self.spot = self.spot.filter(|spot| match spot {
+                        Spot::Clip(index) => *index < layout.places.len(),
+                        Spot::Change(index) => layout.change(*index).is_some(),
+                    });
                     self.layout = Some(layout);
                     self.layout_id = id;
                 }
@@ -993,12 +1028,20 @@ impl Lab {
                 }
                 self.tell_problems(problems, cx);
                 if let Some(x) = self.hold.as_mut().and_then(|hold| hold.waiting.take()) {
-                    self.trim_clip(x, cx);
+                    self.pull_edge(x, cx);
+                }
+                match self.param_waiting.take() {
+                    Some(index) => self.show_param(index, cx),
+                    None => self.show_change(window, cx),
                 }
             }
+            Event::Cut(time) => self.cut_clip(time, window, cx),
             Event::Asset(Ok(info)) => {
                 self.asset_info = Some(info);
-                self.position = 0.0;
+                // A sequence comes again with every change to it, and stays where it is.
+                if self.sequence.is_none() {
+                    self.position = 0.0;
+                }
                 self.grip = None;
                 self.asset_error = None;
             }
@@ -1175,6 +1218,11 @@ impl Lab {
             return false;
         }
         param.kind = kind;
+        if self.sequence_open {
+            self.show_param(index, cx);
+            cx.notify();
+            return true;
+        }
         let params = self
             .params
             .iter()
@@ -1205,6 +1253,13 @@ impl Lab {
 
     /// Makes a parameter's value its default in the shader's text, which is what saves it.
     fn write_param(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sequence_open {
+            self.param_waiting = None;
+            if let Some(text) = self.param_text(index, cx) {
+                self.change_sequence(text, window, cx);
+            }
+            return;
+        }
         // A pass of a look has its values in the look, not in the shader.
         if self.pass_has_own_values() {
             return;
@@ -2142,12 +2197,63 @@ impl Lab {
         )
     }
 
+    /// The transition that is selected in the strip, as the newest version of the sequence has
+    /// it.
+    fn selected_change(&self) -> Option<(usize, &sequence::Change)> {
+        let Some(Spot::Change(index)) = self.spot else {
+            return None;
+        };
+        let clip = self.plan.as_ref()?.clips.get(index)?;
+        Some((index, clip.change.as_ref()?))
+    }
+
+    /// Puts the sliders of the selected transition under the text of the sequence, or none.
+    fn show_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sequence_open {
+            return;
+        }
+        let params = self.selected_change().map(|(_, change)| {
+            let mut params = shader::transition_params(&change.source);
+            shader::set_values(&mut params, &change.values);
+            params
+        });
+        self.set_params(params.unwrap_or_default(), window, cx);
+    }
+
+    /// The sequence with a slider of the selected transition where it is now.
+    fn param_text(&self, index: usize, cx: &App) -> Option<String> {
+        let (param, _) = self.params.get(index)?;
+        let (at, change) = self.selected_change()?;
+        let text = self.sequence_text(cx)?;
+        let spot = Spot::Change(at);
+        // What the shader's file has goes without saying.
+        let same = |own: &Param| own.name == param.name && own.kind == param.kind;
+        if !edit::has(&text, spot, &param.name)
+            && shader::transition_params(&change.source).iter().any(same)
+        {
+            return Some(text);
+        }
+        Some(edit::put(&text, spot, &param.name, &param.kind.text()))
+    }
+
+    /// Shows the selected transition with a slider where it is now. The text is left as it is
+    /// until the slider is let go of.
+    fn show_param(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.layout_id != self.sequence_id {
+            self.param_waiting = Some(index);
+        } else if let Some(text) = self.param_text(index, cx) {
+            self.show_sequence(&text, cx);
+        }
+    }
+
     fn clear_strip(&mut self) {
         self.layout = None;
         self.labels.clear();
-        self.clip = None;
+        self.spot = None;
         self.hold = None;
         self.drop_gap = None;
+        self.param_waiting = None;
+        self.position = 0.0;
         self.strip_edits.clear();
         self.strip_undone.clear();
     }
@@ -2243,22 +2349,39 @@ impl Lab {
         cx: &mut Context<Self>,
     ) {
         self.strip_focus.focus(window, cx);
-        self.clip = None;
         self.hold = None;
+        self.spot = None;
+        if let (Some(layout), Some(text)) = (self.layout_now().cloned(), self.sequence_text(cx)) {
+            let in_frames = f64::from(layout.frames()) / f64::from(bounds.size.width.max(px(1.)));
+            let at = f64::from(position.x - bounds.origin.x) * in_frames;
+            if let Some((spot, edge)) = layout.at(at, f64::from(GRIP_REACH) * in_frames) {
+                self.spot = Some(spot);
+                self.go_to(match spot {
+                    Spot::Clip(index) => layout.time_at(index, edge.unwrap_or(Edge::Start)),
+                    Spot::Change(index) => layout.halfway(index),
+                });
+                self.show_in_text(&text, spot, cx);
+                self.hold = Some(Hold {
+                    spot,
+                    edge,
+                    text,
+                    layout,
+                    bounds,
+                    grabbed_at: position,
+                    gap: None,
+                    trimmed: None,
+                    waiting: None,
+                });
+            }
+        }
+        self.show_change(window, cx);
         cx.notify();
-        let (Some(layout), Some(text)) = (self.layout_now().cloned(), self.sequence_text(cx))
-        else {
-            return;
-        };
-        let in_frames = f64::from(layout.frames()) / f64::from(bounds.size.width.max(px(1.)));
-        let at = f64::from(position.x - bounds.origin.x) * in_frames;
-        let Some((index, edge)) = layout.at(at, f64::from(GRIP_REACH) * in_frames) else {
-            return;
-        };
-        self.clip = Some(index);
-        self.go_to(layout.time_at(index, edge.unwrap_or(Edge::Start)));
+    }
+
+    /// Puts the cursor of the editor at the section of a clip or of a transition.
+    fn show_in_text(&self, text: &str, spot: Spot, cx: &mut Context<Self>) {
         if self.sequence_open
-            && let Some(offset) = edit::place(&text, index)
+            && let Some(offset) = edit::place(text, spot)
         {
             // Not `set_cursor_position`, which gives the editor the focus: its cursor would go on
             // blinking once that is taken back.
@@ -2266,17 +2389,6 @@ impl Lab {
                 editor.set_selected_range(offset..offset, cx);
             });
         }
-        self.hold = Some(Hold {
-            index,
-            edge,
-            text,
-            layout,
-            bounds,
-            grabbed_at: position,
-            gap: None,
-            trimmed: None,
-            waiting: None,
-        });
     }
 
     fn go_to(&mut self, time: f64) {
@@ -2290,7 +2402,11 @@ impl Lab {
             return;
         };
         if hold.edge.is_some() {
-            self.trim_clip(position.x, cx);
+            self.pull_edge(position.x, cx);
+            return;
+        }
+        // A transition is between the clips it is between.
+        if matches!(hold.spot, Spot::Change(_)) {
             return;
         }
         let pulled = f32::from(position.x - hold.grabbed_at.x).abs();
@@ -2308,7 +2424,7 @@ impl Lab {
 
     /// Moves the held edge to the pointer and shows the frame there. The text is left as it is
     /// until the edge is let go of.
-    fn trim_clip(&mut self, x: Pixels, cx: &mut Context<Self>) {
+    fn pull_edge(&mut self, x: Pixels, cx: &mut Context<Self>) {
         let busy = self.layout_id != self.sequence_id;
         let Some(hold) = &mut self.hold else {
             return;
@@ -2317,7 +2433,7 @@ impl Lab {
             hold.waiting = Some(x);
             return;
         }
-        let Some((text, time)) = hold.trim(x) else {
+        let Some((text, time)) = hold.pulled(x) else {
             return;
         };
         if hold.trimmed.as_ref().unwrap_or(&hold.text) == &text {
@@ -2340,27 +2456,70 @@ impl Lab {
             return;
         }
         if hold.edge.is_some() {
-            let last = hold.waiting.and_then(|x| hold.trim(x));
+            let last = hold.waiting.and_then(|x| hold.pulled(x));
             if let Some((_, time)) = last {
                 self.go_to(time);
             }
             if let Some(text) = last.map(|(text, _)| text).or(hold.trimmed) {
                 self.change_sequence(text, window, cx);
             }
-        } else if let Some(gap) = hold.gap
-            && edit::landing(hold.index, gap) != hold.index
+        } else if let (Spot::Clip(index), Some(gap)) = (hold.spot, hold.gap)
+            && edit::landing(index, gap) != index
         {
-            self.clip = Some(edit::landing(hold.index, gap));
-            self.change_sequence(edit::shift(&hold.text, hold.index, gap), window, cx);
+            self.spot = Some(Spot::Clip(edit::landing(index, gap)));
+            self.change_sequence(edit::shift(&hold.text, index, gap), window, cx);
         }
+    }
+
+    /// Cuts the clip that is on screen in two, before the frame at a time.
+    fn cut_clip(&mut self, time: f64, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(layout), Some(text)) = (self.layout_now(), self.sequence_text(cx)) else {
+            return;
+        };
+        let Some((index, pieces)) = layout.cut(time) else {
+            let during = layout.is_during_change(time);
+            self.tell_note(
+                match during {
+                    true => "A transition cannot be cut",
+                    false => "There is a cut here already",
+                },
+                cx,
+            );
+            return;
+        };
+        let second = Spot::Clip(index + 1);
+        let text = edit::split(&text, index, pieces);
+        self.hold = None;
+        self.spot = Some(second);
+        self.strip_focus.focus(window, cx);
+        self.change_sequence(text.clone(), window, cx);
+        self.show_in_text(&text, second, cx);
+    }
+
+    fn tell_note(&mut self, note: &'static str, cx: &mut Context<Self>) {
+        self.note = Some(note);
+        self.note_over = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTE_TIME).await;
+            this.update(cx, |this, cx| {
+                this.note = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
     }
 
     fn remove_clip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.layout_now().is_some()
-            && let (Some(index), Some(text)) = (self.clip.take(), self.sequence_text(cx))
+            && let (Some(spot), Some(text)) = (self.spot.take(), self.sequence_text(cx))
         {
             self.hold = None;
-            self.change_sequence(edit::remove(&text, index), window, cx);
+            let text = match spot {
+                Spot::Clip(index) => edit::remove(&text, index),
+                Spot::Change(index) => edit::join(&text, index),
+            };
+            self.change_sequence(text, window, cx);
+            self.show_change(window, cx);
         }
     }
 
@@ -2395,10 +2554,52 @@ impl Lab {
         for (index, path) in paths.enumerate() {
             let name = sequence::clip_name(path, &self.library);
             text = edit::insert(&text, gap + index, &name);
-            self.clip = Some(gap + index);
+            self.spot = Some(Spot::Clip(gap + index));
         }
         self.strip_focus.focus(window, cx);
         self.change_sequence(text, window, cx);
+    }
+
+    /// Follows a shader that is dragged over the strip to be a transition.
+    fn drag_change(
+        &mut self,
+        position: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let along = f64::from(position.x - bounds.origin.x) / f64::from(bounds.size.width);
+        let gap = self
+            .layout_now()
+            .filter(|_| bounds.contains(&position))
+            .and_then(|layout| layout.joint(along * f64::from(layout.frames())));
+        if self.drop_gap != gap {
+            self.drop_gap = gap;
+            cx.notify();
+        }
+    }
+
+    /// Has a shader lead from one clip to the next where it was dropped.
+    fn drop_change(&mut self, drag: &ChangeDrag, window: &mut Window, cx: &mut Context<Self>) {
+        let gap = self.drop_gap.take();
+        cx.notify();
+        let (Some(gap), Some(layout), Some(text)) =
+            (gap, self.layout_now(), self.sequence_text(cx))
+        else {
+            return;
+        };
+        let index = gap - 1;
+        let seconds = layout.change_seconds(gap, drag.seconds);
+        // One that is there already leaves its length to this one, if it is written down.
+        let halfway = match edit::has(&text, Spot::Change(index), "seconds") {
+            true => layout.halfway(index),
+            false => layout.with_change(index, seconds).halfway(index),
+        };
+        let text = edit::lead(&text, gap, &drag.name, seconds);
+        self.spot = Some(Spot::Change(index));
+        self.strip_focus.focus(window, cx);
+        self.change_sequence(text.clone(), window, cx);
+        self.show_in_text(&text, Spot::Change(index), cx);
+        self.go_to(halfway);
     }
 
     /// The clips of the sequence, under the timeline and as long as it.
@@ -2416,10 +2617,18 @@ impl Lab {
             .or(self.layout.as_ref())
             .map_or(1, Layout::frames) as f32;
         let moved = trimming
-            .filter(|hold| hold.edge == Some(Edge::Start))
             .and_then(|hold| {
-                let (then, now) = (hold.layout.places.get(hold.index)?, places.get(hold.index)?);
-                Some(then.frames as f32 - now.frames as f32)
+                let then = &hold.layout.places;
+                match (hold.spot, hold.edge?) {
+                    (Spot::Clip(index), Edge::Start) => {
+                        Some(then.get(index)?.frames as f32 - places.get(index)?.frames as f32)
+                    }
+                    (Spot::Change(index), Edge::End) => {
+                        let (then, now) = (then.get(index + 1)?, places.get(index + 1)?);
+                        Some(then.start as f32 - now.start as f32)
+                    }
+                    _ => None,
+                }
             })
             .unwrap_or(0.0);
         let along = |frame: f32| relative((frame + moved) / frames);
@@ -2428,10 +2637,10 @@ impl Lab {
         let clips = places.iter().zip(&self.labels).enumerate();
         let clips = clips
             .map(|(index, (place, label))| {
-                let selected = self.clip == Some(index);
+                let selected = self.spot == Some(Spot::Clip(index));
                 let before = index.checked_sub(1).map_or(0, |at| places[at].overlap);
                 let held = self.hold.as_ref().is_some_and(|hold| {
-                    hold.index == index && (hold.gap.is_some() || hold.trimmed.is_some())
+                    hold.spot == Spot::Clip(index) && (hold.gap.is_some() || hold.trimmed.is_some())
                 });
                 let length = match (held, place.whole) {
                     (true, Some(_)) => {
@@ -2492,51 +2701,66 @@ impl Lab {
             })
             .collect::<Vec<_>>();
 
-        let changes = places
+        let layout = self.layout.as_ref();
+        let range = |spot: Spot| match spot {
+            Spot::Clip(index) => layout?.own(index),
+            Spot::Change(index) => layout?.change(index),
+        };
+        let changes = self
+            .labels
             .iter()
-            .zip(&self.labels)
             .enumerate()
-            .filter(|(_, (place, _))| place.overlap > 0)
-            .map(|(index, (place, label))| {
+            .filter_map(|(index, label)| {
+                let spot = Spot::Change(index);
+                let (start, end) = range(spot)?;
+                let selected = self.spot == Some(spot);
                 let name = label.change.clone().unwrap_or_default();
-                let tip = format!(
-                    "{name}, {:.2} s",
-                    f64::from(place.overlap)
-                        / f64::from(self.layout.as_ref().map_or(1.0, |l| l.rate))
-                );
-                div()
-                    .id(("change", index))
-                    .absolute()
-                    .top_0()
-                    .h_full()
-                    .left(along((place.start + place.frames - place.overlap) as f32))
-                    .w(relative(place.overlap as f32 / frames))
-                    .rounded(px(4.))
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(theme.blue.opacity(0.35))
-                    .text_xs()
-                    .child(div().truncate().px(px(2.)).child(name))
-                    .tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                    })
+                let seconds = f64::from(end - start) / f64::from(layout?.rate);
+                let tip = format!("{name}, {seconds:.2} s");
+                let pulled = trimming.is_some_and(|hold| hold.spot == spot);
+                let shown = match pulled {
+                    true => format!("{seconds:.2} s"),
+                    false => name,
+                };
+                Some(
+                    div()
+                        .id(("change", index))
+                        .absolute()
+                        .top_0()
+                        .h_full()
+                        .left(along(start as f32))
+                        .w(relative((end - start) as f32 / frames))
+                        .rounded(px(4.))
+                        .overflow_hidden()
+                        .flex()
+                        // Under the button that takes it out.
+                        .items_end()
+                        .justify_center()
+                        .pb(px(2.))
+                        .border_1()
+                        .border_color(match selected {
+                            true => theme.ring,
+                            false => gpui::transparent_black(),
+                        })
+                        .bg(theme.blue.opacity(if selected { 0.55 } else { 0.35 }))
+                        .cursor_pointer()
+                        .text_xs()
+                        .child(div().truncate().px(px(2.)).child(shown))
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                        }),
+                )
             })
             .collect::<Vec<_>>();
 
         // Over everything, to show what can be pulled.
         let light = theme.foreground.opacity(0.35);
-        let edges = places
-            .iter()
+        let edges = (0..places.len())
+            .flat_map(|index| [Spot::Clip(index), Spot::Change(index)])
+            .filter_map(range)
+            .flat_map(|(start, end)| [(start, 0.0), (end, -GRIP_REACH)])
             .enumerate()
-            .flat_map(|(index, place)| {
-                [
-                    (index * 2, place.start, 0.0),
-                    (index * 2 + 1, place.start + place.frames, -GRIP_REACH),
-                ]
-            })
-            .map(|(id, frame, shift)| {
+            .map(|(id, (frame, shift))| {
                 div()
                     .id(("edge", id))
                     .absolute()
@@ -2552,14 +2776,14 @@ impl Lab {
             .collect::<Vec<_>>();
 
         let remove = self
-            .clip
+            .spot
             .filter(|_| self.hold.is_none())
-            .and_then(|clip| places.get(clip))
-            .map(|place| {
+            .and_then(|spot| Some((spot, range(spot)?)))
+            .map(|(spot, (_, end))| {
                 div()
                     .absolute()
                     .top(px(1.))
-                    .left(along((place.start + place.frames - place.overlap) as f32))
+                    .left(along(end as f32))
                     .ml(px(-28.))
                     // It can be over the name of a short clip.
                     .rounded(px(4.))
@@ -2570,7 +2794,10 @@ impl Lab {
                             .label("×")
                             .ghost()
                             .xsmall()
-                            .tooltip("Take the clip out")
+                            .tooltip(match spot {
+                                Spot::Clip(_) => "Take the clip out",
+                                Spot::Change(_) => "Take the transition out",
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.remove_clip(window, cx);
@@ -2582,8 +2809,10 @@ impl Lab {
             .drop_gap
             .or_else(|| {
                 let hold = self.hold.as_ref()?;
-                hold.gap
-                    .filter(|gap| edit::landing(hold.index, *gap) != hold.index)
+                let Spot::Clip(index) = hold.spot else {
+                    return None;
+                };
+                hold.gap.filter(|gap| edit::landing(index, *gap) != index)
             })
             .map(|gap| {
                 let at = self
@@ -2688,6 +2917,14 @@ impl Lab {
                         this.drag_files(event.event.position, event.bounds, cx);
                     }),
                 )
+                .on_drag_move(
+                    cx.listener(|this, event: &DragMoveEvent<ChangeDrag>, _, cx| {
+                        this.drag_change(event.event.position, event.bounds, cx);
+                    }),
+                )
+                .on_drop(cx.listener(|this, drag: &ChangeDrag, window, cx| {
+                    this.drop_change(drag, window, cx);
+                }))
                 .on_drop(cx.listener(|this, drag: &AssetDrag, window, cx| {
                     this.drop_files(std::slice::from_ref(&drag.path), window, cx);
                 }))
@@ -2829,6 +3066,7 @@ impl Lab {
         };
         // An export's outcome takes the status's place until the next one.
         let (status, failed) = match &self.export {
+            _ if let Some(note) = self.note => (note.to_string(), false),
             Export::Idle => (
                 status,
                 self.asset_error.is_some() || !self.problems.is_empty(),
@@ -3126,6 +3364,18 @@ impl Lab {
                                     )
                                 },
                             )
+                            .when(self.sequence.is_some(), |row| {
+                                row.child(
+                                    Button::new("cut-clip")
+                                        .label("Cut")
+                                        .ghost()
+                                        .xsmall()
+                                        .tooltip("Cut the clip in two at the frame on screen (C)")
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            this.renderer.send(Command::Cut);
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("zoom-to-fit")
                                     .label("Fit")
@@ -3326,8 +3576,27 @@ impl Lab {
             .map(|(index, path)| {
                 let selected = self.shader.as_ref() == Some(path);
                 let name = self.library.shader_name(path);
+                // Only the strip of a sequence takes one.
+                let change = self
+                    .sequence
+                    .as_ref()
+                    .and_then(|_| {
+                        let mut transitions = self.library.transitions.iter();
+                        transitions.find(|(transition, _)| transition == path)
+                    })
+                    .map(|(_, seconds)| ChangeDrag {
+                        name: name.clone(),
+                        seconds: *seconds,
+                    });
                 let (path, added) = (path.clone(), path.clone());
                 row(("shader", index), name, selected, cx)
+                    .when_some(change, |row, change| {
+                        row.on_drag(change, |change, _, _, cx| cx.new(|_| change.clone()))
+                            .tooltip(|window, cx| {
+                                let tip = "Drag it between two clips to lead from one to the other";
+                                gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+                            })
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_shader(path.clone(), window, cx);
                     }))
@@ -3426,6 +3695,16 @@ impl Lab {
             .flatten()
             .collect::<Vec<_>>();
 
+        let change_title = self
+            .selected_change()
+            .filter(|_| self.sequence_open)
+            .and_then(|(index, change)| {
+                let (from, to) = (self.labels.get(index)?, self.labels.get(index + 1)?);
+                Some(format!(
+                    "{}, from {} to {}",
+                    change.shader, from.name, to.name
+                ))
+            });
         let edited_look = self
             .looks
             .iter()
@@ -3500,7 +3779,12 @@ impl Lab {
                                 ),
                         )
                     })
-                    .when(!self.params.is_empty() || texture.is_some(), |this| {
+                    // A sequence with an error is not in the preview to be changed.
+                    .when(
+                        texture.is_some()
+                            || !self.params.is_empty()
+                                && !(self.sequence_open && !self.problems.is_empty()),
+                        |this| {
                         this.child(
                             div()
                                 .id("params")
@@ -3515,8 +3799,17 @@ impl Lab {
                                 .border_t_1()
                                 .border_color(theme.border)
                                 .text_xs()
-                                .when(!self.params.is_empty(), |this| {
+                                .when(!self.params.is_empty() && !self.sequence_open, |this| {
                                     this.child(self.render_presets(cx))
+                                })
+                                .when_some(change_title, |this, title| {
+                                    this.child(
+                                        div()
+                                            .flex_none()
+                                            .pb_1()
+                                            .text_color(theme.muted_foreground)
+                                            .child(title),
+                                    )
                                 })
                                 .when(self.pass_has_own_values(), |this| {
                                     this.child(
@@ -3582,7 +3875,10 @@ impl Lab {
                                                                         .ghost()
                                                                         .xsmall()
                                                                         .selected(to.is_some())
-                                                                        .tooltip("Go from one value to another over the video")
+                                                                        .tooltip(match self.sequence_open {
+                                                                            true => "Go from one value to another over the transition",
+                                                                            false => "Go from one value to another over the video",
+                                                                        })
                                                                         .on_click(cx.listener(
                                                                             move |this, _, window, cx| {
                                                                                 this.toggle_moving(index, window, cx);
@@ -3739,6 +4035,11 @@ impl Render for Lab {
             .on_action(cx.listener(|this, _: &TogglePause, _, cx| this.toggle_pause(cx)))
             .on_action(cx.listener(|this, _: &StepForward, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &StepBack, _, cx| this.step(-1, cx)))
+            .on_action(cx.listener(|this, _: &CutClip, _, _| {
+                if this.sequence.is_some() {
+                    this.renderer.send(Command::Cut);
+                }
+            }))
             .on_action(cx.listener(|this, _: &Restart, _, _| {
                 this.renderer.send(Command::Restart);
             }))
@@ -3781,21 +4082,33 @@ impl Render for Lab {
 }
 
 impl Hold {
-    /// The sequence with the held edge at `x`, and the time of the frame there.
-    fn trim(&self, x: Pixels) -> Option<(String, f64)> {
+    /// The sequence with the held edge at `x`, and the time of the frame to show for it.
+    fn pulled(&self, x: Pixels) -> Option<(String, f64)> {
         let edge = self.edge?;
         let seconds = f64::from(self.layout.frames()) / f64::from(self.layout.rate);
         let width = f64::from(self.bounds.size.width.max(px(1.)));
         let by = f64::from(x - self.grabbed_at.x) / width * seconds;
-        let Some(cut) = self.layout.trim(self.index, edge, by) else {
-            return Some((self.text.clone(), self.layout.time_at(self.index, edge)));
+        let index = match self.spot {
+            Spot::Clip(index) => index,
+            Spot::Change(index) => {
+                return Some(match self.layout.stretch(index, edge, by) {
+                    Some(seconds) => (
+                        edit::stretch(&self.text, index, seconds),
+                        self.layout.with_change(index, seconds).halfway(index),
+                    ),
+                    None => (self.text.clone(), self.layout.halfway(index)),
+                });
+            }
+        };
+        let Some(cut) = self.layout.trim(index, edge, by) else {
+            return Some((self.text.clone(), self.layout.time_at(index, edge)));
         };
         let mut layout = self.layout.clone();
-        layout.places[self.index].frames =
+        layout.places[index].frames =
             ((cut.seconds * f64::from(layout.rate)).round() as u32).max(1);
         Some((
-            edit::trim(&self.text, self.index, edge, cut),
-            layout.time_at(self.index, edge),
+            edit::trim(&self.text, index, edge, cut),
+            layout.time_at(index, edge),
         ))
     }
 }

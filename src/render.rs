@@ -125,6 +125,8 @@ pub enum Command {
     /// Shows the frame of the video this many frames on from the one on screen, or back
     /// from it when that is below zero, though none outside the part that is kept.
     Step(i32),
+    /// Has the preview tell which frame is on screen, with an [`Event::Cut`].
+    Cut,
     /// The room at the bottom of the preview where a video's timeline is drawn.
     Timeline(Strip),
 }
@@ -222,6 +224,8 @@ pub enum Event {
     /// video plays, since each one has the window drawn again: it comes when the video
     /// stops, and at once when the video is gone through by hand.
     Position(f64),
+    /// The time of the frame that was on screen when a cut before it was asked for.
+    Cut(f64),
     /// What the sound of the video is to do. The window is not drawn again for it.
     Sound(Cue),
     /// What is under the pointer, or `None` when it is not over the picture. Sent when it
@@ -1716,6 +1720,13 @@ impl State {
                 self.sought = Some(time);
                 return;
             }
+            Command::Cut => {
+                if let Some(playback) = &self.playback {
+                    let now = self.sought.unwrap_or(playback.shown);
+                    self.events.send(Event::Cut(now)).ok();
+                }
+                return;
+            }
             Command::Step(frames) => {
                 if let Some(playback) = &self.playback {
                     let frame = 1.0 / f64::from(playback.source.frame_rate().max(1.0));
@@ -1830,6 +1841,7 @@ impl State {
             | Command::Trim(..)
             | Command::Seek(..)
             | Command::Step(..)
+            | Command::Cut
             | Command::PointerLeft
             | Command::Timeline(..)
             | Command::Split(..) => {}
