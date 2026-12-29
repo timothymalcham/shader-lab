@@ -1301,3 +1301,44 @@ fn a_second_video_plays_over_a_picture() {
         std::fs::remove_file(path).ok();
     }
 }
+
+/// A video plays at its own speed however far apart its frames are, and a stall does not
+/// make it jump.
+#[test]
+fn a_video_of_few_frames_plays_at_its_own_speed() {
+    for frame_rate in [30.0f64, 5.0, 2.0, 0.5] {
+        let path = scratch(&format!("slow-{frame_rate}.mp4"));
+        std::fs::remove_file(&path).ok();
+        let mut writer =
+            Writer::create(&path, 64, 48, frame_rate as f32, None, (None, None)).unwrap();
+        let frame = [90, 90, 90, 255].repeat(64 * 48);
+        for index in 0..8 {
+            writer.append(&frame, index as f64 / frame_rate).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let (mut state, _events) = headless();
+        state.handle(Command::Asset(Some(path.clone())));
+        // As the render thread does it, with each wait a little longer than was asked for.
+        let late = Duration::from_millis(2);
+        let mut passed = Duration::ZERO;
+        while passed.as_secs_f64() < 6.0 / frame_rate {
+            state.unpresented = false;
+            state.dirty = false;
+            let wait = state.time_until_next_frame().unwrap();
+            state.tick(wait + late, wait);
+            passed += wait + late;
+        }
+        let shown = state.playback.as_ref().unwrap().shown;
+        assert!(
+            (shown - 6.0 / frame_rate).abs() < 0.01,
+            "{frame_rate} fps: at {shown} s after {passed:?}"
+        );
+        assert!((state.time - passed.as_secs_f64()).abs() < 0.001);
+
+        let before = state.time;
+        state.tick(Duration::from_secs(20), Duration::ZERO);
+        assert!(state.time - before < 0.11, "a stall is not made up for");
+        std::fs::remove_file(&path).ok();
+    }
+}

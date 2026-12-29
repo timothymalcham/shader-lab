@@ -236,6 +236,9 @@ pub enum Cue {
 
 /// How often the sound is told where a video that plays on undisturbed is.
 const CUE_INTERVAL: Duration = Duration::from_secs(2);
+/// How much later than planned a frame may come with the clocks still keeping time. After
+/// a longer stall, such as the window being hidden, the animation goes on from where it was.
+const STALL: Duration = Duration::from_millis(100);
 /// How far a video's clock may be from where the sound was told it would be, in seconds,
 /// before the sound is told again. A clock that only runs on is within a frame of it.
 const CUE_SLACK: f64 = 0.04;
@@ -865,7 +868,8 @@ impl State {
         loop {
             // AVFoundation and Metal hand out autoreleased objects on every frame.
             let disconnected = objc2::rc::autoreleasepool(|_| {
-                let first = match self.time_until_next_frame() {
+                let wait = self.time_until_next_frame();
+                let first = match wait {
                     Some(wait) if wait.is_zero() => commands.try_recv().ok(),
                     Some(wait) => match commands.recv_timeout(wait) {
                         Ok(command) => Some(command),
@@ -885,6 +889,11 @@ impl State {
                         }
                     }
                 };
+                // The time that has passed belongs to what was playing until now, not to what
+                // a command changes it to.
+                let now = Instant::now();
+                let delta = self.tick(now - last_tick, wait.unwrap_or_default());
+                last_tick = now;
                 for command in first.into_iter().chain(commands.try_iter()) {
                     self.handle(command);
                 }
@@ -902,14 +911,6 @@ impl State {
                 let sought = self.seek();
                 self.report_position(sought);
 
-                let now = Instant::now();
-                // A stall, such as the window being hidden, must not jump the animation.
-                let delta = (now - last_tick).as_secs_f64().min(0.1);
-                last_tick = now;
-                if !self.paused && !self.hidden {
-                    self.time += delta;
-                    self.advance_video(delta);
-                }
                 self.follow(self.place_in_time());
                 self.listen(false);
                 self.cue();
@@ -957,6 +958,17 @@ impl State {
                 return;
             }
         }
+    }
+
+    /// Moves the clocks on by the time that has passed since they were last moved, `waited`
+    /// of which was spent waiting on purpose, and returns by how much they were moved.
+    fn tick(&mut self, passed: Duration, waited: Duration) -> f64 {
+        let delta = passed.min(waited + STALL).as_secs_f64();
+        if !self.paused && !self.hidden {
+            self.time += delta;
+            self.advance_video(delta);
+        }
+        delta
     }
 
     /// Whether the chain has a shader that reads what it drew in the frame before.
@@ -1021,8 +1033,7 @@ impl State {
                 .moving()
                 .map(|(_, moving)| moving.borrow().clip.until_next())
                 .min_by(f64::total_cmp)
-                // The clock takes no longer steps than a tenth of a second.
-                .map(|wait| Duration::from_secs_f64(wait.min(0.05))),
+                .map(|wait| Duration::from_secs_f64(wait.min(1.0))),
         };
         [frame, sound, second].into_iter().flatten().min()
     }
