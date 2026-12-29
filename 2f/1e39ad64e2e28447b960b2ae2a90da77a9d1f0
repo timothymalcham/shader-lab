@@ -1,0 +1,21 @@
+shaders/crest-lines.wgsl
+  s_0cfc01b5a6ce14::t_8b0d8fb4821347 10,12,14,18,20,22,92-93
+  s_0cfc01b5a6ce14::t_748c39fc8d00e2 1-9,11,13,15-16,19,21,23-89,94-100
+  s_0cfc01b5a6ce14::t_acc7b4ca196dd9 17,90-91
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2f1e39ad64e2e28447b960b2ae2a90da77a9d1f0",
+  "prompts": {},
+  "sessions": {
+    "s_0cfc01b5a6ce14": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "dc56c585-8714-4d50-890d-ba361358c36d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
