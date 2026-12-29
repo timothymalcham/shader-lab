@@ -34,7 +34,7 @@ without recompiling, and letting go writes the new value into the comment as the
 the file always holds what is on screen. For a whole number, wrap it:
 `i32(round(params.radius))`.
 
-Any such number can move over the video. The **→** beside its slider gives it a second slider,
+Any such number can move over the video. The **»** beside its slider gives it a second slider,
 for where it has got to by the end, and the comment then holds both values:
 
 ```wgsl
@@ -55,7 +55,8 @@ The **+** beside the slider adds one at the playhead. There are no spaces in it,
 in order, and two at the same place make a jump. The places are of the part between In and Out,
 so moving either of those moves the points: set them first.
 
-A color is declared with `@color` and a hex value, and shows as a color picker:
+A color is declared with `@color` and a hex value, and shows as a slider each for hue,
+saturation and lightness:
 
 ```wgsl
 // @color ink #14121a

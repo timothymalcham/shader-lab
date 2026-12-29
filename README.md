@@ -44,16 +44,16 @@ agent, shows up in the app at once.
   to start from, named `untitled-1`. Rename it in the folder to give it a name of its own.
 - The code is editable. Every keystroke recompiles, and the file is saved when typing
   pauses. Errors are underlined and explained below the code.
-- A shader's `// @param` lines become sliders under the code, its `// @color` lines color
-  pickers, and its `// @toggle` lines switches. Changing one shows in the picture at once and
+- A shader's `// @param` lines become sliders under the code, its `// @color` lines a slider
+  each for hue, saturation and lightness, and its `// @toggle` lines switches. Changing one shows in the picture at once and
   is written back into the file.
-- **Moving sliders.** The **→** beside a slider gives it a second one: the first is the value
+- **Moving sliders.** The **»** beside a slider gives it a second one: the first is the value
   at the start of the video, and the second the value it has got to by the end. It works for
   every shader, and goes by the part of the video that is kept.
 - **Points on the way.** The **+** beside a slider adds a point at the playhead, so that an
   effect can come and go at a moment: each point has a row under the slider with its time and
   a slider of its own, and the value goes evenly from one to the next. Click the time to go to
-  the point, **⇥** to move it to the playhead, and **×** to remove it. A picture has no
+  the point, **‡** to move it to the playhead, and **×** to remove it. A picture has no
   playhead, but goes through the points it finds when it is exported as a video.
 - **The app opens where it was left**, with the same asset and shader. They are kept in
   `.session`, which git ignores.
@@ -143,6 +143,12 @@ agent, shows up in the app at once.
 | ⌘N | New shader |
 | ⌘O | Upload assets |
 
+## How it looks
+
+Everything is set in [Xanh Mono](https://fonts.google.com/specimen/Xanh+Mono), in one size, on
+black. The font is in `fonts/` with its license, and is built into the app. `src/ink.rs` holds
+the size and the four shades there are: the ground, text, what can be pressed, and lines.
+
 ## How it stays cheap
 
 - The preview is drawn by its own thread straight into a Metal layer inside the window, so
@@ -159,6 +165,8 @@ agent, shows up in the app at once.
 | --- | --- |
 | `src/main.rs` | Starts the app, binds keys, opens the window. |
 | `src/lab.rs` | The window: menus, editor, preview, and what ties them together. |
+| `src/picker.rs` | The name at the top of either side, and the searchable list it opens. |
+| `src/ink.rs`, `src/theme.json` | The look: typeface, shades, words that are pressed, sliders. |
 | `src/render.rs` | The preview thread: wgpu, asset loading, the draw loop, export. |
 | `src/render/tests.rs` | Draws shaders and writes exports without a window, and checks what is in them. |
 | `src/shader.rs` | Compiles a shader file with naga and reports errors by line. |

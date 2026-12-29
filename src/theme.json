@@ -1,0 +1,44 @@
+{
+  "name": "Ink",
+  "themes": [
+    {
+      "name": "Ink",
+      "mode": "dark",
+      "font.family": "Xanh Mono",
+      "mono_font.family": "Xanh Mono",
+      "radius": 0,
+      "radius.lg": 0,
+      "shadow": false,
+      "colors": {
+        "background": "#000000",
+        "foreground": "#dedede",
+        "border": "#333333"
+      },
+      "highlight": {
+        "editor.foreground": "#dedede",
+        "editor.background": "#000000",
+        "editor.active_line.background": "#000000",
+        "editor.line_number": "#808080",
+        "editor.active_line_number": "#808080",
+        "editor.invisible": "#dedede",
+        "error": "#dedede",
+        "error.background": "#000000",
+        "error.border": "#333333",
+        "warning": "#dedede",
+        "warning.background": "#000000",
+        "warning.border": "#333333",
+        "info": "#dedede",
+        "info.background": "#000000",
+        "info.border": "#333333",
+        "hint": "#dedede",
+        "hint.background": "#000000",
+        "hint.border": "#333333",
+        "syntax": {
+          "comment": { "color": "#dedede", "font_style": "italic" },
+          "comment.doc": { "color": "#dedede", "font_style": "italic" },
+          "type": { "color": "#dedede", "font_style": "italic" }
+        }
+      }
+    }
+  ]
+}

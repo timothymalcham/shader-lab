@@ -1,7 +1,9 @@
 //! The window: the asset in the preview on the left, the shader's code on the right.
 
 use crate::{
+    ink::{self, BLACK, Fader, LINE, LINE_HEIGHT, TEXT, TEXT_SIZE, Word},
     library::{self, Library},
+    picker::{Choice, Picked, Picker},
     presets::{self, Preset},
     render::{self, Ask, AssetInfo, Command, Cue, Event, Exported, Pixel, Renderer, Strip, Trim},
     session::{self, Session},
@@ -11,21 +13,17 @@ use crate::{
 use anyhow::{Context as _, Result};
 use gpui::{
     Anchor, AnyElement, App, Context, DispatchPhase, Entity, ExternalPaths, FocusHandle,
-    HoverListenerMode, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NativeView,
-    PathPromptOptions, PinchEvent, Pixels, Point, Rgba, ScrollEvent, SharedString, Subscription,
-    Task, Window, actions, canvas, div, prelude::*, px,
+    Focusable as _, HoverListenerMode, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    NativeView, PathPromptOptions, PinchEvent, Pixels, Point, Rgba, ScrollEvent, SharedString,
+    Subscription, Task, Window, actions, canvas, div, prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
+    Sizable as _,
     button::{Button, ButtonVariants as _},
-    color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
     input::{Editor, EditorState, Input, InputEvent, InputState, Position, TabSize},
     menu::{DropdownMenu as _, PopupMenuItem},
     resizable::{h_resizable, resizable_panel},
-    searchable_list::{SearchableListItem, SearchableVec},
-    select::{Select, SelectEvent, SelectState},
-    slider::{Slider, SliderEvent, SliderState},
-    switch::Switch,
+    slider::{SliderEvent, SliderState},
 };
 use objc2::{MainThreadMarker, MainThreadOnly as _, rc::Retained};
 use objc2_app_kit::NSView;
@@ -71,38 +69,20 @@ actions!(
 const SAVE_DELAY: Duration = Duration::from_millis(400);
 /// How long the status has something to say that is not about the asset.
 const NOTE_TIME: Duration = Duration::from_secs(4);
+/// The rows of a shader's controls, and the columns in them.
+const ROW_HEIGHT: f32 = 28.0;
+const NAME_WIDTH: f32 = 132.0;
+const MARKS_WIDTH: f32 = 46.0;
+const VALUE_WIDTH: f32 = 64.0;
 /// How tall the bar at the top of either side is, in points.
-const BAR_HEIGHT: f32 = 48.0;
+const BAR_HEIGHT: f32 = 76.0;
 
 /// How near the pointer has to be to an end of the kept part to take hold of it.
 const GRIP_REACH: f32 = 6.0;
 /// How much of the bottom of the preview a video's timeline takes, in points.
-const TIMELINE_HEIGHT: f32 = 24.0;
+const TIMELINE_HEIGHT: f32 = 48.0;
 /// How far from the sides of the preview the timeline's line starts and ends.
-const TIMELINE_INSET: f32 = 12.0;
-
-/// A file as a dropdown lists it.
-#[derive(Clone)]
-struct Choice {
-    name: SharedString,
-    /// `None` is the test card.
-    path: Option<PathBuf>,
-}
-
-impl SearchableListItem for Choice {
-    type Value = Option<PathBuf>;
-
-    fn title(&self) -> SharedString {
-        self.name.clone()
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.path
-    }
-}
-
-type Choices = SearchableVec<Choice>;
-type Dropdown = Entity<SelectState<Choices>>;
+const TIMELINE_INSET: f32 = 20.0;
 
 /// Where saving the picture to a file stands.
 enum Export {
@@ -151,7 +131,8 @@ enum Control {
         end: Entity<SliderState>,
         between: Vec<Entity<SliderState>>,
     },
-    Color(Entity<ColorPickerState>),
+    /// A slider each for a color's hue, saturation and lightness, which all go from 0 to 1.
+    Color([Entity<SliderState>; 3]),
     /// A switch has no state besides the parameter's value.
     Switch,
     /// A button for each way to lay a second picture over the asset.
@@ -188,8 +169,10 @@ impl Control {
                     slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
                 }
             }
-            (Self::Color(picker), ParamKind::Color(color)) => {
-                picker.update(cx, |picker, cx| picker.set_value(hsla(*color), window, cx));
+            (Self::Color(sliders), ParamKind::Color(color)) => {
+                for (slider, value) in sliders.iter().zip(hsl(*color)) {
+                    slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
+                }
             }
             _ => {}
         }
@@ -202,8 +185,8 @@ pub struct Lab {
     shader: Option<PathBuf>,
     /// `None` shows the test card.
     asset: Option<PathBuf>,
-    shaders: Dropdown,
-    assets: Dropdown,
+    shaders: Entity<Picker>,
+    assets: Entity<Picker>,
 
     /// What is told in the place of the status for a while.
     note: Option<SharedString>,
@@ -288,7 +271,7 @@ impl Lab {
         let view_ptr = NonNull::from(&*view).cast::<c_void>();
         // SAFETY: The view is a new `NSView` in no hierarchy, and this struct keeps it alive.
         let native_view = unsafe { NativeView::new(view_ptr, window, cx)? };
-        let background = cx.theme().background;
+        let background = BLACK;
         native_view.set_background(background, cx);
         let background = Rgba::from(background);
         // SAFETY: As above.
@@ -304,7 +287,7 @@ impl Lab {
             )?
         };
 
-        let preset_name = cx.new(|cx| InputState::new(window, cx).placeholder("Preset name"));
+        let preset_name = cx.new(|cx| InputState::new(window, cx).placeholder("preset name"));
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("wgsl")
@@ -315,36 +298,26 @@ impl Lab {
                 })
                 .soft_wrap(false)
         });
-        let mut dropdown = |choices: Choices| {
-            cx.new(|cx| SelectState::new(choices, None, window, cx).searchable(true))
-        };
-        let shaders = dropdown(shader_choices(&library));
-        let assets = dropdown(asset_choices(&library));
+        let preview_focus = cx.focus_handle();
+        // A space pauses what was picked, and a shader is there to be written.
+        let assets = cx.new(|cx| {
+            let choices = asset_choices(&library);
+            Picker::new("asset", choices, preview_focus.clone(), window, cx)
+        });
+        let shaders = cx.new(|cx| {
+            let choices = shader_choices(&library);
+            let editor = editor.read(cx).focus_handle(cx);
+            Picker::new("shader", choices, editor, window, cx)
+        });
         let subscriptions = vec![
-            cx.subscribe_in(
-                &shaders,
-                window,
-                |this, _, event: &SelectEvent<Choices>, window, cx| {
-                    let SelectEvent::Confirm(Some(path)) = event else {
-                        return;
-                    };
-                    if *path != this.shader {
-                        this.select_shader(path.clone(), window, cx);
-                    }
-                },
-            ),
-            cx.subscribe_in(
-                &assets,
-                window,
-                |this, _, event: &SelectEvent<Choices>, window, cx| {
-                    let SelectEvent::Confirm(Some(path)) = event else {
-                        return;
-                    };
-                    if *path != this.asset {
-                        this.select_asset(path.clone(), window, cx);
-                    }
-                },
-            ),
+            cx.observe(&shaders, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&shaders, window, |this, _, event: &Picked, window, cx| {
+                this.select_shader(event.0.clone(), window, cx);
+            }),
+            cx.observe(&assets, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&assets, window, |this, _, event: &Picked, _, cx| {
+                this.select_asset(event.0.clone(), cx);
+            }),
             cx.subscribe_in(&editor, window, Self::on_editor_event),
             cx.subscribe_in(
                 &preset_name,
@@ -440,7 +413,7 @@ impl Lab {
             original: false,
             split: false,
             focus_handle: cx.focus_handle(),
-            preview_focus: cx.focus_handle(),
+            preview_focus,
             _watcher: watcher,
             _subscriptions: subscriptions,
         };
@@ -470,18 +443,16 @@ impl Lab {
         self.params.clear();
         self._param_subscriptions.clear();
         self.error = None;
-        self.shaders.update(cx, |shaders, cx| {
-            shaders.set_selected_value(&path, window, cx);
-        });
+        self.shaders
+            .update(cx, |shaders, cx| shaders.set_current(path.clone(), cx));
         self.shader = path;
         self.compile(source, true);
         cx.notify();
     }
 
-    fn select_asset(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        self.assets.update(cx, |assets, cx| {
-            assets.set_selected_value(&path, window, cx);
-        });
+    fn select_asset(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.assets
+            .update(cx, |assets, cx| assets.set_current(path.clone(), cx));
         self.asset = path.clone();
         self.asset_error = None;
         self.renderer.send(Command::Asset(path));
@@ -745,28 +716,27 @@ impl Lab {
                         }
                     }
                     ParamKind::Color(color) => {
-                        let picker = cx.new(|cx| {
-                            ColorPickerState::new(window, cx).default_value(hsla(*color))
-                        });
-                        // The picker is drawn by this view, so opening it has to redraw it.
-                        self._param_subscriptions
-                            .push(cx.observe(&picker, |_, _, cx| cx.notify()));
-                        self._param_subscriptions.push(cx.subscribe_in(
-                            &picker,
-                            window,
-                            move |this, _, event: &ColorPickerEvent, window, cx| {
-                                let ColorPickerEvent::Change(Some(color)) = event else {
-                                    return;
-                                };
-                                let color = Rgba::from(*color);
-                                let color = [color.r, color.g, color.b]
-                                    .map(|channel| (channel * 255.0).round() as u8);
-                                if this.set_kind(index, ParamKind::Color(color), cx) {
-                                    this.write_param(index, window, cx);
-                                }
-                            },
-                        ));
-                        Control::Color(picker)
+                        Control::Color(hsl(*color).map(|value| {
+                            let slider = cx.new(|_| {
+                                SliderState::new()
+                                    .min(0.0)
+                                    .max(1.0)
+                                    .step(1.0 / 360.0)
+                                    .default_value(value)
+                            });
+                            self._param_subscriptions.push(cx.subscribe_in(
+                                &slider,
+                                window,
+                                move |this, _, event: &SliderEvent, window, cx| {
+                                    this.mix_color(index, cx);
+                                    // The text is only edited once the drag is over.
+                                    if let SliderEvent::Release(_) = event {
+                                        this.write_param(index, window, cx);
+                                    }
+                                },
+                            ));
+                            slider
+                        }))
                     }
                     ParamKind::Toggle(_) => Control::Switch,
                     ParamKind::Fit(_) => Control::Fit,
@@ -774,6 +744,19 @@ impl Lab {
                 (param, control)
             })
             .collect();
+    }
+
+    /// Sets a color to what its sliders are at.
+    fn mix_color(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some((_, Control::Color(sliders))) = self.params.get(index) else {
+            return;
+        };
+        let [h, s, l] = sliders
+            .each_ref()
+            .map(|slider| slider.read(cx).value().end());
+        let color = Rgba::from(gpui::hsla(h, s, l, 1.0));
+        let color = [color.r, color.g, color.b].map(|channel| (channel * 255.0).round() as u8);
+        self.set_kind(index, ParamKind::Color(color), cx);
     }
 
     /// Sets one of the values that a number has over the video.
@@ -1068,7 +1051,7 @@ impl Lab {
             .find(|path| Some(self.library.shader_name(path)) == session.shader)
             .or(self.library.shaders.first())
             .cloned();
-        self.select_asset(asset, window, cx);
+        self.select_asset(asset, cx);
         self.select_shader(shader, window, cx);
         if let Some(seconds) = session.still_seconds.filter(|seconds| *seconds > 0) {
             self.still_seconds = seconds;
@@ -1193,34 +1176,32 @@ impl Lab {
     }
 
     fn render_presets(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let active = self
-            .presets
-            .iter()
-            .position(|preset| self.preset_is_active(preset));
+        let mut presets = self.presets.iter();
+        let active = presets.position(|preset| self.preset_is_active(preset));
         div()
             .flex_none()
-            .pb_1()
+            .h(px(ROW_HEIGHT))
+            .mb_2()
             .flex()
             .items_center()
-            .gap_1()
+            .gap_3()
+            .child(
+                div()
+                    .w(px(NAME_WIDTH))
+                    .flex_none()
+                    .italic()
+                    .child("presets"),
+            )
             .child(
                 div()
                     .id("presets")
                     .flex_1()
                     .min_w_0()
                     .flex()
-                    .items_center()
                     .gap_1()
                     .overflow_x_scroll()
-                    .when(self.presets.is_empty(), |this| {
-                        this.child(div().text_color(theme.muted_foreground).child("No presets"))
-                    })
                     .children(self.presets.iter().enumerate().map(|(index, preset)| {
-                        Button::new(("preset", index))
-                            .label(preset.name.clone())
-                            .ghost()
-                            .xsmall()
+                        Word::new(("preset", index), preset.name.clone())
                             .selected(active == Some(index))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.apply_preset(index, window, cx);
@@ -1229,10 +1210,8 @@ impl Lab {
             )
             .when_some(active, |this, index| {
                 this.child(
-                    Button::new("delete-preset")
-                        .label("Delete")
-                        .ghost()
-                        .xsmall()
+                    Word::new("delete-preset", "delete")
+                        .tooltip("Delete this preset")
                         .on_click(cx.listener(move |this, _, _, cx| this.delete_preset(index, cx))),
                 )
             })
@@ -1240,13 +1219,19 @@ impl Lab {
                 div()
                     .w(px(130.))
                     .flex_none()
-                    .child(Input::new(&self.preset_name).xsmall()),
+                    .border_b_1()
+                    .border_color(LINE)
+                    .child(
+                        Input::new(&self.preset_name)
+                            .appearance(false)
+                            .px_0()
+                            .h(px(ROW_HEIGHT - 1.0))
+                            .text_size(px(TEXT_SIZE)),
+                    ),
             )
             .child(
-                Button::new("save-preset")
-                    .label("Save")
-                    .ghost()
-                    .xsmall()
+                Word::new("save-preset", "save")
+                    .tooltip("Save the values below under this name")
                     .on_click(cx.listener(|this, _, window, cx| this.save_preset(window, cx))),
             )
     }
@@ -1254,7 +1239,6 @@ impl Lab {
     /// The menu that picks the second picture of the shader on screen, if it reads one.
     fn render_texture(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         let current = self.second(cx)?;
-        let theme = cx.theme();
         let assets = self.library.assets.iter();
         let names = assets
             .map(|path| self.library.asset_name(path))
@@ -1263,23 +1247,25 @@ impl Lab {
         let picked = current.clone();
         Some(
             div()
-                .h(px(22.))
+                .h(px(ROW_HEIGHT))
                 .flex_none()
                 .flex()
                 .items_center()
                 .gap_3()
                 .child(
                     div()
-                        .w(px(120.))
+                        .w(px(NAME_WIDTH))
                         .flex_none()
-                        .text_color(theme.muted_foreground)
+                        .italic()
                         .child("second picture"),
                 )
                 .child(
                     Button::new("texture")
-                        .label(format!("{current} ▾"))
-                        .outline()
+                        .ghost()
                         .xsmall()
+                        .px_0()
+                        // A label would be set in a size of the button's own.
+                        .child(div().text_size(px(TEXT_SIZE)).child(current))
                         .tooltip("The picture or video this shader reads beside the asset")
                         // The sliders are at the bottom of the window.
                         .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
@@ -1287,8 +1273,7 @@ impl Lab {
                                 menu.max_h(px(320.)).scrollable(true),
                                 |menu, name| {
                                     let (lab, name) = (lab.clone(), name.clone());
-                                    // An em space is about as wide as the mark.
-                                    let mark = if name == picked { "✓" } else { "\u{2003}" };
+                                    let mark = if name == picked { "•" } else { "\u{a0}" };
                                     menu.item(
                                         PopupMenuItem::new(format!("{mark} {name}")).on_click(
                                             move |_, window, cx| {
@@ -1310,16 +1295,14 @@ impl Lab {
         let before = (self.library.shaders.clone(), self.library.assets.clone());
         self.library.rescan();
         if self.library.shaders != before.0 {
-            self.shaders.update(cx, |shaders, cx| {
-                shaders.set_items(shader_choices(&self.library), window, cx);
-                shaders.set_selected_value(&self.shader, window, cx);
-            });
+            let choices = shader_choices(&self.library);
+            self.shaders
+                .update(cx, |shaders, cx| shaders.set_choices(choices, cx));
         }
         if self.library.assets != before.1 {
-            self.assets.update(cx, |assets, cx| {
-                assets.set_items(asset_choices(&self.library), window, cx);
-                assets.set_selected_value(&self.asset, window, cx);
-            });
+            let choices = asset_choices(&self.library);
+            self.assets
+                .update(cx, |assets, cx| assets.set_choices(choices, cx));
         }
 
         match self.shader.clone() {
@@ -1351,7 +1334,7 @@ impl Lab {
 
         let is_listed = |asset| self.library.assets.contains(asset);
         if !self.asset.as_ref().is_none_or(is_listed) {
-            self.select_asset(self.library.assets.first().cloned(), window, cx);
+            self.select_asset(self.library.assets.first().cloned(), cx);
         }
         cx.notify();
     }
@@ -1391,7 +1374,7 @@ impl Lab {
                     }
                 }
                 if let Some(first) = first {
-                    this.select_asset(Some(first), window, cx);
+                    this.select_asset(Some(first), cx);
                 }
             })
             .ok();
@@ -1406,9 +1389,9 @@ impl Lab {
         }
     }
 
-    fn step_asset(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+    fn step_asset(&mut self, step: isize, cx: &mut Context<Self>) {
         if let Some(path) = stepped(&self.library.assets, self.asset.as_ref(), step) {
-            self.select_asset(Some(path), window, cx);
+            self.select_asset(Some(path), cx);
         }
     }
 
@@ -1730,44 +1713,42 @@ impl Lab {
                     None => shader::percent(point.at),
                 };
                 div()
-                    .h(px(22.))
+                    .h(px(ROW_HEIGHT))
                     .flex_none()
                     .flex()
                     .items_center()
                     .gap_3()
                     .child(
-                        div().w(px(120.)).flex_none().flex().justify_end().child(
-                            Button::new(id("point", at))
-                                .label(place)
-                                .ghost()
-                                .xsmall()
-                                // Where the video is while it plays is not known here.
-                                .selected(
-                                    self.paused
-                                        && time.is_some_and(|time| {
-                                            (time - self.position).abs() < near
-                                        }),
-                                )
-                                .disabled(time.is_none())
-                                .tooltip("Go to this point")
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.go_to_point(point, cx)),
-                                ),
-                        ),
-                    )
-                    .child(div().flex_1().child(Slider::new(slider)))
-                    .child(
                         div()
-                            .w(px(52.))
+                            .w(px(NAME_WIDTH))
                             .flex_none()
                             .flex()
-                            .gap_1()
+                            .justify_end()
+                            .child(
+                                Word::new(id("point", at), place)
+                                    // Where the video is while it plays is not known here.
+                                    .selected(
+                                        self.paused
+                                            && time.is_some_and(|time| {
+                                                (time - self.position).abs() < near
+                                            }),
+                                    )
+                                    .disabled(time.is_none())
+                                    .tooltip("Go to this point")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.go_to_point(point, cx)
+                                    })),
+                            ),
+                    )
+                    .child(Fader::new(slider))
+                    .child(
+                        div()
+                            .w(px(MARKS_WIDTH))
+                            .flex_none()
+                            .flex()
                             .when(time.is_some(), |this| {
                                 this.child(
-                                    Button::new(id("move-point", at))
-                                        .label("⇥")
-                                        .ghost()
-                                        .xsmall()
+                                    Word::new(id("move-point", at), "‡")
                                         .tooltip("Move this point to the playhead")
                                         .on_click(cx.listener(move |this, _, _, _| {
                                             this.renderer.send(Command::Now(Ask::MovePoint {
@@ -1778,10 +1759,7 @@ impl Lab {
                                 )
                             })
                             .child(
-                                Button::new(id("remove-point", at))
-                                    .label("×")
-                                    .ghost()
-                                    .xsmall()
+                                Word::new(id("remove-point", at), "×")
                                     .tooltip("Remove this point")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.remove_point(index, at, window, cx);
@@ -1790,11 +1768,10 @@ impl Lab {
                     )
                     .child(
                         div()
-                            .min_w(px(64.))
+                            .w(px(VALUE_WIDTH))
                             .flex_none()
                             .flex()
                             .justify_end()
-                            .font_family(cx.theme().mono_font_family.clone())
                             .child(shader::number_text(point.value, *min, *max)),
                     )
                     .into_any_element()
@@ -1845,20 +1822,19 @@ impl Lab {
     }
 
     fn render_preview_side(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
         let status = match (&self.asset_error, &self.asset_info) {
             (Some(error), _) => error.clone(),
             (None, Some(info)) => {
                 let mut status = format!("{} × {}", info.width, info.height);
-                status.push_str(&format!(" · {:.0}%", self.scale.0 * 100.0));
+                status.push_str(&format!(", {:.0}%", self.scale.0 * 100.0));
                 // Short enough to be read whole beside the buttons of a video.
                 match (info.video_frame_rate, self.frame_rate) {
-                    (Some(video), 0) => status.push_str(&format!(" · {video:.0} fps")),
+                    (Some(video), 0) => status.push_str(&format!(", {video:.0} fps")),
                     (Some(video), drawn) => {
-                        status.push_str(&format!(" · {video:.0} fps, drawn at {drawn}"));
+                        status.push_str(&format!(", {video:.0} fps, drawn at {drawn}"));
                     }
                     (None, 0) => {}
-                    (None, drawn) => status.push_str(&format!(" · drawing {drawn} fps")),
+                    (None, drawn) => status.push_str(&format!(", drawing {drawn} fps")),
                 }
                 status
             }
@@ -1868,19 +1844,19 @@ impl Lab {
         let (status, failed) = match &self.export {
             _ if let Some(note) = &self.note => (note.to_string(), false),
             Export::Idle => (status, self.asset_error.is_some()),
-            Export::Running { video: false, .. } => ("Exporting…".to_string(), false),
+            Export::Running { video: false, .. } => ("exporting…".to_string(), false),
             Export::Running { progress, .. } => {
-                (format!("Exporting {:.0}%", progress * 100.0), false)
+                (format!("exporting {:.0}%", progress * 100.0), false)
             }
             Export::Done(exported) => {
                 let name = exported.path.file_name().unwrap_or_default();
-                let mut status = format!("Saved {}", name.to_string_lossy());
+                let mut status = format!("saved {}", name.to_string_lossy());
                 if let Some(note) = &exported.note {
                     status.push_str(&format!(" ({note})"));
                 }
                 (status, false)
             }
-            Export::Failed(error) => (format!("Export failed: {error}"), true),
+            Export::Failed(error) => (format!("export failed: {error}"), true),
         };
         let exporting = matches!(self.export, Export::Running { .. });
         let exporting_video = matches!(self.export, Export::Running { video: true, .. });
@@ -1890,7 +1866,7 @@ impl Lab {
         };
         let export_size = match self.export_size {
             Some(size) => format!("{size}p"),
-            None => "Full size".to_string(),
+            None => "full size".to_string(),
         };
         let export_size_tip = match self.asset_info {
             Some(info) => {
@@ -1913,7 +1889,7 @@ impl Lab {
         let trim = match self.asset_info.and_then(|info| info.video_seconds) {
             Some(length) if self.paused || self.grip.is_some() => {
                 let kept = if trimmed {
-                    format!(" · kept {trim}")
+                    format!(", kept {trim}")
                 } else {
                     String::new()
                 };
@@ -1935,24 +1911,21 @@ impl Lab {
                     .gap_1()
                     .child(
                         div()
-                            .size(px(10.))
-                            .rounded(px(2.))
+                            .size(px(12.))
                             .border_1()
-                            .border_color(theme.border)
+                            .border_color(LINE)
                             .bg(gpui::rgb(hex)),
                     )
-                    .child(format!("#{hex:06X}"))
+                    .child(format!("{hex:06x}"))
             };
             div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap_3()
                 .overflow_hidden()
-                .text_xs()
-                .text_color(theme.muted_foreground)
                 .child(div().flex_none().child(format!("{}, {}", pixel.x, pixel.y)))
                 .child(color(pixel.shaded))
-                .child(div().flex_none().child("asset"))
+                .child(div().flex_none().italic().child("asset"))
                 .child(color(pixel.asset))
         });
 
@@ -1983,38 +1956,32 @@ impl Lab {
         .absolute()
         .size_full();
 
+        let (name, found) = self.assets.update(cx, |assets, cx| {
+            (assets.render_name(cx), assets.render_list(cx))
+        });
+        let word = |id: &'static str, label: &str| Word::new(id, label.to_string());
+
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(
-                bar(cx)
+                bar()
+                    .child(name)
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Select::new(&self.assets)
-                                .small()
-                                .accessibility_label("Asset")
-                                .search_placeholder("Search assets")
-                                .menu_max_h(px(420.)),
-                        ),
-                    )
-                    .child(
-                        Button::new("upload")
-                            .label("Upload")
-                            .outline()
-                            .small()
-                            .tooltip("Copy images or videos into assets/ (⌘O)")
+                        Word::new("upload", "upload")
+                            .tooltip("Copy images or videos into assets/ (cmd-o)")
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.choose_upload(window, cx)),
                             ),
-                    ),
+                    )
+                    .children(found),
             )
             .child(
                 div()
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .m_3()
                     .child(measure)
                     .child(self.native_view.clone())
                     // The view would take the pointer for itself. This takes it first.
@@ -2068,207 +2035,128 @@ impl Lab {
                     .children(timeline),
             )
             .child(
-                div()
-                    .h(px(36.))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .border_t_1()
-                    .border_color(theme.border)
+                row()
+                    .pt_2()
                     .child(
-                        Button::new("pause")
-                            .label(if self.paused { "Play" } else { "Pause" })
-                            .ghost()
-                            .xsmall()
+                        word("pause", if self.paused { "play" } else { "pause" })
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
                     )
                     .child(
-                        Button::new("restart")
-                            .label("Restart")
-                            .ghost()
-                            .xsmall()
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.renderer.send(Command::Restart);
-                            })),
+                        word("restart", "restart")
+                            .tooltip("Start over (cmd-r)")
+                            .on_click(
+                                cx.listener(|this, _, _, _| this.renderer.send(Command::Restart)),
+                            ),
                     )
-                    .child(
-                        Button::new("original")
-                            .label("Original")
-                            .ghost()
-                            .xsmall()
-                            .selected(self.original)
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_original(cx))),
-                    )
-                    .child(
-                        Button::new("split")
-                            .label("Split")
-                            .ghost()
-                            .xsmall()
-                            .selected(self.split)
-                            .tooltip("The asset as it is on the left of a line. Drag the line.")
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_split(cx))),
-                    )
-                    .when(self.asset_is_video(), |row| {
-                        row.child(
-                            Button::new("sound")
-                                .label("Sound")
-                                .ghost()
-                                .xsmall()
+                    .when(self.asset_is_video(), |this| {
+                        this.child(
+                            word("sound", "sound")
                                 .selected(!self.muted)
-                                .tooltip("Play the video's sound with the picture.")
+                                .tooltip("Play the video's sound with the picture")
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_sound(cx))),
                         )
                     })
+                    .child(gap())
                     .child(
-                        Button::new("zoom-to-fit")
-                            .label("Fit")
-                            .ghost()
-                            .xsmall()
-                            .selected(self.scale.1)
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.renderer.send(Command::Scale(None));
-                            })),
+                        word("original", "original")
+                            .selected(self.original)
+                            .tooltip("The asset without the shader (cmd-b)")
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_original(cx))),
                     )
                     .child(
-                        Button::new("zoom-to-actual-size")
-                            .label("1:1")
-                            .ghost()
-                            .xsmall()
+                        word("split", "split")
+                            .selected(self.split)
+                            .tooltip("Without the shader left of a line. Drag the line.")
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_split(cx))),
+                    )
+                    .child(gap())
+                    .child(word("zoom-to-fit", "fit").selected(self.scale.1).on_click(
+                        cx.listener(|this, _, _, _| this.renderer.send(Command::Scale(None))),
+                    ))
+                    .child(
+                        word("zoom-to-actual-size", "1:1")
                             .selected(!self.scale.1 && self.scale.0 == 1.0)
                             .on_click(cx.listener(|this, _, _, _| {
                                 this.renderer.send(Command::Scale(Some(1.0)));
                             })),
                     )
                     .child(div().flex_1())
-                    .when_some(exported, |this, path| {
-                        this.child(
-                            Button::new("reveal-export")
-                                .label("Reveal")
-                                .ghost()
-                                .xsmall()
-                                .on_click(move |_, _, cx| cx.reveal_path(&path)),
-                        )
-                    })
-                    .child(match readout {
-                        Some(readout) => readout.into_any_element(),
-                        None => div()
-                            .text_xs()
-                            .text_color(if failed {
-                                theme.danger
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .truncate()
-                            .child(status)
-                            .into_any_element(),
-                    }),
+                    .child(div().min_w_0().truncate().child(match self.export {
+                        // It has the line below.
+                        Export::Running { .. } => String::new(),
+                        _ => trim,
+                    })),
             )
             .child(
-                div()
-                    .h(px(32.))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_1()
+                row()
+                    .pb_4()
+                    .child(div().flex_none().px(px(6.)).italic().child("export"))
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .pr_1()
-                            .child("Export"),
-                    )
-                    .child(
-                        Button::new("export-frame")
-                            .label("PNG")
-                            .ghost()
-                            .xsmall()
+                        word("export-frame", "png")
                             .disabled(exporting)
+                            .tooltip("Save this frame (cmd-e)")
                             .on_click(cx.listener(|this, _, _, cx| this.export(Kind::Png, cx))),
                     )
-                    .when(!exporting_video, |this| {
-                        this.child(
-                            Button::new("export-video")
-                                .label("MP4")
-                                .ghost()
-                                .xsmall()
-                                .disabled(exporting)
-                                .on_click(cx.listener(|this, _, _, cx| this.export(Kind::Mp4, cx))),
-                        )
-                        .child(
-                            Button::new("export-gif")
-                                .label("GIF")
-                                .ghost()
-                                .xsmall()
-                                .disabled(exporting)
-                                .on_click(cx.listener(|this, _, _, cx| this.export(Kind::Gif, cx))),
-                        )
-                    })
-                    .when(exporting_video, |this| {
-                        this.child(
-                            Button::new("cancel-export")
-                                .label("Cancel")
-                                .ghost()
-                                .xsmall()
-                                .on_click(cx.listener(|this, _, _, _| {
-                                    this.renderer.cancel_export();
-                                })),
-                        )
-                    })
                     .child(
-                        Button::new("export-size")
-                            .label(export_size)
-                            .ghost()
-                            .xsmall()
+                        word("export-video", "mp4")
+                            .disabled(exporting)
+                            .tooltip("Save the video (cmd-shift-e)")
+                            .on_click(cx.listener(|this, _, _, cx| this.export(Kind::Mp4, cx))),
+                    )
+                    .child(
+                        word("export-gif", "gif")
+                            .disabled(exporting)
+                            .tooltip("Save it as a gif (cmd-shift-g)")
+                            .on_click(cx.listener(|this, _, _, cx| this.export(Kind::Gif, cx))),
+                    )
+                    .when(exporting_video, |this| {
+                        this.child(word("cancel-export", "cancel").on_click(cx.listener(
+                            |this, _, _, _| {
+                                this.renderer.cancel_export();
+                            },
+                        )))
+                    })
+                    .child(gap())
+                    .child(
+                        word("export-size", &export_size)
                             .disabled(exporting)
                             .tooltip(export_size_tip)
                             .on_click(cx.listener(|this, _, _, cx| this.step_export_size(cx))),
                     )
                     .when(self.asset_is_video(), |this| {
-                        this.child(
-                            Button::new("trim-start")
-                                .label("In")
-                                .ghost()
-                                .xsmall()
-                                .disabled(exporting)
-                                .selected(self.trim.0.is_some())
-                                .tooltip("Start the video at the frame on screen.")
-                                .on_click(cx.listener(|this, _, _, _| {
-                                    this.renderer.send(Command::Trim(Trim::Start));
-                                })),
-                        )
-                        .child(
-                            Button::new("trim-end")
-                                .label("Out")
-                                .ghost()
-                                .xsmall()
-                                .disabled(exporting)
-                                .selected(self.trim.1.is_some())
-                                .tooltip("End the video with the frame on screen.")
-                                .on_click(cx.listener(|this, _, _, _| {
-                                    this.renderer.send(Command::Trim(Trim::End));
-                                })),
-                        )
-                        .when(trimmed, |this| {
-                            this.child(
-                                Button::new("trim-clear")
-                                    .label("Whole")
-                                    .ghost()
-                                    .xsmall()
+                        this.child(gap())
+                            .child(
+                                word("trim-start", "in")
                                     .disabled(exporting)
-                                    .tooltip("Keep the whole video.")
+                                    .selected(self.trim.0.is_some())
+                                    .tooltip("Start the video at the frame on screen")
                                     .on_click(cx.listener(|this, _, _, _| {
-                                        this.renderer.send(Command::Trim(Trim::Clear));
+                                        this.renderer.send(Command::Trim(Trim::Start));
                                     })),
                             )
-                        })
+                            .child(
+                                word("trim-end", "out")
+                                    .disabled(exporting)
+                                    .selected(self.trim.1.is_some())
+                                    .tooltip("End the video with the frame on screen")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.renderer.send(Command::Trim(Trim::End));
+                                    })),
+                            )
+                            .when(trimmed, |this| {
+                                this.child(
+                                    word("trim-clear", "whole")
+                                        .disabled(exporting)
+                                        .tooltip("Keep the whole video")
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            this.renderer.send(Command::Trim(Trim::Clear));
+                                        })),
+                                )
+                            })
                     })
                     .when(!self.asset_is_video(), |this| {
                         this.child(
-                            Button::new("still-seconds")
-                                .label(format!("{} s", self.still_seconds))
-                                .ghost()
-                                .xsmall()
+                            word("still-seconds", &format!("{} s", self.still_seconds))
                                 .disabled(exporting)
                                 .tooltip("How long the video of an image is. Click to change.")
                                 .on_click(
@@ -2277,277 +2165,245 @@ impl Lab {
                         )
                     })
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
+                    .when_some(exported, |this, path| {
+                        this.child(
+                            word("reveal-export", "reveal")
+                                .tooltip("Show the file in Finder")
+                                .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                        )
+                    })
+                    .child(match readout {
+                        Some(readout) => readout.into_any_element(),
+                        None => div()
+                            .min_w_0()
                             .truncate()
-                            .child(trim),
-                    ),
+                            .when(failed, |this| this.italic())
+                            .child(status)
+                            .into_any_element(),
+                    }),
             )
     }
 
     fn render_shader_side(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let texture = self.render_texture(cx);
-        let has_second = texture.is_some();
-        // Only a video can be timed.
-        let second_moves = self
-            .second(cx)
-            .is_some_and(|name| render::is_video(Path::new(&name)));
-        let has_playhead = self.span().is_some();
-        let (status, status_color) = match &self.error {
-            None => ("Compiled".to_string(), theme.success),
-            Some(CompileError {
-                line: Some(line), ..
-            }) => (format!("Error on line {line}"), theme.danger),
-            Some(_) => ("Error".to_string(), theme.danger),
-        };
-        let new_shader = |id: &'static str| {
-            Button::new(id)
-                .outline()
-                .small()
+        let (name, found) = self.shaders.update(cx, |shaders, cx| {
+            (shaders.render_name(cx), shaders.render_list(cx))
+        });
+        let new_shader = |id: &'static str, label: &'static str| {
+            Word::new(id, label)
+                .tooltip("Make a new file in shaders/ (cmd-n)")
                 .on_click(cx.listener(|this, _, window, cx| this.new_shader(window, cx)))
         };
+        let side = div().size_full().flex().flex_col();
 
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(
-                bar(cx)
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Select::new(&self.shaders)
-                                .small()
-                                .accessibility_label("Shader")
-                                .placeholder("No shaders yet")
-                                .search_placeholder("Search shaders")
-                                .disabled(self.library.shaders.is_empty())
-                                .menu_max_h(px(420.)),
-                        ),
-                    )
-                    .child(
-                        new_shader("new-shader")
-                            .label("New")
-                            .tooltip("Make a new file in shaders/ (⌘N)"),
-                    ),
+        if self.library.shaders.is_empty() {
+            return side.child(
+                bar()
+                    .child(div().flex_1().italic().child("no shaders yet"))
+                    .child(new_shader("first-shader", "write one").selected(true)),
+            );
+        }
+
+        let texture = self.render_texture(cx);
+        let has_controls = texture.is_some() || !self.params.is_empty();
+        side.child(
+            bar()
+                .child(name)
+                .child(new_shader("new-shader", "new"))
+                .children(found),
+        )
+        .child(
+            div().flex_1().min_h_0().child(
+                Editor::new(&self.editor)
+                    .appearance(false)
+                    .bordered(false)
+                    .h_full(),
+            ),
+        )
+        .when_some(self.error.as_ref(), |this, error| {
+            let title = match error.line {
+                Some(line) => format!("error on line {line}"),
+                None => "error".to_string(),
+            };
+            let lines = error.message.lines();
+            this.child(
+                div()
+                    .id("error")
+                    .flex_none()
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .px_5()
+                    .py_4()
+                    .border_t_1()
+                    .border_color(LINE)
+                    .child(div().italic().child(title))
+                    .children(lines.map(|line| div().child(preformatted(line)))),
             )
-            .when(self.shader.is_none(), |this| {
-                this.child(
+        })
+        .when(has_controls, |this| {
+            this.child(
+                div()
+                    .id("params")
+                    .max_h(px(340.))
+                    .overflow_y_scroll()
+                    .flex_none()
+                    .mx_5()
+                    .pt_3()
+                    .pb_4()
+                    .flex()
+                    .flex_col()
+                    .border_t_1()
+                    .border_color(LINE)
+                    .when(!self.params.is_empty(), |this| {
+                        this.child(self.render_presets(cx))
+                    })
+                    .children(texture)
+                    .children(self.render_params(cx)),
+            )
+        })
+    }
+
+    /// A row for each of the shader's parameters, and for each point one goes through.
+    fn render_params(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let second = self.second(cx);
+        let has_second = second.is_some();
+        // Only a video can be timed.
+        let second_moves = second.is_some_and(|name| render::is_video(Path::new(&name)));
+        let has_playhead = self.span().is_some();
+        let mut rows = Vec::new();
+        for (index, (param, control)) in self.params.iter().enumerate() {
+            let (name, is_shown) = match param.name.as_str() {
+                shader::OFFSET => ("starts after", second_moves),
+                shader::SPEED => ("speed", second_moves),
+                shader::FIT => ("scaled to", has_second),
+                name => (name, true),
+            };
+            if !is_shown {
+                continue;
+            }
+            // A click on the word of a kind sets it.
+            let word = |word: &'static str, kind: ParamKind| {
+                let is_on = param.kind == kind;
+                Word::new(SharedString::from(format!("{word}-{index}")), word)
+                    .selected(is_on)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.set_kind(index, kind.clone(), cx) {
+                            this.write_param(index, window, cx);
+                        }
+                    }))
+            };
+            let (control, value) = match control {
+                Control::Slider { start, end, .. } => {
+                    let ParamKind::Number { to, .. } = &param.kind else {
+                        unreachable!("a slider sets a number");
+                    };
+                    let moves = to.is_some();
+                    let faders = div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(Fader::new(start))
+                        .when(moves, |this| this.child(Fader::new(end)))
+                        // The faders of all rows end in one place.
+                        .child(div().w(px(MARKS_WIDTH)).flex_none().flex().when(
+                            !param.fixed,
+                            |this| {
+                                this.child(
+                                    Word::new(("move", index), "»")
+                                        .selected(moves)
+                                        .tooltip("Go from one value to another over the video")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.toggle_moving(index, window, cx);
+                                        })),
+                                )
+                                .when(has_playhead, |this| {
+                                    this.child(
+                                        Word::new(("add-point", index), "+")
+                                            .tooltip("Add a point at the playhead")
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                this.renderer
+                                                    .send(Command::Now(Ask::AddPoint(index)));
+                                            })),
+                                    )
+                                })
+                            },
+                        ));
+                    (faders.into_any_element(), Some(param.kind.short_text()))
+                }
+                Control::Fit => {
+                    let fits = shader::Fit::ALL.into_iter();
+                    (
+                        ink::words(fits.map(|fit| word(fit.text(), ParamKind::Fit(fit)))),
+                        None,
+                    )
+                }
+                Control::Switch => (
+                    ink::words([
+                        word("on", ParamKind::Toggle(true)),
+                        word("off", ParamKind::Toggle(false)),
+                    ]),
+                    None,
+                ),
+                Control::Color(sliders) => (
                     div()
                         .flex_1()
                         .flex()
-                        .flex_col()
                         .items_center()
-                        .justify_center()
-                        .gap_3()
-                        .text_color(theme.muted_foreground)
-                        .child("Your shaders go here, one .wgsl file each in shaders/.")
-                        .child(new_shader("first-shader").label("New shader")),
-                )
-            })
-            .when(self.shader.is_some(), |this| {
-                this.child(
-                        div().flex_1().min_h_0().child(
-                            Editor::new(&self.editor)
-                                .appearance(false)
-                                .bordered(false)
-                                .h_full(),
-                        ),
-                    )
-                    .when_some(self.error.as_ref(), |this, error| {
-                        this.child(
+                        .gap_2()
+                        .child(
                             div()
-                                .id("error")
-                                .max_h(px(200.))
-                                .overflow_y_scroll()
-                                .p_3()
-                                .border_t_1()
-                                .border_color(theme.border)
-                                .font_family(theme.mono_font_family.clone())
-                                .text_xs()
-                                .text_color(theme.danger)
-                                .children(
-                                    error
-                                        .message
-                                        .lines()
-                                        .map(|line| div().child(preformatted(line))),
-                                ),
-                        )
-                    })
-                    .when(
-                        texture.is_some() || !self.params.is_empty(),
-                        |this| {
-                        this.child(
-                            div()
-                                .id("params")
-                                .max_h(px(300.))
-                                .overflow_y_scroll()
+                                .size(px(18.))
                                 .flex_none()
-                                .px_3()
-                                .py_2()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .border_t_1()
-                                .border_color(theme.border)
-                                .text_xs()
-                                .when(!self.params.is_empty(), |this| {
-                                    this.child(self.render_presets(cx))
-                                })
-                                .children(texture)
-                                .children(self.params.iter().enumerate().filter(
-                                    |(_, (param, _))| match param.name.as_str() {
-                                        shader::OFFSET | shader::SPEED => second_moves,
-                                        shader::FIT => has_second,
-                                        _ => true,
-                                    },
-                                ).flat_map(
-                                    |(index, (param, control))| {
-                                        let row = div()
-                                            .h(px(22.))
-                                            .flex_none()
-                                            .flex()
-                                            .items_center()
-                                            .gap_3()
-                                            .child(
-                                                div()
-                                                    .w(px(120.))
-                                                    .flex_none()
-                                                    .truncate()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(match param.name.as_str() {
-                                                        shader::OFFSET => "starts after".into(),
-                                                        shader::SPEED => "speed".into(),
-                                                        shader::FIT => "scaled to".into(),
-                                                        name => SharedString::from(name.to_string()),
-                                                    }),
-                                            )
-                                            .child(match control {
-                                                Control::Slider { start, end, .. } => {
-                                                    let ParamKind::Number { to, .. } = &param.kind else {
-                                                        unreachable!("a slider sets a number");
-                                                    };
-                                                    let slider = |slider| {
-                                                        div().flex_1().child(Slider::new(slider))
-                                                    };
-                                                    div()
-                                                        .flex_1()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_3()
-                                                        .child(slider(start))
-                                                        .when(to.is_some(), |this| {
-                                                            this.child(slider(end))
-                                                        })
-                                                        // The sliders of the rest end where these do.
-                                                        .child(div().w(px(52.)).flex_none().flex().gap_1().when(
-                                                            !param.fixed,
-                                                            |this| {
-                                                                this.child(
-                                                                    Button::new(("move", index))
-                                                                        .label("→")
-                                                                        .ghost()
-                                                                        .xsmall()
-                                                                        .selected(to.is_some())
-                                                                        .tooltip("Go from one value to another over the video")
-                                                                        .on_click(cx.listener(
-                                                                            move |this, _, window, cx| {
-                                                                                this.toggle_moving(index, window, cx);
-                                                                            },
-                                                                        )),
-                                                                )
-                                                                .when(has_playhead, |this| {
-                                                                    this.child(
-                                                                        Button::new(("add-point", index))
-                                                                            .label("+")
-                                                                            .ghost()
-                                                                            .xsmall()
-                                                                            .tooltip("Add a point at the playhead")
-                                                                            .on_click(cx.listener(
-                                                                                move |this, _, _, _| {
-                                                                                    this.renderer.send(Command::Now(
-                                                                                        Ask::AddPoint(index),
-                                                                                    ));
-                                                                                },
-                                                                            )),
-                                                                    )
-                                                                })
-                                                            },
-                                                        ))
-                                                }
-                                                Control::Fit => div().flex_1().flex().gap_1().children(
-                                                    shader::Fit::ALL.into_iter().map(|fit| {
-                                                        let kind = ParamKind::Fit(fit);
-                                                        let shown = param.kind == kind;
-                                                        Button::new(fit.text())
-                                                            .label(fit.text())
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .selected(shown)
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    if this.set_kind(index, kind.clone(), cx) {
-                                                                        this.write_param(index, window, cx);
-                                                                    }
-                                                                },
-                                                            ))
-                                                    }),
-                                                ),
-                                                Control::Color(picker) => div()
-                                                    .flex_1()
-                                                    .child(ColorPicker::new(picker).xsmall()),
-                                                Control::Switch => div().flex_1().flex().child(
-                                                    Switch::new(("toggle", index))
-                                                        .small()
-                                                        .checked(
-                                                            param.kind == ParamKind::Toggle(true),
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, on: &bool, window, cx| {
-                                                                let kind = ParamKind::Toggle(*on);
-                                                                if this.set_kind(index, kind, cx) {
-                                                                    this.write_param(
-                                                                        index, window, cx,
-                                                                    );
-                                                                }
-                                                            },
-                                                        )),
-                                                ),
-                                            })
-                                            .child(
-                                                div()
-                                                    .min_w(px(64.))
-                                                    .flex_none()
-                                                    .flex()
-                                                    .justify_end()
-                                                    .font_family(theme.mono_font_family.clone())
-                                                    // The buttons say it themselves.
-                                                    .when(!matches!(control, Control::Fit), |this| {
-                                                        this.child(param.kind.short_text())
-                                                    }),
-                                            );
-                                        std::iter::once(row.into_any_element())
-                                            .chain(self.render_points(index, cx))
-                                            .collect::<Vec<_>>()
-                                    },
-                                )),
+                                .border_1()
+                                .border_color(LINE)
+                                .map(|this| match param.kind {
+                                    ParamKind::Color([r, g, b]) => {
+                                        this.bg(gpui::rgb(u32::from_be_bytes([0, r, g, b])))
+                                    }
+                                    _ => this,
+                                }),
                         )
-                    })
-                    .child(
+                        .children(["h", "s", "l"].into_iter().zip(sliders).flat_map(
+                            |(letter, slider)| {
+                                let letter = div().ml_1().italic().child(letter);
+                                [
+                                    letter.into_any_element(),
+                                    Fader::new(slider).into_any_element(),
+                                ]
+                            },
+                        ))
+                        .into_any_element(),
+                    Some(param.kind.short_text()),
+                ),
+            };
+            let row = div()
+                .h(px(ROW_HEIGHT))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(NAME_WIDTH))
+                        .flex_none()
+                        .truncate()
+                        .child(name.to_string()),
+                )
+                .child(control)
+                .when_some(value, |this, value| {
+                    this.child(
                         div()
-                            .h(px(36.))
-                            .px_3()
+                            .min_w(px(VALUE_WIDTH))
+                            .flex_none()
                             .flex()
-                            .items_center()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .text_xs()
-                            .text_color(status_color)
-                            .child(status),
+                            .justify_end()
+                            .child(value),
                     )
-            })
+                });
+            rows.push(row.into_any_element());
+            rows.extend(self.render_points(index, cx));
+        }
+        rows
     }
 }
 
@@ -2555,15 +2411,15 @@ impl Render for Lab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Everything that changes what is open ends in a redraw, so this sees it all.
         self.remember_session(cx);
-        let theme = cx.theme();
         div()
             .id("lab")
             .key_context("Lab")
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .text_sm()
+            .bg(BLACK)
+            .text_color(TEXT)
+            .text_size(px(TEXT_SIZE))
+            .line_height(px(LINE_HEIGHT))
             .on_action(
                 cx.listener(|this, _: &NextShader, window, cx| this.step_shader(1, window, cx)),
             )
@@ -2572,12 +2428,8 @@ impl Render for Lab {
                     this.step_shader(-1, window, cx)
                 }),
             )
-            .on_action(
-                cx.listener(|this, _: &NextAsset, window, cx| this.step_asset(1, window, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &PreviousAsset, window, cx| this.step_asset(-1, window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &NextAsset, _, cx| this.step_asset(1, cx)))
+            .on_action(cx.listener(|this, _: &PreviousAsset, _, cx| this.step_asset(-1, cx)))
             .on_action(
                 cx.listener(|this, _: &UploadAsset, window, cx| this.choose_upload(window, cx)),
             )
@@ -2626,48 +2478,73 @@ impl Render for Lab {
     }
 }
 
-/// The bar at the top of either side.
-fn bar(cx: &App) -> gpui::Div {
+/// The bar at the top of either side. The window is moved by the part above the names.
+fn bar() -> gpui::Div {
     div()
+        .relative()
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w_full()
+                .h(px(32.))
+                .on_mouse_down(gpui::MouseButton::Left, |event, window, _| {
+                    match event.click_count {
+                        2 => window.titlebar_double_click(),
+                        _ => window.start_window_move(),
+                    }
+                }),
+        )
         .h(px(BAR_HEIGHT))
         .flex_none()
-        .px_3()
+        .pt(px(32.))
+        .px_5()
         .flex()
         .items_center()
-        .gap_2()
-        .border_b_1()
-        .border_color(cx.theme().border)
+        .gap_4()
 }
 
-fn shader_choices(library: &Library) -> Choices {
+/// A row of words under the preview.
+fn row() -> gpui::Div {
+    div()
+        .flex_none()
+        // The words are as far in as the name of the asset.
+        .px(px(14.))
+        .flex()
+        .items_center()
+        .gap_1()
+}
+
+/// What keeps the words of a row in groups.
+fn gap() -> gpui::Div {
+    div().w(px(14.)).flex_none()
+}
+
+fn shader_choices(library: &Library) -> Vec<Choice> {
     let shaders = library.shaders.iter().map(|path| Choice {
         name: library.shader_name(path).into(),
         path: Some(path.clone()),
     });
-    SearchableVec::new(shaders.collect::<Vec<_>>())
+    shaders.collect()
 }
 
-fn asset_choices(library: &Library) -> Choices {
+fn asset_choices(library: &Library) -> Vec<Choice> {
     let assets = library.assets.iter().map(|path| Choice {
         name: library.asset_name(path).into(),
         path: Some(path.clone()),
     });
     let test_card = Choice {
-        name: "Test card".into(),
+        name: "test card".into(),
         path: None,
     };
-    SearchableVec::new(assets.chain([test_card]).collect::<Vec<_>>())
+    assets.chain([test_card]).collect()
 }
 
-/// A parameter's color as the color picker takes it.
-fn hsla(color: [u8; 3]) -> gpui::Hsla {
-    gpui::Rgba {
-        r: f32::from(color[0]) / 255.0,
-        g: f32::from(color[1]) / 255.0,
-        b: f32::from(color[2]) / 255.0,
-        a: 1.0,
-    }
-    .into()
+/// A color's hue, saturation and lightness.
+fn hsl([r, g, b]: [u8; 3]) -> [f32; 3] {
+    let color = gpui::Hsla::from(gpui::rgb(u32::from_be_bytes([0, r, g, b])));
+    [color.h, color.s, color.l]
 }
 
 /// The item `step` places after `current` in `items`, wrapping around.
@@ -2692,10 +2569,13 @@ fn position(source: &str, offset: usize) -> Position {
     )
 }
 
-/// A line of compiler output with its indentation kept, which layout would otherwise collapse.
+/// A line of compiler output with its indentation kept, which layout would otherwise
+/// collapse.
 fn preformatted(line: &str) -> SharedString {
     if line.is_empty() {
         return "\u{a0}".into();
     }
+    // The typeface has none of the lines that the compiler draws with.
+    let line = line.replace("┌─", "+-").replace('│', "|");
     line.replace(' ', "\u{a0}").into()
 }

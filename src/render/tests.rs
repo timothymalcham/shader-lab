@@ -592,26 +592,35 @@ fn a_timeline_is_drawn_under_a_video() {
             .sum::<u32>()
             / 3
     };
-    // The line is 592 pixels long, from the first frame's time to the last frame's.
+    // The marks go along 592 pixels, from the first frame's time to the last frame's.
     let last = 4.0 - 1.0 / 30.0;
     let along = |time: f64| 24.0 + 592.0 * time / last;
     let middle = 480 + 24;
     assert!(
-        light(along(2.0), middle) > 200,
-        "the mark at the frame on screen"
-    );
-    assert!(light(along(2.0), middle - 12) > 200, "the mark is tall");
-    // Before the part that is kept the line is faint, and within it less so.
-    let (before, within) = (light(along(0.5), middle), light(along(1.5), middle));
-    assert!(
-        before > 10 && before < within && within < 200,
-        "{before} {within}"
+        light(along(2.0), middle - 20) > 200,
+        "the frame on screen is told by the tallest mark"
     );
     assert!(
-        light(along(1.0), middle - 8) > before,
+        light(along(1.0), middle - 16) > 200,
         "the start of the part"
     );
-    assert_eq!(light(along(1.5), middle - 12), 0, "the ground");
+    // How much of a height is marked in a stretch of the row.
+    let marked = |from: f64, to: f64, y: u32| {
+        let row = along(from) as u32..along(to) as u32;
+        row.filter(|&x| light(f64::from(x), y) > 60).count()
+    };
+    assert!(marked(1.2, 1.5, middle) > 0 && marked(0.2, 0.8, middle) > 0);
+    assert!(marked(1.2, 1.5, middle - 4) > 0, "within the part");
+    assert_eq!(marked(0.2, 0.8, middle - 4), 0, "before it are dots");
+    assert!(
+        marked(1.8, 1.95, middle - 20) > 0,
+        "marks rise near the frame"
+    );
+    assert_eq!(marked(3.5, 3.9, middle - 20), 0, "and not far from it");
+    assert!(
+        (480..528).all(|y| light(along(1.35), y) < 200),
+        "the marks are quieter than the frame on screen"
+    );
     assert_eq!(
         light(along(1.5), 479),
         0,

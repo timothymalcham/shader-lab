@@ -2585,7 +2585,6 @@ impl State {
             ("playhead", along(playback.shown)),
             ("start", along(self.trim.0.unwrap_or(0.0))),
             ("end", along(self.trim.1.unwrap_or(last))),
-            ("trimmed", u8::from(self.trim != (None, None)).to_string()),
             ("inset", self.strip.inset.to_string()),
             ("scale", self.strip.scale.max(1.0).to_string()),
             ("ground", ground),

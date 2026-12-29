@@ -20,6 +20,7 @@ naga = { version = "31", features = ["wgsl-in"] }
 notify = "8"
 pollster = "0.4"
 raw-window-handle = "0.6"
+serde_json = "1"
 tree-sitter-wesl = "0.1"
 wgpu = { version = "31", default-features = false, features = ["metal", "naga-ir"] }
 

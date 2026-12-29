@@ -26,13 +26,12 @@ pub const SHOW: &str = "fn shade(uv: vec2f) -> vec4f {
     return select(shaded, original, right < 0.0);
 }";
 
-/// A video's place in time, drawn under it in the preview: a line with a mark at the frame on
-/// screen and the part that is kept. Places along the line are from 0 to 1.
+/// A video's place in time, drawn under it in the preview: a row of marks around the
+/// frame on screen, and the part that is kept. Places along the line are from 0 to 1.
 pub const TIMELINE: &str = "\
 // @param playhead 0 0 1
 // @param start 0 0 1
 // @param end 1 0 1
-// @param trimmed 0 0 1
 // @param inset 12 0 1000
 // @param scale 1 0 16
 // @color ground #000000
@@ -44,29 +43,24 @@ fn shade(uv: vec2f) -> vec4f {
     let length = u.resolution.x - 2.0 * params.inset;
     let along = (p.x - params.inset) / length;
     let off_middle = abs(p.y - u.resolution.y / 2.0) / point;
-    // The marks are light on a dark ground and dark on a light one.
-    let mark = select(vec3f(0.92), vec3f(0.12), luma(params.ground) > 0.5);
-    let faint = mix(params.ground, mark, 0.16);
-    let kept = mix(params.ground, mark, 0.55);
+    let x = (p.x - params.inset) / point;
+    let end = length / point;
+    let ink = vec3f(1.0 - step(0.5, luma(params.ground)));
+    let kept = along >= params.start && along <= params.end;
 
-    var color = params.ground;
-    if p.y < point {
-        color = faint;
+    // A row of quiet marks that rise like water around the frame on screen. Those that are
+    // cut off are dots.
+    var strength = 0.0;
+    if x >= 0.0 && x <= end && fract(x / 5.0) * 5.0 < 1.0 {
+        let away = (x - params.playhead * end) / 26.0;
+        let height = select(1.0, 3.0 + 11.0 * exp(-0.5 * away * away), kept);
+        strength = select(0.0, 0.4, off_middle < height);
     }
-    if along >= 0.0 && along <= 1.0 && off_middle < 1.0 {
-        color = faint;
-        if params.trimmed > 0.5 && along >= params.start && along <= params.end {
-            color = kept;
-        }
-    }
-    let from_ends = min(abs(along - params.start), abs(along - params.end)) * length / point;
-    if from_ends < 1.5 && off_middle < 5.0 {
-        color = kept;
-    }
-    if abs(along - params.playhead) * length / point < 1.0 && off_middle < 8.0 {
-        color = mark;
-    }
-    return vec4f(color, 1.0);
+    let from_ends = min(abs(along - params.start), abs(along - params.end)) * end;
+    let is_end = from_ends < 1.5 && off_middle < 9.0;
+    let is_playhead = abs(along - params.playhead) * end < 1.5 && off_middle < 19.0;
+    strength = select(strength, 0.87, is_end || is_playhead);
+    return vec4f(mix(params.ground, ink, strength), 1.0);
 }
 ";
 

@@ -1,8 +1,10 @@
 //! Shader Lab: try the shaders in `shaders/` on the images and videos in `assets/`.
 
 mod gif;
+mod ink;
 mod lab;
 mod library;
+mod picker;
 mod presets;
 mod render;
 mod session;
@@ -11,11 +13,11 @@ mod sound;
 mod video;
 
 use gpui::{
-    App, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions,
+    App, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, point,
     prelude::*, px, size,
 };
 use gpui_component::{
-    Root, Theme, ThemeMode,
+    Root,
     highlighter::{LanguageConfig, LanguageRegistry},
 };
 use lab::Lab;
@@ -38,7 +40,7 @@ fn main() {
     let app = gpui_platform::application().with_assets(gpui_kit_assets::Assets);
     app.run(move |cx: &mut App| {
         gpui_component::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
+        ink::init(cx);
         LanguageRegistry::singleton().register(
             "wgsl",
             &LanguageConfig::new(
@@ -74,6 +76,9 @@ fn main() {
             KeyBinding::new("cmd-shift-e", lab::ExportVideo, Some("Lab")),
             KeyBinding::new("cmd-shift-g", lab::ExportGif, Some("Lab")),
             KeyBinding::new("cmd-q", lab::Quit, None),
+            KeyBinding::new("up", picker::CursorUp, Some("Picker > Input")),
+            KeyBinding::new("down", picker::CursorDown, Some("Picker > Input")),
+            KeyBinding::new("escape", picker::Cancel, Some("Picker > Input")),
         ]);
         cx.set_menus(vec![
             Menu::new("Shader Lab").items([MenuItem::action("Quit Shader Lab", lab::Quit)]),
@@ -114,6 +119,8 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Shader Lab".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(20.), px(16.))),
                     ..Default::default()
                 }),
                 ..Default::default()
