@@ -829,6 +829,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_the_prelude_gives_is_highlighted() {
+        let query = include_str!("highlights.scm");
+        let list = query.split("^(src|").nth(1).unwrap().split(')').next();
+        let listed = std::iter::once("src").chain(list.unwrap().split('|'));
+        let functions = PRELUDE
+            .lines()
+            .filter_map(|line| line.strip_prefix("fn ")?.split('(').next())
+            // These are its own.
+            .filter(|name| !name.starts_with("sl_"));
+        assert_eq!(listed.collect::<Vec<_>>(), functions.collect::<Vec<_>>());
+    }
+
+    #[test]
     fn template_and_passthrough_compile() {
         assert!(compile(TEMPLATE).is_ok());
         assert!(!compile(PASSTHROUGH).unwrap().animated);

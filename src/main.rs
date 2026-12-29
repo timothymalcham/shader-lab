@@ -47,7 +47,11 @@ fn main() {
                 "wgsl",
                 tree_sitter_wesl::LANGUAGE.into(),
                 vec![],
-                tree_sitter_wesl::HIGHLIGHTS_QUERY,
+                &format!(
+                    "{}\n{}",
+                    include_str!("highlights.scm"),
+                    tree_sitter_wesl::HIGHLIGHTS_QUERY
+                ),
                 "",
                 "",
             ),

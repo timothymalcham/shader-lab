@@ -34,9 +34,24 @@
         "hint.background": "#000000",
         "hint.border": "#333333",
         "syntax": {
-          "comment": { "color": "#dedede", "font_style": "italic" },
-          "comment.doc": { "color": "#dedede", "font_style": "italic" },
-          "type": { "color": "#dedede", "font_style": "italic" }
+          "comment": { "color": "#8c7087", "font_style": "italic" },
+          "comment.doc": { "color": "#8c7087", "font_style": "italic" },
+          "preproc": { "color": "#d9f046", "font_style": "italic" },
+          "keyword": { "color": "#ff5a45" },
+          "type": { "color": "#ff9fc8", "font_style": "italic" },
+          "function": { "color": "#f3dfb4" },
+          "title": { "color": "#4fdcc4" },
+          "variable.special": { "color": "#4fdcc4" },
+          "variable": { "color": "#ddd5cc" },
+          "property": { "color": "#c9a9f5" },
+          "number": { "color": "#ffa92e" },
+          "boolean": { "color": "#ffa92e" },
+          "constant": { "color": "#ffa92e" },
+          "attribute": { "color": "#d9f046" },
+          "operator": { "color": "#b0806a" },
+          "punctuation": { "color": "#8a7468" },
+          "punctuation.bracket": { "color": "#8a7468" },
+          "punctuation.delimiter": { "color": "#8a7468" }
         }
       }
     }

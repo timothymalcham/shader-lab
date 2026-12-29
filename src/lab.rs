@@ -1,7 +1,7 @@
 //! The window: the asset in the preview on the left, the shader's code on the right.
 
 use crate::{
-    ink::{self, BLACK, Fader, LINE, LINE_HEIGHT, TEXT, TEXT_SIZE, Word},
+    ink::{self, BLACK, Fader, LINE, LINE_HEIGHT, QUIET, SMALL_SIZE, TEXT, TEXT_SIZE, Word, small},
     library::{self, Library},
     picker::{Choice, Picked, Picker},
     presets::{self, Preset},
@@ -20,7 +20,7 @@ use gpui::{
 use gpui_component::{
     Sizable as _,
     button::{Button, ButtonVariants as _},
-    input::{Editor, EditorState, Input, InputEvent, InputState, Position, TabSize},
+    input::{Editor, EditorState, GutterStyle, Input, InputEvent, InputState, Position, TabSize},
     menu::{DropdownMenu as _, PopupMenuItem},
     resizable::{h_resizable, resizable_panel},
     slider::{SliderEvent, SliderState},
@@ -1186,7 +1186,7 @@ impl Lab {
             .items_center()
             .gap_3()
             .child(
-                div()
+                small()
                     .w(px(NAME_WIDTH))
                     .flex_none()
                     .italic()
@@ -1253,7 +1253,7 @@ impl Lab {
                 .items_center()
                 .gap_3()
                 .child(
-                    div()
+                    small()
                         .w(px(NAME_WIDTH))
                         .flex_none()
                         .italic()
@@ -1767,7 +1767,7 @@ impl Lab {
                             ),
                     )
                     .child(
-                        div()
+                        small()
                             .w(px(VALUE_WIDTH))
                             .flex_none()
                             .flex()
@@ -1792,28 +1792,25 @@ impl Lab {
         cx.notify();
     }
 
-    /// Moves on to the next size an export can have.
-    fn step_export_size(&mut self, cx: &mut Context<Self>) {
-        const CHOICES: [Option<u32>; 5] = [None, Some(1080), Some(720), Some(480), Some(360)];
-        let next = CHOICES
-            .iter()
-            .position(|size| *size == self.export_size)
-            .map_or(0, |index| (index + 1) % CHOICES.len());
-        self.export_size = CHOICES[next];
+    fn set_export_size(&mut self, size: Option<u32>, cx: &mut Context<Self>) {
+        self.export_size = size;
         cx.notify();
     }
 
-    /// Moves on to the next length a video of an image can have.
-    fn step_still_seconds(&mut self, cx: &mut Context<Self>) {
-        const CHOICES: [u32; 5] = [2, 5, 10, 30, 60];
-        let next = CHOICES
-            .iter()
-            .position(|seconds| *seconds == self.still_seconds)
-            .map_or(0, |index| (index + 1) % CHOICES.len());
-        self.still_seconds = CHOICES[next];
-        self.renderer
-            .send(Command::StillSeconds(self.still_seconds));
+    fn set_still_seconds(&mut self, seconds: u32, cx: &mut Context<Self>) {
+        self.still_seconds = seconds;
+        self.renderer.send(Command::StillSeconds(seconds));
         cx.notify();
+    }
+
+    /// Shows the picture through the shader, as it is, or half and half.
+    fn set_view(&mut self, original: bool, split: bool, cx: &mut Context<Self>) {
+        if self.original != original {
+            self.toggle_original(cx);
+        }
+        if self.split != split {
+            self.toggle_split(cx);
+        }
     }
 
     fn asset_is_video(&self) -> bool {
@@ -1840,41 +1837,29 @@ impl Lab {
             }
             (None, None) => String::new(),
         };
-        // An export's outcome takes the status's place until the next one.
-        let (status, failed) = match &self.export {
+        // What became of an export is told under the words that start one.
+        let (outcome, failed) = match &self.export {
             _ if let Some(note) = &self.note => (note.to_string(), false),
-            Export::Idle => (status, self.asset_error.is_some()),
+            Export::Idle => (String::new(), false),
             Export::Running { video: false, .. } => ("exporting…".to_string(), false),
             Export::Running { progress, .. } => {
                 (format!("exporting {:.0}%", progress * 100.0), false)
             }
             Export::Done(exported) => {
                 let name = exported.path.file_name().unwrap_or_default();
-                let mut status = format!("saved {}", name.to_string_lossy());
+                let mut outcome = format!("saved {}", name.to_string_lossy());
                 if let Some(note) = &exported.note {
-                    status.push_str(&format!(" ({note})"));
+                    outcome.push_str(&format!(" ({note})"));
                 }
-                (status, false)
+                (outcome, false)
             }
             Export::Failed(error) => (format!("export failed: {error}"), true),
         };
         let exporting = matches!(self.export, Export::Running { .. });
         let exporting_video = matches!(self.export, Export::Running { video: true, .. });
         let exported = match &self.export {
-            Export::Done(exported) => Some(exported.path.clone()),
+            Export::Done(exported) if self.note.is_none() => Some(exported.path.clone()),
             _ => None,
-        };
-        let export_size = match self.export_size {
-            Some(size) => format!("{size}p"),
-            None => "full size".to_string(),
-        };
-        let export_size_tip = match self.asset_info {
-            Some(info) => {
-                let (width, height) =
-                    render::export_size((info.width, info.height), self.export_size);
-                format!("Exports are {width} × {height}. Click to change.")
-            }
-            None => "The size of exports. Click to change.".to_string(),
         };
         let seconds = |time: f64| format!("{time:.2}");
         let trim = match self.trim {
@@ -1918,7 +1903,7 @@ impl Lab {
                     )
                     .child(format!("{hex:06x}"))
             };
-            div()
+            small()
                 .flex()
                 .items_center()
                 .gap_3()
@@ -2035,8 +2020,14 @@ impl Lab {
                     .children(timeline),
             )
             .child(
-                row()
-                    .pt_2()
+                div()
+                    .flex_none()
+                    // The words are as far in as the name of the asset.
+                    .px(px(14.))
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .child(
                         word("pause", if self.paused { "play" } else { "pause" })
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
@@ -2056,132 +2047,161 @@ impl Lab {
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_sound(cx))),
                         )
                     })
-                    .child(gap())
-                    .child(
-                        word("original", "original")
-                            .selected(self.original)
-                            .tooltip("The asset without the shader (cmd-b)")
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_original(cx))),
-                    )
-                    .child(
-                        word("split", "split")
-                            .selected(self.split)
-                            .tooltip("Without the shader left of a line. Drag the line.")
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_split(cx))),
-                    )
-                    .child(gap())
-                    .child(word("zoom-to-fit", "fit").selected(self.scale.1).on_click(
-                        cx.listener(|this, _, _, _| this.renderer.send(Command::Scale(None))),
-                    ))
-                    .child(
-                        word("zoom-to-actual-size", "1:1")
-                            .selected(!self.scale.1 && self.scale.0 == 1.0)
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.renderer.send(Command::Scale(Some(1.0)));
-                            })),
-                    )
+                    .child(small().flex_none().px(px(6.)).text_color(QUIET).child(trim))
                     .child(div().flex_1())
-                    .child(div().min_w_0().truncate().child(match self.export {
-                        // It has the line below.
-                        Export::Running { .. } => String::new(),
-                        _ => trim,
-                    })),
-            )
-            .child(
-                row()
-                    .pb_4()
-                    .child(div().flex_none().px(px(6.)).italic().child("export"))
-                    .child(
-                        word("export-frame", "png")
-                            .disabled(exporting)
-                            .tooltip("Save this frame (cmd-e)")
-                            .on_click(cx.listener(|this, _, _, cx| this.export(Kind::Png, cx))),
-                    )
-                    .child(
-                        word("export-video", "mp4")
-                            .disabled(exporting)
-                            .tooltip("Save the video (cmd-shift-e)")
-                            .on_click(cx.listener(|this, _, _, cx| this.export(Kind::Mp4, cx))),
-                    )
-                    .child(
-                        word("export-gif", "gif")
-                            .disabled(exporting)
-                            .tooltip("Save it as a gif (cmd-shift-g)")
-                            .on_click(cx.listener(|this, _, _, cx| this.export(Kind::Gif, cx))),
-                    )
-                    .when(exporting_video, |this| {
-                        this.child(word("cancel-export", "cancel").on_click(cx.listener(
-                            |this, _, _, _| {
-                                this.renderer.cancel_export();
-                            },
-                        )))
-                    })
-                    .child(gap())
-                    .child(
-                        word("export-size", &export_size)
-                            .disabled(exporting)
-                            .tooltip(export_size_tip)
-                            .on_click(cx.listener(|this, _, _, cx| this.step_export_size(cx))),
-                    )
-                    .when(self.asset_is_video(), |this| {
-                        this.child(gap())
-                            .child(
-                                word("trim-start", "in")
-                                    .disabled(exporting)
-                                    .selected(self.trim.0.is_some())
-                                    .tooltip("Start the video at the frame on screen")
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        this.renderer.send(Command::Trim(Trim::Start));
-                                    })),
-                            )
-                            .child(
-                                word("trim-end", "out")
-                                    .disabled(exporting)
-                                    .selected(self.trim.1.is_some())
-                                    .tooltip("End the video with the frame on screen")
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        this.renderer.send(Command::Trim(Trim::End));
-                                    })),
-                            )
-                            .when(trimmed, |this| {
-                                this.child(
-                                    word("trim-clear", "whole")
-                                        .disabled(exporting)
-                                        .tooltip("Keep the whole video")
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            this.renderer.send(Command::Trim(Trim::Clear));
-                                        })),
-                                )
-                            })
-                    })
-                    .when(!self.asset_is_video(), |this| {
-                        this.child(
-                            word("still-seconds", &format!("{} s", self.still_seconds))
-                                .disabled(exporting)
-                                .tooltip("How long the video of an image is. Click to change.")
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.step_still_seconds(cx)),
-                                ),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .when_some(exported, |this, path| {
-                        this.child(
-                            word("reveal-export", "reveal")
-                                .tooltip("Show the file in Finder")
-                                .on_click(move |_, _, cx| cx.reveal_path(&path)),
-                        )
-                    })
                     .child(match readout {
                         Some(readout) => readout.into_any_element(),
-                        None => div()
+                        None => small()
                             .min_w_0()
                             .truncate()
-                            .when(failed, |this| this.italic())
+                            .px(px(6.))
+                            .text_color(QUIET)
                             .child(status)
                             .into_any_element(),
                     }),
             )
+            .child(
+                div()
+                    .flex_none()
+                    .mx_5()
+                    .pt_3()
+                    .pb_4()
+                    .border_t_1()
+                    .border_color(LINE)
+                    .flex()
+                    .gap_4()
+                    .child(self.render_view_settings(exporting, cx))
+                    .child(
+                        self.render_export_settings(exporting, cx).child(
+                            // All of the column, for the name of a file.
+                            div()
+                                .h(px(ROW_HEIGHT))
+                                .text_size(px(SMALL_SIZE))
+                                .ml(px(-6.))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .when(exporting_video, |this| {
+                                    this.child(word("cancel-export", "cancel").on_click(
+                                        cx.listener(|this, _, _, _| {
+                                            this.renderer.cancel_export();
+                                        }),
+                                    ))
+                                })
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .px(px(6.))
+                                        .when(failed, |this| this.italic())
+                                        .child(outcome),
+                                )
+                                .when_some(exported, |this, path| {
+                                    this.child(
+                                        word("reveal-export", "reveal")
+                                            .tooltip("Show the file in Finder")
+                                            .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                                    )
+                                }),
+                        ),
+                    ),
+            )
+    }
+
+    /// What is seen of the asset: through the shader or not, how large, and how much of it.
+    fn render_view_settings(&self, exporting: bool, cx: &Context<Self>) -> gpui::Div {
+        let view = |label: &'static str, original: bool, split: bool| {
+            Word::new(label, label)
+                .selected((self.original, self.split && !self.original) == (original, split))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_view(original, split, cx)))
+        };
+        let trim = |label: &'static str, on: bool, trim: Trim| {
+            Word::new(label, label)
+                .disabled(exporting)
+                .selected(on)
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.renderer.send(Command::Trim(trim));
+                }))
+        };
+        let length = match self.asset_is_video() {
+            true => setting("length").children([
+                trim("whole", self.trim == (None, None), Trim::Clear)
+                    .tooltip("Keep the whole video"),
+                trim("in", self.trim.0.is_some(), Trim::Start)
+                    .tooltip("Start the video at the frame on screen"),
+                trim("out", self.trim.1.is_some(), Trim::End)
+                    .tooltip("End the video with the frame on screen"),
+            ]),
+            false => setting("length").children([2, 5, 10, 30, 60].map(|seconds| {
+                Word::new(("still-seconds", seconds as usize), format!("{seconds}s"))
+                    .disabled(exporting)
+                    .selected(self.still_seconds == seconds)
+                    .tooltip("How long an mp4 or gif of this image is")
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.set_still_seconds(seconds, cx)),
+                    )
+            })),
+        };
+        settings()
+            .child(
+                setting("view").children([
+                    view("shader", false, false).tooltip("The asset through the shader"),
+                    view("split", false, true)
+                        .tooltip("Without the shader left of a line. Drag the line. (cmd-shift-b)"),
+                    view("original", true, false).tooltip("The asset without the shader (cmd-b)"),
+                ]),
+            )
+            .child(
+                setting("zoom")
+                    .child(
+                        Word::new("zoom-to-fit", "fit")
+                            .selected(self.scale.1)
+                            .tooltip("All of it (cmd-0)")
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.renderer.send(Command::Scale(None));
+                            })),
+                    )
+                    .child(
+                        Word::new("zoom-to-actual-size", "1:1")
+                            .selected(!self.scale.1 && self.scale.0 == 1.0)
+                            .tooltip("A pixel of it for each of the screen's (cmd-1)")
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.renderer.send(Command::Scale(Some(1.0)));
+                            })),
+                    ),
+            )
+            .child(length)
+    }
+
+    /// How large an export is, and what kind.
+    fn render_export_settings(&self, exporting: bool, cx: &Context<Self>) -> gpui::Div {
+        let sizes = [None, Some(1080), Some(720), Some(480), Some(360)].map(|size| {
+            let tip = match self.asset_info {
+                Some(info) => {
+                    let (width, height) = render::export_size((info.width, info.height), size);
+                    format!("Exports are {width} × {height}")
+                }
+                None => "The size of exports".to_string(),
+            };
+            let label = size.map_or("full".to_string(), |size| size.to_string());
+            Word::new(("export-size", size.unwrap_or(0) as usize), label)
+                .selected(self.export_size == size)
+                .tooltip(tip)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_export_size(size, cx)))
+        });
+        let export = |label: &'static str, tip: &'static str, kind: Kind| {
+            Word::new(label, label)
+                .disabled(exporting)
+                .tooltip(tip)
+                .on_click(cx.listener(move |this, _, _, cx| this.export(kind, cx)))
+        };
+        settings()
+            .child(setting("size").children(sizes))
+            .child(setting("export").children([
+                export("png", "Save this frame (cmd-e)", Kind::Png),
+                export("mp4", "Save the video (cmd-shift-e)", Kind::Mp4),
+                export("gif", "Save it as a gif (cmd-shift-g)", Kind::Gif),
+            ]))
     }
 
     fn render_shader_side(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2214,6 +2234,7 @@ impl Lab {
         .child(
             div().flex_1().min_h_0().child(
                 Editor::new(&self.editor)
+                    .gutter_style(GutterStyle::default().with_line_number_font_size(px(SMALL_SIZE)))
                     .appearance(false)
                     .bordered(false)
                     .h_full(),
@@ -2236,7 +2257,9 @@ impl Lab {
                     .border_t_1()
                     .border_color(LINE)
                     .child(div().italic().child(title))
-                    .children(lines.map(|line| div().child(preformatted(line)))),
+                    .children(
+                        lines.map(|line| small().line_height(px(20.)).child(preformatted(line))),
+                    ),
             )
         })
         .when(has_controls, |this| {
@@ -2365,7 +2388,7 @@ impl Lab {
                         )
                         .children(["h", "s", "l"].into_iter().zip(sliders).flat_map(
                             |(letter, slider)| {
-                                let letter = div().ml_1().italic().child(letter);
+                                let letter = small().ml_1().italic().child(letter);
                                 [
                                     letter.into_any_element(),
                                     Fader::new(slider).into_any_element(),
@@ -2392,7 +2415,7 @@ impl Lab {
                 .child(control)
                 .when_some(value, |this, value| {
                     this.child(
-                        div()
+                        small()
                             .min_w(px(VALUE_WIDTH))
                             .flex_none()
                             .flex()
@@ -2505,20 +2528,20 @@ fn bar() -> gpui::Div {
         .gap_4()
 }
 
-/// A row of words under the preview.
-fn row() -> gpui::Div {
+/// One of the two columns of settings under the preview.
+fn settings() -> gpui::Div {
+    div().flex_1().min_w_0().flex().flex_col()
+}
+
+/// What a row of words sets, and room for the words. The words of all rows start in one place.
+fn setting(label: &'static str) -> gpui::Div {
     div()
+        .h(px(ROW_HEIGHT))
         .flex_none()
-        // The words are as far in as the name of the asset.
-        .px(px(14.))
         .flex()
         .items_center()
         .gap_1()
-}
-
-/// What keeps the words of a row in groups.
-fn gap() -> gpui::Div {
-    div().w(px(14.)).flex_none()
+        .child(small().w(px(62.)).flex_none().italic().child(label))
 }
 
 fn shader_choices(library: &Library) -> Vec<Choice> {

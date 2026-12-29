@@ -1,7 +1,7 @@
 //! The name of what is open, which turns into a search over everything there is to
 //! open: a name is typed where the name was.
 
-use crate::ink::{self, BLACK, LINE, LINE_HEIGHT, QUIET, TEXT_SIZE};
+use crate::ink::{self, BLACK, LINE, LINE_HEIGHT, QUIET, TEXT, TEXT_SIZE};
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable as _, MouseButton, MouseMoveEvent,
     Role, ScrollHandle, SharedString, Subscription, Window, actions, deferred, div, prelude::*, px,
@@ -161,6 +161,12 @@ impl Picker {
             .items_center()
             .gap_2();
         if self.open {
+            let query = self.query.read(cx).value();
+            // All letters are as wide as each other.
+            let widest = [name, query.clone(), "search".into()]
+                .into_iter()
+                .max_by_key(|text| text.chars().count());
+            let widest = widest.unwrap_or_default();
             return row
                 .key_context("Picker")
                 .on_action(cx.listener(|this, _: &CursorUp, _, cx| this.step(-1, cx)))
@@ -170,9 +176,11 @@ impl Picker {
                     div()
                         .relative()
                         .h(px(LINE_HEIGHT))
-                        .flex_1()
                         .min_w_0()
-                        .when(self.query.read(cx).value().is_empty(), |this| {
+                        // It is as wide as the name was, so that the cross is where the
+                        // triangle was, until more than that is typed.
+                        .child(div().invisible().truncate().child(widest))
+                        .when(query.is_empty(), |this| {
                             this.child(
                                 div()
                                     .absolute()
@@ -183,19 +191,37 @@ impl Picker {
                             )
                         })
                         .child(
-                            Input::new(&self.query)
-                                .appearance(false)
-                                .px_0()
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                // The caret needs some room after the last letter.
+                                .right(px(-4.))
                                 .h(px(LINE_HEIGHT))
-                                .text_size(px(TEXT_SIZE))
-                                .line_height(px(LINE_HEIGHT)),
+                                .flex()
+                                .items_center()
+                                .child(
+                                    Input::new(&self.query)
+                                        .appearance(false)
+                                        .p_0()
+                                        .h(px(LINE_HEIGHT))
+                                        .text_size(px(TEXT_SIZE))
+                                        .line_height(px(LINE_HEIGHT)),
+                                ),
                         ),
                 )
                 .child(
                     div()
                         .id("close")
+                        .role(Role::Button)
+                        .aria_label("Close the list")
+                        .flex_none()
+                        // Easier to hit than it is large, without taking more room.
+                        .p(px(8.))
+                        .m(px(-8.))
                         .cursor_pointer()
-                        .p_1()
+                        .text_color(QUIET)
+                        .hover(|style| style.text_color(TEXT))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
@@ -204,7 +230,7 @@ impl Picker {
                                 this.leave(window, cx);
                             }),
                         )
-                        .child(ink::triangle(true, 7.0)),
+                        .child(ink::cross()),
                 );
         }
         row.role(Role::Button)
@@ -212,7 +238,7 @@ impl Picker {
             .cursor_pointer()
             .on_click(cx.listener(|this, _, window, cx| this.open(window, cx)))
             .child(div().min_w_0().truncate().child(name))
-            .child(ink::triangle(false, 7.0))
+            .child(ink::triangle())
     }
 
     /// What was found, to be laid under the bar as wide as it is. `None` while closed.

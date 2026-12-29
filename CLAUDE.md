@@ -18,5 +18,7 @@ line numbers. If the app is running, it picks up the file as soon as it is writt
   read the crate source under `~/.cargo/registry/src` instead of guessing.
 - The preview must stay idle when nothing changes. Don't add anything that redraws every frame
   on the UI thread.
-- The look: Xanh Mono in one size on black, no colors, nothing slanted on hover. Lines and borders
-  are quieter than text. The shades and the size are in `src/ink.rs`; use those.
+- The look: Xanh Mono in two sizes on black, the small one for labels, readouts and other asides.
+  Nothing is slanted on hover. Only the code has colors, which are in `src/theme.json`. Lines and
+  borders are quieter than text. The shades and the sizes are in `src/ink.rs`; use those. A setting
+  shows all its options in a labelled row.

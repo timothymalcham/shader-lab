@@ -1,9 +1,10 @@
-//! How the app looks: one typeface in one size on black, without a color. Text is the brightest there is.
+//! How the app looks: one typeface in two sizes on black. Only the code has colors, which are in
+//! `theme.json`. Text is the brightest there is.
 //! What is pressed is quieter until it is pointed at, and lines are quieter still.
 
 use gpui::{
-    AnyElement, App, Background, ClickEvent, ElementId, Entity, Hsla, PathBuilder, Role,
-    SharedString, Toggled, Window, canvas, div, point, prelude::*, px, relative,
+    AnyElement, App, Background, Bounds, ClickEvent, Div, ElementId, Entity, Hsla, PathBuilder,
+    Pixels, Role, SharedString, Toggled, Window, canvas, div, point, prelude::*, px, relative,
 };
 use gpui_base::{Slider, SliderIndicator, SliderThumb, SliderTrack};
 use gpui_component::{Theme, ThemeSet, slider::SliderState, tooltip::Tooltip};
@@ -19,11 +20,21 @@ pub const BLACK: Hsla = Hsla {
 pub const TEXT: Hsla = Hsla { l: 0.87, ..BLACK };
 /// Words that can be pressed, and the marks of a slider.
 pub const QUIET: Hsla = Hsla { l: 0.55, ..BLACK };
+/// Words that cannot be pressed now.
+const FAINT: Hsla = Hsla { l: 0.3, ..BLACK };
 /// What parts one thing from another, and the ground under what is selected.
 pub const LINE: Hsla = Hsla { l: 0.2, ..BLACK };
-/// How large all text is, in points, and the line it is on.
+/// How large text is, in points: what is worked with, and what only goes with it, such as labels
+/// and readouts. There are no other sizes.
 pub const TEXT_SIZE: f32 = 15.0;
+pub const SMALL_SIZE: f32 = 12.0;
+/// The line either is on.
 pub const LINE_HEIGHT: f32 = 26.0;
+
+/// Room for small text, which is put on the line that larger text beside it stands on.
+pub fn small() -> Div {
+    div().text_size(px(SMALL_SIZE)).relative().top(px(1.))
+}
 
 /// Diagonal lines, for what is filled but is not to shout.
 pub fn hatch() -> Background {
@@ -97,36 +108,55 @@ pub fn init(cx: &mut App) {
     });
 }
 
-/// A triangle that points down, or up, as tall as it is told. The typeface has none.
-pub fn triangle(up: bool, size: f32) -> impl IntoElement {
+/// How large the sign beside a name is, and how far below the middle of the line it is: at the
+/// middle of the small letters, which is where the name seems to be.
+const SIGN: f32 = 8.0;
+const SIGN_DROP: f32 = 2.0;
+
+/// A triangle that points down, for a name that opens a list. The typeface has none.
+pub fn triangle() -> impl IntoElement {
+    sign(|bounds| {
+        let mut path = PathBuilder::fill();
+        path.move_to(bounds.origin);
+        path.line_to(bounds.top_right());
+        path.line_to(point(bounds.center().x, bounds.bottom()));
+        path.close();
+        path
+    })
+}
+
+/// The cross that closes the list, which is where the triangle was and as large.
+pub fn cross() -> impl IntoElement {
+    sign(|bounds| {
+        let mut path = PathBuilder::stroke(px(1.25));
+        path.move_to(bounds.origin);
+        path.line_to(bounds.bottom_right());
+        path.move_to(bounds.top_right());
+        path.line_to(bounds.bottom_left());
+        path
+    })
+}
+
+fn sign(path: impl Fn(Bounds<Pixels>) -> PathBuilder + 'static) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
-            let (left, right) = (bounds.left(), bounds.right());
-            let (base, tip) = match up {
-                true => (bounds.bottom(), bounds.top()),
-                false => (bounds.top(), bounds.bottom()),
-            };
-            let mut path = PathBuilder::fill();
-            path.move_to(point(left, base));
-            path.line_to(point(right, base));
-            path.line_to(point((left + right) / 2.0, tip));
-            path.close();
             let color = window.text_style().color;
-            if let Ok(path) = path.build() {
+            if let Ok(path) = path(bounds).build() {
                 window.paint_path(path, color);
             }
         },
     )
     .flex_none()
-    .w(px(size * 1.2))
-    .h(px(size))
+    .relative()
+    .top(px(SIGN_DROP))
+    .size(px(SIGN))
 }
 
 type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// A button that is only its word. It brightens under the pointer, has a ground while what
-/// it stands for is on, and is struck through when it cannot be pressed.
+/// it stands for is on, and is faint while it cannot be pressed.
 #[derive(IntoElement)]
 pub struct Word {
     id: ElementId,
@@ -186,16 +216,23 @@ impl RenderOnce for Word {
             .flex_none()
             .px(px(6.))
             .whitespace_nowrap()
-            .text_color(if on { TEXT } else { QUIET })
+            .text_color(match (self.disabled, on) {
+                (true, _) => FAINT,
+                (_, true) => TEXT,
+                _ => QUIET,
+            })
             .when(on, |this| this.bg(LINE))
-            .when(self.disabled, |this| this.line_through())
             .when(!self.disabled, |this| {
                 this.cursor_pointer()
                     .hover(|style| style.text_color(TEXT))
                     .when_some(self.on_click, |this, on_click| this.on_click(on_click))
             })
             .when_some(self.tooltip, |this, tooltip| {
-                this.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                this.tooltip(move |window, cx| {
+                    Tooltip::new(tooltip.clone())
+                        .text_size(px(SMALL_SIZE))
+                        .build(window, cx)
+                })
             })
             .child(self.label)
     }

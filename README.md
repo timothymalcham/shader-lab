@@ -87,8 +87,8 @@ agent, shows up in the app at once.
 - **Presets** keep named sets of a shader's parameter values. Type a name above the sliders
   and press Save, click a preset to apply it, and Delete removes the one that is applied.
   They live in a `.presets` file beside the shader.
-- **Original** shows the asset without the shader.
-- **Split** (⇧⌘B) shows the asset as it is on the left of a line down the picture, and the
+- **View**, under the preview, is through the **shader**, the **original** asset without it
+  (⌘B), or both: **split** (⇧⌘B) shows the asset as it is on the left of a line down the picture, and the
   shaded picture on its right. Drag the line to move it; it stays with the picture when
   you zoom or pan. Exports are not split.
 - **The pixel under the pointer** is told below the preview while the pointer is over the
@@ -99,25 +99,25 @@ agent, shows up in the app at once.
   drag along it to go to a frame, playing or paused. The two shorter marks are the ends of
   the part that is kept; drag one and the preview shows the frame it is on. The preview
   draws the timeline itself, with each frame of the video, so that following a video costs
-  the rest of the window nothing; the time in numbers is in the export row, and only while
+  the rest of the window nothing; the time in numbers is beside **pause**, and only while
   the video is paused or being dragged through.
 - **Going through a video by frame.** Click the preview or its timeline, and the keys are
   its own until you click elsewhere: ← and → stop the video and go one frame back or on,
   and Space pauses or plays. They stay within the part that is kept.
-- **Export**, the row under the preview. **PNG** (⌘E) saves the picture as it is now.
+- **Export**, under the preview. **PNG** (⌘E) saves the picture as it is now.
   **MP4** (⇧⌘E) renders the video through the shader, and **GIF** (⇧⌘G) does the same into
   a GIF that loops, at 20 frames a second or fewer. An image becomes a video too, 30 frames
-  a second with the shaders' clock starting at zero, for the length on the button in the row
-  (click it to change: 2, 5, 10, 30 or 60 seconds). Files go to `exports/`, which git
-  ignores.
+  a second with the shaders' clock starting at zero, for the **length** picked there: 2,
+  5, 10, 30 or 60 seconds. Files go to `exports/`, which git ignores. What became of an
+  export is told below, with **reveal** to show the file in Finder.
   - **A GIF's colors.** A GIF holds 256 colors. They are picked once from the whole of
     it, and every frame is drawn in patterns of them, so that a slow fade stays smooth
     and what stands still does not shimmer. The frames wait in a temporary file until
     the last is drawn: three bytes a pixel for each, gone when the GIF is written.
     A frame holds only what is not as the frame before left it, so a picture that is
     mostly still makes a small file. One that moves all over does not.
-  - **Size.** The button beside them sets the size: the asset's own, or its shorter side
-    brought down to 1080, 720, 480 or 360 pixels. Nothing is made larger than it is. The
+  - **Size.** The row above them sets the size: the asset's own (**full**), or its shorter
+    side brought down to 1080, 720, 480 or 360 pixels. Nothing is made larger than it is. The
     shaders still draw at the asset's size and the picture is made smaller afterwards, so
     the picture is the same at every size.
   - **Trim.** Over a video, drag the ends of the timeline inwards, or press **In** to
@@ -145,9 +145,11 @@ agent, shows up in the app at once.
 
 ## How it looks
 
-Everything is set in [Xanh Mono](https://fonts.google.com/specimen/Xanh+Mono), in one size, on
-black. The font is in `fonts/` with its license, and is built into the app. `src/ink.rs` holds
-the size and the four shades there are: the ground, text, what can be pressed, and lines.
+Everything is set in [Xanh Mono](https://fonts.google.com/specimen/Xanh+Mono), in two sizes, on
+black: what is worked with, and what only goes with it. The font is in `fonts/` with its license, and is built into the app. `src/ink.rs` holds
+the sizes and the shades there are. Only the code has colors, in `src/theme.json`: warm ones, as of film
+developed in the wrong chemicals, and a cold one for what the lab gives a shader, such as
+`src`, `u` and `params`. The comments it reads, such as `// @param`, are lit up too.
 
 ## How it stays cheap
 
@@ -167,6 +169,7 @@ the size and the four shades there are: the ground, text, what can be pressed, a
 | `src/lab.rs` | The window: menus, editor, preview, and what ties them together. |
 | `src/picker.rs` | The name at the top of either side, and the searchable list it opens. |
 | `src/ink.rs`, `src/theme.json` | The look: typeface, shades, words that are pressed, sliders. |
+| `src/highlights.scm` | What the code editor tells apart beyond WGSL itself. |
 | `src/render.rs` | The preview thread: wgpu, asset loading, the draw loop, export. |
 | `src/render/tests.rs` | Draws shaders and writes exports without a window, and checks what is in them. |
 | `src/shader.rs` | Compiles a shader file with naga and reports errors by line. |
