@@ -1,0 +1,47 @@
+src/render.rs
+  s_490e4a64191cd7::t_6d7b37301a34ce 8,204-205,1793-1800,2848,2862,2872,2875,2907
+src/main.rs
+  s_490e4a64191cd7::t_6d7b37301a34ce 13
+  s_490e4a64191cd7::t_67ca9e0e214337 82-89
+src/sequence/edit.rs
+  s_490e4a64191cd7::t_6d7b37301a34ce 1-418
+src/lab.rs
+  s_490e4a64191cd7::t_6071fa9d8b558c 19-22
+  s_490e4a64191cd7::t_90feea75965d21 775-778,2605
+  s_490e4a64191cd7::t_67ca9e0e214337 10,13,18,28,71-73,149-204,275-288,481-489,697,748,964-968,976-989,995-997,2145-2562,2566-2604,2606-2730,2770-2783,2785,2924,3061,3782-3815,3919-3936
+  s_490e4a64191cd7::t_ce2f8fd73d6830 2563-2565
+src/strip.rs
+  s_490e4a64191cd7::t_6d7b37301a34ce 1-83,94-270
+  s_490e4a64191cd7::t_26650ac520c759 84-93
+src/sequence.rs
+  s_490e4a64191cd7::t_6100dd2173d6af 419
+  s_490e4a64191cd7::t_6d7b37301a34ce 31-32,408-413
+  s_490e4a64191cd7::t_dfe87c92f71999 414-415
+src/render/tests.rs
+  s_490e4a64191cd7::t_6d7b37301a34ce 1913,1968,2014,2043,2064,2083,2092,2121,2126,2208,2253,2289
+  s_490e4a64191cd7::t_6100dd2173d6af 2138-2192
+  s_490e4a64191cd7::t_9c3b54c60666b2 2250
+src/render/reel.rs
+  s_490e4a64191cd7::t_9c3b54c60666b2 310
+  s_490e4a64191cd7::t_6d7b37301a34ce 10,20-26,29,88,140,222-223,240-241,250-269,272-277,291-292,325,340-341
+README.md
+  s_490e4a64191cd7::t_6100dd2173d6af 95-100,195-196
+sequences/README.md
+  s_490e4a64191cd7::t_6100dd2173d6af 28-31,38
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "84b8c30466420715106bdcb4619ffbcb94c8b063",
+  "prompts": {},
+  "sessions": {
+    "s_490e4a64191cd7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8800f54f-5cd4-47f7-9b87-5fb7f45a4559",
+        "model": "unknown"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
