@@ -3,14 +3,11 @@
 mod gif;
 mod lab;
 mod library;
-mod looks;
 mod presets;
 mod render;
-mod sequence;
 mod session;
 mod shader;
 mod sound;
-mod strip;
 mod video;
 
 use gpui::{
@@ -38,22 +35,10 @@ fn library_root() -> PathBuf {
 
 fn main() {
     let root = library_root();
-    gpui_platform::application().run(move |cx: &mut App| {
+    let app = gpui_platform::application().with_assets(gpui_kit_assets::Assets);
+    app.run(move |cx: &mut App| {
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
-        // The editor underlines errors only in a language with a grammar. The text of a sequence
-        // borrows one, and colors nothing by it.
-        LanguageRegistry::singleton().register(
-            "sequence",
-            &LanguageConfig::new(
-                "sequence",
-                tree_sitter_wesl::LANGUAGE.into(),
-                vec![],
-                "",
-                "",
-                "",
-            ),
-        );
         LanguageRegistry::singleton().register(
             "wgsl",
             &LanguageConfig::new(
@@ -72,23 +57,13 @@ fn main() {
             KeyBinding::new("cmd-k", lab::PreviousShader, Some("Lab")),
             KeyBinding::new("cmd-shift-j", lab::NextAsset, Some("Lab")),
             KeyBinding::new("cmd-shift-k", lab::PreviousAsset, Some("Lab")),
-            KeyBinding::new("cmd-o", lab::OpenAsset, Some("Lab")),
+            KeyBinding::new("cmd-o", lab::UploadAsset, Some("Lab")),
             KeyBinding::new("cmd-n", lab::NewShader, Some("Lab")),
             KeyBinding::new("cmd-p", lab::TogglePause, Some("Lab")),
             // These go to the preview only once it has been clicked: the editor needs them.
             KeyBinding::new("space", lab::TogglePause, Some("Preview")),
             KeyBinding::new("right", lab::StepForward, Some("Preview")),
             KeyBinding::new("left", lab::StepBack, Some("Preview")),
-            KeyBinding::new("c", lab::CutClip, Some("Preview")),
-            // And these to the strip of clips.
-            KeyBinding::new("space", lab::TogglePause, Some("Strip")),
-            KeyBinding::new("right", lab::StepForward, Some("Strip")),
-            KeyBinding::new("left", lab::StepBack, Some("Strip")),
-            KeyBinding::new("c", lab::CutClip, Some("Strip")),
-            KeyBinding::new("backspace", lab::RemoveClip, Some("Strip")),
-            KeyBinding::new("delete", lab::RemoveClip, Some("Strip")),
-            KeyBinding::new("cmd-z", lab::UndoClip, Some("Strip")),
-            KeyBinding::new("cmd-shift-z", lab::RedoClip, Some("Strip")),
             KeyBinding::new("cmd-r", lab::Restart, Some("Lab")),
             KeyBinding::new("cmd-b", lab::ToggleOriginal, Some("Lab")),
             KeyBinding::new("cmd-shift-b", lab::ToggleSplit, Some("Lab")),
@@ -103,8 +78,7 @@ fn main() {
         cx.set_menus(vec![
             Menu::new("Shader Lab").items([MenuItem::action("Quit Shader Lab", lab::Quit)]),
             Menu::new("Asset").items([
-                MenuItem::action("Open…", lab::OpenAsset),
-                MenuItem::action("New Sequence", lab::NewSequence),
+                MenuItem::action("Upload…", lab::UploadAsset),
                 MenuItem::separator(),
                 MenuItem::action("Next Asset", lab::NextAsset),
                 MenuItem::action("Previous Asset", lab::PreviousAsset),
@@ -124,7 +98,6 @@ fn main() {
                 MenuItem::action("Start Video at This Frame", lab::TrimStart),
                 MenuItem::action("End Video at This Frame", lab::TrimEnd),
                 MenuItem::action("Keep the Whole Video", lab::TrimClear),
-                MenuItem::action("Cut Clip at This Frame", lab::CutClip),
             ]),
             Menu::new("Shader").items([
                 MenuItem::action("New Shader", lab::NewShader),

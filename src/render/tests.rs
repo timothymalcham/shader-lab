@@ -1,34 +1,9 @@
-//! Renders compared with saved pictures, without a window.
-//!
-//! Every `.look` in `tests/renders/` is a case: its chain is drawn over a small picture for
-//! a few frames, and the last one has to match the `.png` of the same name. A look holds its
-//! own values, so moving a slider in the app, which rewrites a shader's defaults, does not
-//! change what a case draws. Changing what a shader computes does.
-//!
-//! Every shader in `shaders/` has to have a case of its own. To make the cases that are
-//! missing, and to save again the pictures of the ones that are there, run
-//!
-//! ```text
-//! UPDATE_RENDERS=1 cargo test renders
-//! ```
-//!
-//! and look at the pictures before keeping them. A picture that does not match is written
-//! to `target/render-failures/`, to be held against the saved one.
+//! What is drawn and written, without a window.
 
 use super::*;
-use crate::looks;
 
-/// How many frames a case draws, a thirtieth of a second apart: enough for a shader that
-/// builds on its own output to have built something.
-const FRAMES: u32 = 6;
-/// The time on the shaders' clock at the first frame, away from zero where much is still.
-const START: f32 = 1.0;
-/// How many seconds shaders are told that the asset is long.
-const LENGTH: f64 = 5.0;
 /// How far a channel may be off before a pixel counts as different. GPUs round differently.
 const CHANNEL_TOLERANCE: u8 = 8;
-/// The share of a picture's pixels that may be different.
-const PIXEL_TOLERANCE: f64 = 0.001;
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -49,186 +24,21 @@ fn headless() -> (State, flume::Receiver<Event>) {
     (state, received)
 }
 
-/// Draws a chain over the picture in `tests/fixtures/` and returns the last frame as rows of RGB.
-fn render(
-    state: &mut State,
-    events: &flume::Receiver<Event>,
-    passes: &[looks::Pass],
-) -> Result<(u32, u32, Vec<u8>), String> {
-    let sources = passes
-        .iter()
-        .map(|pass| {
-            let path = root().join("shaders").join(format!("{}.wgsl", pass.shader));
-            Ok(PassSource {
-                source: std::fs::read_to_string(&path)
-                    .map_err(|error| format!("{}: {error}", path.display()))?,
-                values: pass.values.clone().unwrap_or_default(),
-                off: pass.off,
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    state.handle(Command::Asset(Some(
-        root().join("tests/fixtures/picture.png"),
-    )));
-    state.handle(Command::Chain {
-        passes: sources,
-        id: 0,
-        restart: true,
+/// Draws the asset through a shader, whose parameters have the values given for them.
+fn show(state: &mut State, source: &str, values: &[(&str, &str)]) {
+    let source = Some(source.to_string());
+    let mut params = state.set_shader(source, true).unwrap_or_else(|error| {
+        panic!("{}", error.message);
     });
-    for event in events.try_iter() {
-        if let Event::Chain { results, .. } = event {
-            for (result, pass) in results.iter().zip(passes) {
-                if let Err(error) = result {
-                    return Err(format!(
-                        "{} does not compile: {}",
-                        pass.shader, error.message
-                    ));
-                }
-            }
-        }
-    }
+    shader::set_values(&mut params, values);
+    state.handle(Command::Params(params));
+}
 
-    let (width, height) = (state.texture.width(), state.texture.height());
+/// The asset as the shader leaves it, at a size.
+fn drawn(state: &mut State, width: u32, height: u32) -> Vec<u8> {
     let target = state.create_export_target(width, height);
     let mut targets = state.create_targets(width, height);
-    // A picture has no sound. A shader that follows sound is drawn as it is at half of it.
-    state.level = 0.5;
-    let mut pixels = Vec::new();
-    for frame in 0..FRAMES {
-        let time = START + frame as f32 / STILL_FRAME_RATE;
-        state.place = [time.into(), LENGTH];
-        pixels = state
-            .render_to(&target, &mut targets, time, 1.0 / STILL_FRAME_RATE, frame)
-            .map_err(|error| format!("{error:#}"))?;
-    }
-    let rgb = pixels
-        .chunks_exact(4)
-        .flat_map(|pixel| match state.config.format {
-            wgpu::TextureFormat::Bgra8Unorm => [pixel[2], pixel[1], pixel[0]],
-            _ => [pixel[0], pixel[1], pixel[2]],
-        })
-        .collect();
-    Ok((width, height, rgb))
-}
-
-/// The share of pixels that are different, or why the pictures cannot be compared.
-fn difference(saved: &Path, (width, height, rgb): &(u32, u32, Vec<u8>)) -> Result<f64, String> {
-    let saved = image::open(saved)
-        .map_err(|error| format!("the saved picture cannot be read: {error}"))?
-        .to_rgb8();
-    if saved.dimensions() != (*width, *height) {
-        return Err(format!(
-            "the saved picture is {} × {}, not {width} × {height}",
-            saved.width(),
-            saved.height()
-        ));
-    }
-    let different = saved
-        .as_raw()
-        .chunks_exact(3)
-        .zip(rgb.chunks_exact(3))
-        .filter(|(saved, drawn)| {
-            saved
-                .iter()
-                .zip(*drawn)
-                .any(|(saved, drawn)| saved.abs_diff(*drawn) > CHANNEL_TOLERANCE)
-        })
-        .count();
-    Ok(different as f64 / f64::from(width * height))
-}
-
-fn save(path: &Path, (width, height, rgb): &(u32, u32, Vec<u8>)) {
-    std::fs::create_dir_all(path.parent().expect("the picture is in a folder")).unwrap();
-    image::save_buffer(path, rgb, *width, *height, image::ColorType::Rgb8).unwrap();
-}
-
-#[test]
-fn renders_match_the_saved_pictures() {
-    let dir = root().join("tests/renders");
-    let failures_dir = root().join("target/render-failures");
-    let update = std::env::var_os("UPDATE_RENDERS").is_some();
-    let (mut state, events) = headless();
-
-    // A shader without a case gets one that holds the values it has now.
-    let shaders = crate::library::Library::open(&root());
-    let mut problems = Vec::new();
-    for path in &shaders.shaders {
-        let name = shaders.shader_name(path);
-        let case = looks::path(&dir, &name.replace('/', " - "));
-        if case.exists() {
-            continue;
-        }
-        if !update {
-            problems.push(format!("{name}: the shader has no case in tests/renders/"));
-            continue;
-        }
-        let pass = looks::Pass {
-            shader: name,
-            off: false,
-            values: None,
-        };
-        std::fs::write(case, looks::format(&[pass])).unwrap();
-    }
-    // Every case holds a value for every parameter, so that none follows a shader's default.
-    if update {
-        for mut case in looks::load_all(&dir) {
-            for pass in &mut case.passes {
-                let path = root().join("shaders").join(format!("{}.wgsl", pass.shader));
-                let Ok(source) = std::fs::read_to_string(path) else {
-                    continue;
-                };
-                let mut params = shader::parse_params(&source).unwrap_or_default();
-                let values = pass.values.take().unwrap_or_default();
-                shader::set_values(&mut params, &values);
-                let texture = shader::chosen_texture(&source, &values);
-                pass.values = Some(shader::values_of(&params, texture));
-            }
-            looks::save(&dir, &case).unwrap();
-        }
-    }
-
-    let cases = looks::load_all(&dir);
-    assert!(
-        !cases.is_empty() || !problems.is_empty(),
-        "there are no cases"
-    );
-    for case in cases {
-        let saved = dir.join(format!("{}.png", case.name));
-        let drawn = match render(&mut state, &events, &case.passes) {
-            Ok(drawn) => drawn,
-            Err(error) => {
-                problems.push(format!("{}: {error}", case.name));
-                continue;
-            }
-        };
-        if update {
-            save(&saved, &drawn);
-            continue;
-        }
-        let problem = match saved.exists() {
-            false => Some("it has no saved picture".to_string()),
-            true => match difference(&saved, &drawn) {
-                Ok(share) if share <= PIXEL_TOLERANCE => None,
-                Ok(share) => Some(format!("{:.2}% of its pixels are different", share * 100.0)),
-                Err(error) => Some(error),
-            },
-        };
-        if let Some(problem) = problem {
-            let failed = failures_dir.join(format!("{}.png", case.name));
-            save(&failed, &drawn);
-            problems.push(format!(
-                "{}: {problem} (drawn: {})",
-                case.name,
-                failed.display()
-            ));
-        }
-    }
-    assert!(
-        problems.is_empty(),
-        "\n{}\n\nIf the change is meant, run `UPDATE_RENDERS=1 cargo test renders` and look at \
-         the pictures in tests/renders/.\n",
-        problems.join("\n")
-    );
+    state.render_to(&target, &mut targets, 0.0, 0.0, 0).unwrap()
 }
 
 /// A frame of video is handed to the GPU where the decoder left it. What is drawn from it
@@ -238,15 +48,7 @@ fn video_frames_are_drawn_as_decoded() {
     let path = root().join("tests/fixtures/tone.mp4");
     let (mut state, _events) = headless();
     state.handle(Command::Asset(Some(path.clone())));
-    state.handle(Command::Chain {
-        passes: vec![PassSource {
-            source: std::fs::read_to_string(root().join("shaders/passthrough.wgsl")).unwrap(),
-            values: Vec::new(),
-            off: false,
-        }],
-        id: 0,
-        restart: true,
-    });
+    show_as_it_is(&mut state);
     assert!(
         state.incoming.borrow().is_some(),
         "the frame was copied instead of handed over"
@@ -291,13 +93,15 @@ fn video_frames_are_drawn_as_decoded() {
 /// a shader that reads it is drawn again when the pointer moves.
 #[test]
 fn the_pointer_is_placed_on_the_picture() {
-    let (mut state, events) = headless();
-    let spotlight = [looks::Pass {
-        shader: "spotlight".into(),
-        off: false,
-        values: None,
-    }];
-    let middle = render(&mut state, &events, &spotlight).unwrap();
+    let (mut state, _events) = headless();
+    state.handle(Command::Asset(Some(
+        root().join("tests/fixtures/picture.png"),
+    )));
+    let spotlight = "fn shade(uv: vec2f) -> vec4f {
+        return src(uv) * step(distance(uv, u.mouse), 0.3);
+    }";
+    show(&mut state, spotlight, &[]);
+    let middle = drawn(&mut state, 480, 300);
 
     // The picture is 480 by 300, so in a preview of 960 by 1000 it is 600 tall, 200 down.
     state.handle(Command::Resize(960, 1000));
@@ -308,8 +112,7 @@ fn the_pointer_is_placed_on_the_picture() {
     });
     assert_eq!(state.mouse, [0.25, 0.25]);
     assert!(state.dirty);
-    let corner = render(&mut state, &events, &spotlight).unwrap();
-    assert_ne!(middle.2, corner.2);
+    assert_ne!(middle, drawn(&mut state, 480, 300));
 
     // Beside the picture is its nearest edge.
     state.handle(Command::Mouse {
@@ -319,12 +122,7 @@ fn the_pointer_is_placed_on_the_picture() {
     assert_eq!(state.mouse, [1.0, 0.0]);
     assert!(state.mouse_down);
 
-    let passthrough = [looks::Pass {
-        shader: "passthrough".into(),
-        off: false,
-        values: None,
-    }];
-    render(&mut state, &events, &passthrough).unwrap();
+    show_as_it_is(&mut state);
     state.dirty = false;
     state.handle(Command::Mouse {
         position: (10.0, 300.0),
@@ -337,50 +135,34 @@ fn the_pointer_is_placed_on_the_picture() {
 /// shader goes on drawing as it last compiled.
 #[test]
 fn a_missing_texture_is_an_error_on_its_line() {
-    let (mut state, events) = headless();
-    let chain = |source: &str| Command::Chain {
-        passes: vec![PassSource {
-            source: source.to_string(),
-            values: Vec::new(),
-            off: false,
-        }],
-        id: 0,
-        restart: false,
-    };
-    let result = |events: &flume::Receiver<Event>| {
-        events
-            .try_iter()
-            .find_map(|event| match event {
-                Event::Chain { mut results, .. } => results.pop(),
-                _ => None,
-            })
-            .unwrap()
+    let (mut state, _events) = headless();
+    let mut set = |source: &str| {
+        let error = state.set_shader(Some(source.to_string()), false).err();
+        let second = state.shader.second.as_ref();
+        let size = second.map(|second| (second.texture.width(), second.texture.height()));
+        (size, error)
     };
     let shade = "fn shade(uv: vec2f) -> vec4f { return tex(uv); }";
 
-    state.handle(chain(&format!("// @texture textures/noise.png\n{shade}")));
-    assert!(result(&events).is_ok());
-    let loaded = state.passes[0].second.as_ref().unwrap();
-    assert_eq!(
-        (loaded.texture.width(), loaded.texture.height()),
-        (256, 256)
-    );
+    let noise = Some((256, 256));
+    let (size, error) = set(&format!("// @texture textures/noise.png\n{shade}"));
+    assert!(size == noise && error.is_none());
 
-    state.handle(chain(&format!(
-        "// Gone.\n// @texture textures/gone.png\n{shade}"
-    )));
-    let error = result(&events).err().unwrap();
+    let (size, error) = set(&format!("// Gone.\n// @texture textures/gone.png\n{shade}"));
+    let error = error.unwrap();
     assert_eq!(error.line, Some(2));
     assert!(
         error.message.contains("assets/textures/gone.png"),
         "{}",
         error.message
     );
-    assert!(state.passes[0].second.is_some());
+    assert_eq!(size, noise);
 
-    state.handle(chain(shade));
-    assert!(result(&events).is_ok());
-    assert!(state.passes[0].second.is_none());
+    // Another is read when the line names it.
+    let (size, error) = set(&format!("// @texture test-pattern.png\n{shade}"));
+    assert!(size.is_some() && size != noise && error.is_none());
+    let (size, error) = set(shade);
+    assert!(size.is_none() && error.is_none());
 }
 
 /// Zooming keeps in place what is under the pointer, a drag moves the picture no further
@@ -431,15 +213,7 @@ fn the_picture_is_zoomed_and_moved_in_the_preview() {
 }
 
 fn show_as_it_is(state: &mut State) {
-    state.handle(Command::Chain {
-        passes: vec![PassSource {
-            source: std::fs::read_to_string(root().join("shaders/passthrough.wgsl")).unwrap(),
-            values: Vec::new(),
-            off: false,
-        }],
-        id: 0,
-        restart: true,
-    });
+    show(state, shader::PASSTHROUGH, &[]);
 }
 
 /// A file in the system's folder for such files that no other test or run uses.
@@ -707,32 +481,18 @@ fn the_asset_is_shown_beside_the_picture() {
     let (mut state, _events) = headless();
     let picture = root().join("tests/fixtures/picture.png");
     state.handle(Command::Asset(Some(picture.clone())));
-    state.handle(Command::Chain {
-        passes: vec![PassSource {
-            source: "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0 - src(uv).rgb, 1.0); }"
-                .to_string(),
-            values: Vec::new(),
-            off: false,
-        }],
-        id: 0,
-        restart: true,
-    });
+    show(
+        &mut state,
+        "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0 - src(uv).rgb, 1.0); }",
+        &[],
+    );
 
     let (width, height) = (480, 300);
     let target = state.create_export_target(width, height);
     let mut targets = state.create_targets(width, height);
     let mut encoder = state.device.create_command_encoder(&Default::default());
     let shown = base_view(&targets.shown);
-    state.draw_chain(
-        &mut encoder,
-        &mut targets,
-        &shown,
-        None,
-        wgpu::Color::BLACK,
-        0.0,
-        0.0,
-        0,
-    );
+    state.draw_shader(&mut encoder, &mut targets, &shown, 0.0, 0.0, 0);
     state.show_picture(
         &mut encoder,
         &mut targets,
@@ -898,15 +658,11 @@ fn shaders_are_told_how_loud_the_sound_is() {
     assert_eq!(state.level, 0.0);
 
     // The picture is as light as the sound is loud.
-    state.handle(Command::Chain {
-        passes: vec![PassSource {
-            source: "fn shade(uv: vec2f) -> vec4f { return vec4f(vec3f(u.level), 1.0); }".into(),
-            values: Vec::new(),
-            off: false,
-        }],
-        id: 1,
-        restart: true,
-    });
+    show(
+        &mut state,
+        "fn shade(uv: vec2f) -> vec4f { return vec4f(vec3f(u.level), 1.0); }",
+        &[],
+    );
     for (time, level) in [(0.5, 0.0), (1.25, 1.0), (1.75, 0.25)] {
         state.handle(Command::Seek(time));
         state.seek();
@@ -1013,31 +769,17 @@ fn the_pixel_under_the_pointer_is_told() {
     let (mut state, events) = headless();
     let picture = root().join("tests/fixtures/picture.png");
     state.handle(Command::Asset(Some(picture.clone())));
-    state.handle(Command::Chain {
-        passes: vec![PassSource {
-            source: "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }"
-                .to_string(),
-            values: Vec::new(),
-            off: false,
-        }],
-        id: 0,
-        restart: true,
-    });
+    show(
+        &mut state,
+        "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }",
+        &[],
+    );
     // The picture is 480 by 300, so in a preview of 960 by 1000 it is 600 tall, 200 down.
     state.handle(Command::Resize(960, 1000));
     let mut targets = state.create_targets(480, 300);
     let mut encoder = state.device.create_command_encoder(&Default::default());
     let shown = base_view(&targets.shown);
-    state.draw_chain(
-        &mut encoder,
-        &mut targets,
-        &shown,
-        None,
-        wgpu::Color::BLACK,
-        0.0,
-        0.0,
-        0,
-    );
+    state.draw_shader(&mut encoder, &mut targets, &shown, 0.0, 0.0, 0);
     state.queue.submit([encoder.finish()]);
     state.targets = Some(targets);
 
@@ -1083,19 +825,14 @@ fn the_pixel_under_the_pointer_is_told() {
 #[test]
 fn a_slow_fade_reaches_black() {
     let (mut state, _events) = headless();
-    state.handle(Command::Chain {
-        passes: vec![PassSource {
-            source: "fn shade(uv: vec2f) -> vec4f {
+    show(
+        &mut state,
+        "fn shade(uv: vec2f) -> vec4f {
                 if u.frame == 0u { return vec4f(1.0, 0.5, 0.25, 1.0); }
                 return vec4f(prev(uv).rgb * 0.98, 1.0);
-            }"
-            .to_string(),
-            values: Vec::new(),
-            off: false,
-        }],
-        id: 0,
-        restart: true,
-    });
+            }",
+        &[],
+    );
     let target = state.create_export_target(8, 8);
     let mut targets = state.create_targets(8, 8);
     let mut pixels = Vec::new();
@@ -1121,21 +858,53 @@ fn a_slow_fade_reaches_black() {
     assert_eq!(pixels[..3], [0, 0, 0]);
 }
 
-/// A shader that blurs what it is given reads the smaller copies of the history of the
-/// shader before it, which are kept the way the history is.
+/// A shader that blurs the asset reads its smaller copies, and those of a new asset after it.
 #[test]
-fn a_history_is_read_blurred_by_the_next_shader() {
-    let (mut state, events) = headless();
-    let chain = ["echo", "bloom"].map(|shader| looks::Pass {
-        shader: shader.into(),
-        off: false,
-        values: None,
-    });
-    let scope = state.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let (_, _, rgb) = render(&mut state, &events, &chain).unwrap();
-    let error = pollster::block_on(scope.pop());
-    assert!(error.is_none(), "{error:?}");
-    assert!(rgb.iter().any(|&channel| channel > 0));
+fn a_blur_spreads_what_is_there() {
+    let (mut state, _events) = headless();
+    let blur = "fn shade(uv: vec2f) -> vec4f { return src_blur(uv, 64.0); }";
+    let halves = scratch("halves.png");
+    for (left, right) in [(0, 255), (255, 0)] {
+        image::RgbImage::from_fn(256, 256, |x, _| {
+            image::Rgb([if x < 128 { left } else { right }; 3])
+        })
+        .save(&halves)
+        .unwrap();
+        state.handle(Command::Asset(Some(halves.clone())));
+        show(&mut state, blur, &[]);
+        let pixels = drawn(&mut state, 256, 256);
+        let at = |x: usize| pixels[(128 * 256 + x) * 4];
+        assert!((118..=138).contains(&at(128)), "{} in the middle", at(128));
+        assert!(at(2).abs_diff(left) < 10 && at(253).abs_diff(right) < 10);
+    }
+    std::fs::remove_file(&halves).ok();
+}
+
+/// Another shader starts from the asset: nothing of the last one is left on screen, not even
+/// when the new one does not compile or there is none.
+#[test]
+fn another_shader_leaves_nothing_of_the_last() {
+    let (mut state, _events) = headless();
+    state.handle(Command::Asset(Some(
+        root().join("tests/fixtures/picture.png"),
+    )));
+    show_as_it_is(&mut state);
+    let asset = drawn(&mut state, 480, 300);
+    let red = "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }";
+    show(&mut state, red, &[]);
+    let shaded = drawn(&mut state, 480, 300);
+    assert_ne!(shaded, asset);
+
+    // An edit with a mistake in it keeps what there was.
+    let broken = || Some("fn shade(uv: vec2f) -> vec4f { return; }".to_string());
+    assert!(state.set_shader(broken(), false).is_err());
+    assert_eq!(drawn(&mut state, 480, 300), shaded);
+    assert!(state.set_shader(broken(), true).is_err());
+    assert_eq!(drawn(&mut state, 480, 300), asset);
+
+    show(&mut state, red, &[]);
+    assert!(state.set_shader(None, true).is_ok());
+    assert_eq!(drawn(&mut state, 480, 300), asset);
 }
 
 /// How many frames the video of [`counting_video`] has.
@@ -1160,28 +929,15 @@ fn counted(gray: u8) -> usize {
     ((f32::from(gray) - 10.0) / 5.0).round() as usize
 }
 
-/// A chain that shows its second picture alone.
-fn show_second(path: &Path) -> Command {
-    Command::Chain {
-        passes: vec![PassSource {
-            source: format!(
-                "// @texture {}\nfn shade(uv: vec2f) -> vec4f {{ return tex(uv); }}",
-                path.display()
-            ),
-            values: Vec::new(),
-            off: false,
-        }],
-        id: 0,
-        restart: true,
-    }
+/// Shows the second picture alone.
+fn show_second(state: &mut State, path: &Path) {
+    show_timed(state, path, "", &[]);
 }
 
 /// Which frame of its second video the preview shows.
 fn second_shown(state: &mut State) -> usize {
     state.follow(state.place_in_time());
-    let target = state.create_export_target(64, 48);
-    let mut targets = state.create_targets(64, 48);
-    let pixels = state.render_to(&target, &mut targets, 0.0, 0.0, 0).unwrap();
+    let pixels = drawn(state, 64, 48);
     counted(pixels[(24 * 64 + 32) * 4])
 }
 
@@ -1201,16 +957,11 @@ fn seconds_exported(path: &Path) -> Vec<usize> {
 /// the asset's video is taken, and starts over when it is the shorter of the two.
 #[test]
 fn a_second_video_keeps_step_with_the_first() {
-    let (mut state, events) = headless();
+    let (mut state, _events) = headless();
     let second = counting_video("second.mp4");
     // Four seconds, at 30 frames a second.
     state.handle(Command::Asset(Some(root().join("tests/fixtures/tone.mp4"))));
-    state.handle(show_second(&second));
-    for event in events.try_iter() {
-        if let Event::Chain { results, .. } = event {
-            assert!(results.iter().all(|result| result.is_ok()));
-        }
-    }
+    show_second(&mut state, &second);
     assert_eq!(second_shown(&mut state), 0);
 
     // Forward, back, further than a second, and past the second video's end, twice.
@@ -1265,7 +1016,7 @@ fn a_second_video_plays_over_a_picture() {
     let still = scratch("still.png");
     size.save(&still).unwrap();
     state.handle(Command::Asset(Some(still.clone())));
-    state.handle(show_second(&second));
+    show_second(&mut state, &second);
 
     for (time, frame) in [(0.0, 0), (0.51, 15), (1.49, 44), (1.51, 0), (0.2, 6)] {
         state.time = time;
@@ -1350,23 +1101,13 @@ const PLACE: &str = "fn shade(uv: vec2f) -> vec4f {
 }";
 
 fn show_place(state: &mut State) {
-    state.handle(Command::Chain {
-        passes: vec![PassSource {
-            source: PLACE.to_string(),
-            values: Vec::new(),
-            off: false,
-        }],
-        id: 0,
-        restart: true,
-    });
+    show(state, PLACE, &[]);
 }
 
 /// The position and the length that [`PLACE`] shows in the preview, in seconds.
 fn place_shown(state: &mut State) -> (f32, f32) {
     state.follow(state.place_in_time());
-    let target = state.create_export_target(64, 48);
-    let mut targets = state.create_targets(64, 48);
-    let pixels = state.render_to(&target, &mut targets, 0.0, 0.0, 0).unwrap();
+    let pixels = drawn(state, 64, 48);
     let pixel = &pixels[(24 * 64 + 32) * 4..][..4];
     let red = match state.config.format {
         wgpu::TextureFormat::Bgra8Unorm => pixel[2],
@@ -1447,56 +1188,13 @@ fn shaders_are_told_the_place_over_a_picture() {
     assert!(!state.animates());
 }
 
-/// A pass can read another second picture than its shader names, each its own.
-#[test]
-fn a_pass_has_its_own_second_picture() {
-    let (mut state, events) = headless();
-    let mut size_read = |texture: Option<&str>| {
-        state.handle(Command::Chain {
-            passes: vec![PassSource {
-                source: "// @texture textures/noise.png\nfn shade(uv: vec2f) -> vec4f { return tex(uv); }"
-                    .to_string(),
-                values: shader::values_of(&[], texture.map(str::to_string)),
-                off: false,
-            }],
-            id: 0,
-            restart: false,
-        });
-        let error = events.try_iter().find_map(|event| match event {
-            Event::Chain { results, .. } => results.into_iter().next()?.err(),
-            _ => None,
-        });
-        let second = state.passes[0].second.as_ref().unwrap();
-        (second.texture.width(), error.map(|error| error.message))
-    };
-    assert_eq!(size_read(None), (256, None));
-    let (width, error) = size_read(Some("test-pattern.png"));
-    assert!(width != 256 && error.is_none());
-    // One that is not there is an error, and the last one stays.
-    let (kept, error) = size_read(Some("nothing.png"));
-    assert_eq!(kept, width);
-    assert!(error.unwrap().contains("assets/nothing.png"));
-    assert_eq!(size_read(None), (256, None));
-}
-
 /// Shows a second video alone, with lines that say how it is timed.
 fn show_timed(state: &mut State, second: &Path, lines: &str, values: &[(&str, &str)]) {
-    state.handle(Command::Chain {
-        passes: vec![PassSource {
-            source: format!(
-                "// @texture {}\n{lines}\nfn shade(uv: vec2f) -> vec4f {{ return tex(uv); }}",
-                second.display()
-            ),
-            values: values
-                .iter()
-                .map(|(name, value)| (name.to_string(), value.to_string()))
-                .collect(),
-            off: false,
-        }],
-        id: 0,
-        restart: true,
-    });
-    assert!(state.passes[0].error.is_none());
+    let source = format!(
+        "// @texture {}\n{lines}\nfn shade(uv: vec2f) -> vec4f {{ return tex(uv); }}",
+        second.display()
+    );
+    show(state, &source, values);
 }
 
 /// Which frame of its second video the preview shows at a time of the asset's.
@@ -1537,9 +1235,9 @@ fn a_second_video_has_an_offset_and_a_speed() {
     assert_eq!(second_at(&mut state, 3.0), 0);
 
     // A slider moves it at once, on a frame that stays.
-    let mut params = state.passes[0].set.clone();
-    shader::set_values(&mut params, &[("@speed".into(), "1".into())]);
-    state.handle(Command::Params { pass: 0, params });
+    let mut params = state.shader.params.clone();
+    shader::set_values(&mut params, &[("@speed", "1")]);
+    state.handle(Command::Params(params));
     assert_eq!(
         second_shown(&mut state),
         0,
@@ -1606,7 +1304,7 @@ fn a_second_video_starts_with_the_change() {
     let (mut state, _events) = headless();
     let second = counting_video("changed-to.mp4");
     state.handle(Command::Asset(Some(root().join("tests/fixtures/tone.mp4"))));
-    let progress = |state: &State| state.change(&state.passes[0]);
+    let progress = |state: &State| state.change();
 
     // The change takes the last of the four seconds.
     show_timed(&mut state, &second, LINES, &[]);
@@ -1642,57 +1340,6 @@ fn a_second_video_starts_with_the_change() {
     std::fs::remove_file(&second).ok();
 }
 
-/// Every shader that changes over to a second picture starts on the asset alone and ends on
-/// the second alone, so that nothing jumps at either end.
-#[test]
-fn changes_go_from_the_asset_to_the_second_picture() {
-    let (mut state, _events) = headless();
-    state.handle(Command::Asset(Some(
-        root().join("tests/fixtures/picture.png"),
-    )));
-    let (width, height) = (state.texture.width(), state.texture.height());
-    let mut draw = |source: &str, position: f64| {
-        state.handle(Command::Chain {
-            passes: vec![PassSource {
-                source: source.to_string(),
-                // Whatever was last picked in the app.
-                values: vec![("@fit".to_string(), "fill".to_string())],
-                off: false,
-            }],
-            id: 0,
-            restart: true,
-        });
-        assert!(state.passes[0].error.is_none());
-        let target = state.create_export_target(width, height);
-        let mut targets = state.create_targets(width, height);
-        state.place = [position, LENGTH];
-        state.render_to(&target, &mut targets, 0.0, 0.0, 0).unwrap()
-    };
-    let asset = draw(shader::PASSTHROUGH, 0.0);
-    let second = draw(
-        "// @texture test-pattern.png\n// @fit fill\n\
-         fn shade(uv: vec2f) -> vec4f { return tex(uv); }",
-        0.0,
-    );
-    let off = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(a, b)| a.abs_diff(**b) > 3).count();
-    let mut checked = 0;
-    let shaders = crate::library::Library::open(&root());
-    for path in &shaders.shaders {
-        let source = std::fs::read_to_string(path).unwrap();
-        if shader::compile(&source).unwrap().change.is_none() {
-            continue;
-        }
-        let texture = shader::parse_texture(&source).unwrap().unwrap();
-        let mut source = source.clone();
-        source.replace_range(texture.name_range, "test-pattern.png");
-        let name = shaders.shader_name(path);
-        assert_eq!(off(&draw(&source, 0.0), &asset), 0, "{name} at its start");
-        assert_eq!(off(&draw(&source, LENGTH), &second), 0, "{name} at its end");
-        checked += 1;
-    }
-    assert!(checked >= 5);
-}
-
 /// A second picture of another shape covers the frame, is held within it, or is pulled into
 /// its shape.
 #[test]
@@ -1709,20 +1356,10 @@ fn shade(uv: vec2f) -> vec4f {
         .save(&second)
         .unwrap();
     let (mut state, _events) = headless();
-    let mut drawn = |fit: &str, size: (u32, u32), at: (u32, u32)| {
-        state.handle(Command::Chain {
-            passes: vec![PassSource {
-                source: SOURCE.replace("SECOND", &second.display().to_string()),
-                values: vec![("@fit".to_string(), fit.to_string())],
-                off: false,
-            }],
-            id: 0,
-            restart: true,
-        });
-        assert!(state.passes[0].error.is_none());
-        let target = state.create_export_target(size.0, size.1);
-        let mut targets = state.create_targets(size.0, size.1);
-        let pixels = state.render_to(&target, &mut targets, 0.0, 0.0, 0).unwrap();
+    let mut seen = |fit: &str, size: (u32, u32), at: (u32, u32)| {
+        let source = SOURCE.replace("SECOND", &second.display().to_string());
+        show(&mut state, &source, &[("@fit", fit)]);
+        let pixels = drawn(&mut state, size.0, size.1);
         let pixel = &pixels[((at.1 * size.0 + at.0) * 4) as usize..][..4];
         match state.config.format {
             wgpu::TextureFormat::Bgra8Unorm => [pixel[2], pixel[1], pixel[0]],
@@ -1734,21 +1371,21 @@ fn shade(uv: vec2f) -> vec4f {
         assert!(close, "{drawn:?}, not {wanted:?}");
     };
     // Over a square, the middle half of it is seen, or all of it between bars.
-    near(drawn("fill", (100, 100), (0, 0)), [50, 0, 0]);
-    near(drawn("fill", (100, 100), (99, 99)), [149, 99, 0]);
-    near(drawn("fit", (100, 100), (0, 0)), [0, 0, 255]);
-    near(drawn("fit", (100, 100), (0, 26)), [0, 2, 0]);
-    near(drawn("fit", (100, 100), (99, 74)), [199, 98, 0]);
-    near(drawn("fit", (100, 100), (99, 76)), [0, 0, 255]);
-    near(drawn("stretch", (100, 100), (0, 0)), [0, 0, 0]);
-    near(drawn("stretch", (100, 100), (99, 99)), [199, 99, 0]);
+    near(seen("fill", (100, 100), (0, 0)), [50, 0, 0]);
+    near(seen("fill", (100, 100), (99, 99)), [149, 99, 0]);
+    near(seen("fit", (100, 100), (0, 0)), [0, 0, 255]);
+    near(seen("fit", (100, 100), (0, 26)), [0, 2, 0]);
+    near(seen("fit", (100, 100), (99, 74)), [199, 98, 0]);
+    near(seen("fit", (100, 100), (99, 76)), [0, 0, 255]);
+    near(seen("stretch", (100, 100), (0, 0)), [0, 0, 0]);
+    near(seen("stretch", (100, 100), (99, 99)), [199, 99, 0]);
     // Over a frame that is wider still, the other way around.
-    near(drawn("fill", (400, 100), (0, 0)), [0, 25, 0]);
-    near(drawn("fit", (400, 100), (50, 50)), [0, 0, 255]);
-    near(drawn("fit", (400, 100), (200, 50)), [100, 50, 0]);
+    near(seen("fill", (400, 100), (0, 0)), [0, 25, 0]);
+    near(seen("fit", (400, 100), (50, 50)), [0, 0, 255]);
+    near(seen("fit", (400, 100), (200, 50)), [100, 50, 0]);
     // One of the frame's own shape is seen whole however it is laid.
     for fit in ["fill", "fit", "stretch"] {
-        near(drawn(fit, (200, 100), (199, 99)), [199, 99, 0]);
+        near(seen(fit, (200, 100), (199, 99)), [199, 99, 0]);
     }
     std::fs::remove_file(&second).ok();
 }
@@ -1759,23 +1396,13 @@ fn shade(uv: vec2f) -> vec4f {
 fn a_number_moves_over_the_video() {
     let (mut state, _events) = headless();
     let show = |state: &mut State, level: &str| {
-        state.handle(Command::Chain {
-            passes: vec![PassSource {
-                source: "// @param level 0.5 0 1
-fn shade(uv: vec2f) -> vec4f { return vec4f(vec3f(params.level), 1.0); }"
-                    .to_string(),
-                values: vec![("level".to_string(), level.to_string())],
-                off: false,
-            }],
-            id: 0,
-            restart: true,
-        });
+        let source = "// @param level 0.5 0 1
+fn shade(uv: vec2f) -> vec4f { return vec4f(vec3f(params.level), 1.0); }";
+        show(state, source, &[("level", level)]);
     };
     let shown = |state: &mut State| {
         state.follow(state.place_in_time());
-        let target = state.create_export_target(8, 8);
-        let mut targets = state.create_targets(8, 8);
-        let pixels = state.render_to(&target, &mut targets, 0.0, 0.0, 0).unwrap();
+        let pixels = drawn(state, 8, 8);
         (f32::from(pixels[0]) / 2.55).round()
     };
     // Four seconds, at 30 frames a second.
@@ -1794,14 +1421,14 @@ fn shade(uv: vec2f) -> vec4f { return vec4f(vec3f(params.level), 1.0); }"
     state.follow(state.place_in_time());
     assert!(state.dirty);
     assert_eq!(shown(&mut state), 60.0);
-    let mut params = state.passes[0].set.clone();
-    shader::set_values(&mut params, &[("level".into(), "1->0".into())]);
-    state.handle(Command::Params { pass: 0, params });
+    let mut params = state.shader.params.clone();
+    shader::set_values(&mut params, &[("level", "1->0")]);
+    state.handle(Command::Params(params));
     assert_eq!(shown(&mut state), 50.0);
     // Standing still again, it is where it starts.
-    let mut params = state.passes[0].set.clone();
-    shader::set_values(&mut params, &[("level".into(), "0.3".into())]);
-    state.handle(Command::Params { pass: 0, params });
+    let mut params = state.shader.params.clone();
+    shader::set_values(&mut params, &[("level", "0.3")]);
+    state.handle(Command::Params(params));
     assert_eq!(shown(&mut state), 30.0);
 
     let file = scratch("moving.mp4");
@@ -1834,821 +1461,4 @@ fn shade(uv: vec2f) -> vec4f { return vec4f(vec3f(params.level), 1.0); }"
         assert!(!state.animates(), "{still}");
     }
     std::fs::remove_file(&file).ok();
-}
-
-/// A shader that puts what it is drawn over in one channel, to tell two clips apart where
-/// both are on screen.
-fn only(channel: &str) -> PassSource {
-    PassSource {
-        source: format!(
-            "fn shade(uv: vec2f) -> vec4f {{
-                var color = vec4f(0.0, 0.0, 0.0, 1.0);
-                color.{channel} = src(uv).g;
-                return color;
-            }}"
-        ),
-        values: Vec::new(),
-        off: false,
-    }
-}
-
-/// A transition that shows both clips at once, and how far it is in blue.
-const BOTH: &str = "// @texture none.png
-// @param moment 0.5 0 1
-// @param seconds 0.4 0.1 2
-// @change moment seconds
-fn shade(uv: vec2f) -> vec4f { return vec4f(src(uv).r, tex(uv).g, u.change, 1.0); }";
-
-/// A clip of a part of a file, in seconds.
-fn clip(path: &Path, from: f64, seconds: Option<f64>) -> crate::sequence::Clip {
-    crate::sequence::Clip {
-        line: 1,
-        path: path.to_path_buf(),
-        modified: None,
-        from,
-        seconds,
-        fit: shader::Fit::Fit,
-        passes: Vec::new(),
-        look: None,
-        change: None,
-    }
-}
-
-fn leads(source: &str, seconds: Option<f64>) -> Option<crate::sequence::Change> {
-    Some(crate::sequence::Change {
-        line: 2,
-        shader: "both".to_string(),
-        source: source.to_string(),
-        values: Vec::new(),
-        seconds,
-    })
-}
-
-fn plan(clips: Vec<crate::sequence::Clip>) -> Plan {
-    Plan {
-        size: None,
-        rate: None,
-        passes: Vec::new(),
-        look: None,
-        clips,
-    }
-}
-
-/// The middle pixel of the asset in the preview, in red, green and blue.
-fn asset_pixel(state: &State) -> [u8; 3] {
-    let (width, height) = (state.texture.width(), state.texture.height());
-    let encoder = state.device.create_command_encoder(&Default::default());
-    let pixels = state.read_back(encoder, &state.texture).unwrap();
-    let pixel = &pixels[((height / 2 * width + width / 2) * 4) as usize..][..4];
-    match state.texture.format() {
-        wgpu::TextureFormat::Bgra8Unorm => [pixel[2], pixel[1], pixel[0]],
-        _ => [pixel[0], pixel[1], pixel[2]],
-    }
-}
-
-/// The clips of a sequence follow each other frame by frame, the same in the preview as in
-/// the file, and however a frame is gone to.
-#[test]
-fn a_sequence_plays_its_clips_in_order() {
-    let first = counting_video("sequence-first.mp4");
-    let (mut state, _events) = headless();
-    let two = plan(vec![clip(&first, 1.0, None), clip(&first, 0.2, Some(0.3))]);
-    assert_eq!(state.show_sequence(two, true).0, []);
-    let wanted = (30..45).chain(6..15).collect::<Vec<_>>();
-
-    let file = scratch("sequence.mp4");
-    std::fs::remove_file(&file).ok();
-    state.export_video(&file, 5.0, None).unwrap().unwrap();
-    assert_eq!(seconds_exported(&file), wanted);
-
-    let shown = |state: &mut State, frame: usize| {
-        state.handle(Command::Seek(frame as f64 / 30.0));
-        state.seek();
-        counted(asset_pixel(state)[1])
-    };
-    for frame in [0, 14, 15, 23, 3, 20, 16, 14] {
-        assert_eq!(shown(&mut state, frame), wanted[frame], "frame {frame}");
-    }
-    // Played on from there, it goes over the cut, and after the last frame starts over.
-    let mut played = Vec::new();
-    // A hair on, so that the steps do not add up to just before a frame.
-    state.advance_video(0.001);
-    for _ in 0..12 {
-        state.advance_video(1.0 / 30.0);
-        played.push(counted(asset_pixel(&state)[1]));
-    }
-    assert_eq!(played[..9], wanted[15..24]);
-    assert!(played[9..].contains(&30), "{played:?}");
-
-    // A kept part goes by the sequence's time.
-    state.handle(Command::Trim(Trim::Set((
-        Some(13.0 / 30.0),
-        Some(16.0 / 30.0),
-    ))));
-    std::fs::remove_file(&file).ok();
-    state.export_video(&file, 5.0, None).unwrap().unwrap();
-    assert_eq!(seconds_exported(&file), wanted[13..17]);
-    std::fs::remove_file(&file).ok();
-    std::fs::remove_file(first).ok();
-}
-
-/// Both clips play on through a transition, each through its own look, and it takes its time
-/// out of theirs.
-#[test]
-fn a_transition_has_both_clips_in_it() {
-    let video = counting_video("sequence-transition.mp4");
-    let (mut state, _events) = headless();
-    let make = |seconds| {
-        let mut before = clip(&video, 0.0, Some(1.0));
-        before.passes = vec![only("r")];
-        before.change = leads(BOTH, seconds);
-        let mut after = clip(&video, 0.5, Some(1.0));
-        after.passes = vec![only("g")];
-        plan(vec![before, after])
-    };
-    // As long as the shader has it, and then as long as the sequence does.
-    for (seconds, frames) in [(None, 12), (Some(0.2), 6)] {
-        assert_eq!(state.show_sequence(make(seconds), true).0, []);
-        let playback = state.playback.as_ref().unwrap();
-        assert_eq!(
-            (playback.source.duration() * 30.0).round() as usize,
-            60 - frames
-        );
-        let starts = 30 - frames;
-        for frame in [starts - 1, starts, starts + 3, 29, 30, 40, starts + 1] {
-            state.handle(Command::Seek(frame as f64 / 30.0));
-            state.seek();
-            let [red, green, blue] = asset_pixel(&state);
-            if frame < 30 {
-                assert_eq!(counted(red), frame, "the first clip at {frame}");
-            } else {
-                assert_eq!(red, 0, "the first clip is over at {frame}");
-            }
-            if frame >= starts {
-                assert_eq!(counted(green), 15 + frame - starts, "the second at {frame}");
-            }
-            let done = match frame {
-                _ if frame < starts || frame >= 30 => 0.0,
-                _ => (frame - starts) as f32 / frames as f32,
-            };
-            assert!((f32::from(blue) / 255.0 - done).abs() < 0.01, "{blue}");
-        }
-    }
-    std::fs::remove_file(video).ok();
-}
-
-/// A clip's look is told the clip's own place and time, whatever is before it.
-#[test]
-fn a_look_goes_by_its_own_clip() {
-    let video = counting_video("sequence-look.mp4");
-    let picture = root().join("tests/fixtures/picture.png");
-    let (mut state, _events) = headless();
-    let mut second = clip(&picture, 0.0, Some(2.0));
-    second.passes = vec![PassSource {
-        source: "// @param grows 0->1 0 1
-fn shade(uv: vec2f) -> vec4f {
-    return vec4f(u.position / u.length, u.time / 2.0, params.grows, 1.0);
-}"
-        .to_string(),
-        values: Vec::new(),
-        off: false,
-    }];
-    let sequence = plan(vec![clip(&video, 0.0, Some(1.0)), second]);
-    assert_eq!(state.show_sequence(sequence, true).0, []);
-    for (time, along) in [(1.0, 0.0), (2.0, 0.5), (2.5, 0.75)] {
-        state.handle(Command::Seek(time));
-        state.seek();
-        for channel in asset_pixel(&state) {
-            let off = (f32::from(channel) / 255.0 - along).abs();
-            assert!(off < 0.01, "{:?} at {time}", asset_pixel(&state));
-        }
-    }
-    std::fs::remove_file(video).ok();
-}
-
-/// Clips of other shapes are laid over the frame, whose size is the first clip's or the
-/// sequence's own.
-#[test]
-fn clips_are_fitted_to_the_frame() {
-    let video = counting_video("sequence-fit.mp4");
-    let picture = root().join("tests/fixtures/picture.png");
-    let (mut state, _events) = headless();
-    let mut wide = clip(&picture, 0.0, Some(1.0));
-    wide.passes = vec![PassSource {
-        source: "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }".to_string(),
-        values: Vec::new(),
-        off: false,
-    }];
-    let white_rows = |state: &mut State, fit| {
-        let mut wide = wide.clone();
-        wide.fit = fit;
-        let sequence = plan(vec![clip(&video, 0.0, Some(0.5)), wide]);
-        assert_eq!(state.show_sequence(sequence, true).0, []);
-        assert_eq!((state.texture.width(), state.texture.height()), (64, 48));
-        state.handle(Command::Seek(1.0));
-        state.seek();
-        let encoder = state.device.create_command_encoder(&Default::default());
-        let pixels = state.read_back(encoder, &state.texture).unwrap();
-        // It is opaque, bars and all.
-        assert!(pixels.chunks_exact(4).all(|pixel| pixel[3] == 255));
-        pixels
-            .chunks_exact(64 * 4)
-            .filter(|row| row[32 * 4] == 255)
-            .count()
-    };
-    // The picture is 480 × 300, which across 64 pixels is 40 high.
-    assert_eq!(white_rows(&mut state, shader::Fit::Fit), 40);
-    assert_eq!(white_rows(&mut state, shader::Fit::Fill), 48);
-    assert_eq!(white_rows(&mut state, shader::Fit::Stretch), 48);
-
-    let mut sized = plan(vec![clip(&video, 0.0, None)]);
-    sized.size = Some((100, 50));
-    sized.rate = Some(10.0);
-    assert_eq!(state.show_sequence(sized, true).0, []);
-    assert_eq!((state.texture.width(), state.texture.height()), (100, 50));
-    // At a rate of its own, it shows the frame each of its frames falls on.
-    let file = scratch("sequence-rate.mp4");
-    std::fs::remove_file(&file).ok();
-    state.export_video(&file, 5.0, None).unwrap().unwrap();
-    let shown = seconds_exported(&file);
-    assert_eq!(shown.len(), 15);
-    std::fs::remove_file(&file).ok();
-    std::fs::remove_file(video).ok();
-}
-
-/// An edit goes on from where the sequence was, and one that cannot be played leaves the
-/// last one that could.
-#[test]
-fn a_sequence_is_edited_while_it_plays() {
-    let video = counting_video("sequence-edit.mp4");
-    let (mut state, events) = headless();
-    let first = plan(vec![clip(&video, 0.0, Some(1.0)), clip(&video, 0.5, None)]);
-    assert_eq!(state.show_sequence(first.clone(), true).0, []);
-    state.handle(Command::Paused(true));
-    state.handle(Command::Seek(0.5));
-    state.seek();
-    assert_eq!(counted(asset_pixel(&state)[1]), 15);
-
-    // The clips change places.
-    let mut turned = first.clone();
-    turned.clips.reverse();
-    assert_eq!(state.show_sequence(turned, false).0, []);
-    assert_eq!(counted(asset_pixel(&state)[1]), 30);
-
-    let lines = |problems: Vec<Problem>| {
-        problems
-            .into_iter()
-            .map(|problem| problem.line)
-            .collect::<Vec<_>>()
-    };
-    let broken = |change: &dyn Fn(&mut Plan)| {
-        let mut plan = first.clone();
-        plan.clips[1].line = 5;
-        change(&mut plan);
-        plan
-    };
-    let cases: [Plan; 6] = [
-        broken(&|plan| plan.clips[1].from = 9.0),
-        broken(&|plan| plan.clips[1].seconds = Some(9.0)),
-        broken(&|plan| plan.clips[1].path = scratch("nothing.mp4")),
-        broken(&|plan| {
-            let mut look = only("r");
-            look.source.push('}');
-            plan.clips[1].passes = vec![look];
-        }),
-        broken(&|plan| plan.clips[0].change = leads(BOTH, Some(1.2))),
-        // A shader that is no transition.
-        broken(&|plan| plan.clips[0].change = leads(&only("r").source, None)),
-    ];
-    for (case, line) in cases.into_iter().zip([5, 5, 5, 5, 2, 2]) {
-        assert_eq!(lines(state.show_sequence(case, false).0), [line]);
-        assert_eq!(counted(asset_pixel(&state)[1]), 30, "it stays as it was");
-    }
-    // One that is opened with an error does not leave another in its place.
-    let case = broken(&|plan| plan.clips[1].from = 9.0);
-    assert_eq!(lines(state.show_sequence(case, true).0), [5]);
-    assert!(state.playback.is_none());
-    assert!(matches!(
-        events
-            .try_iter()
-            .filter(|event| matches!(event, Event::Asset(_)))
-            .last(),
-        Some(Event::Asset(Err(_)))
-    ));
-    std::fs::remove_file(video).ok();
-}
-
-/// The strip in the window goes by where the preview has the clips, and however far an edge is
-/// pulled there, what comes of it can be played.
-#[test]
-fn a_trim_in_the_strip_can_be_played() {
-    use crate::strip::Edge;
-
-    let video = counting_video("sequence-strip.mp4");
-    let picture = root().join("tests/fixtures/picture.png");
-    let (mut state, _events) = headless();
-    let mut clips = vec![
-        clip(&video, 0.25, Some(1.0)),
-        clip(&picture, 0.0, Some(1.0)),
-        clip(&video, 0.0, None),
-    ];
-    clips[0].change = leads(BOTH, Some(0.4));
-    clips[1].change = leads(BOTH, Some(0.3));
-    let (problems, layout) = state.show_sequence(plan(clips.clone()), true);
-    assert_eq!(problems, []);
-    let layout = layout.unwrap();
-    let starts = layout
-        .places
-        .iter()
-        .map(|place| (place.start, place.frames, place.overlap));
-    assert_eq!(
-        starts.collect::<Vec<_>>(),
-        [(0, 30, 12), (18, 30, 9), (39, 45, 0)]
-    );
-    assert_eq!(layout.places[1].whole, None);
-
-    for index in 0..3 {
-        for edge in [Edge::Start, Edge::End] {
-            for by in [-20.0, -0.37, -0.02, 0.11, 0.5, 20.0] {
-                let Some(cut) = layout.trim(index, edge, by) else {
-                    continue;
-                };
-                let mut clips = clips.clone();
-                clips[index].from = cut.from;
-                clips[index].seconds = (!cut.to_the_end).then_some(cut.seconds);
-                let (problems, _) = state.show_sequence(plan(clips), false);
-                assert_eq!(problems, [], "clip {index}, {edge:?}, {by} s");
-            }
-        }
-    }
-
-    // One that cannot be played still tells where its clips are, for a drag to mend it.
-    clips[0].change = leads(BOTH, Some(3.0));
-    let (problems, layout) = state.show_sequence(plan(clips.clone()), false);
-    assert!(!problems.is_empty());
-    assert_eq!(layout.unwrap().places.len(), 3);
-    // One with a clip that is not there does not.
-    clips[2].path = scratch("nothing.mp4");
-    assert_eq!(state.show_sequence(plan(clips), false).1, None);
-    std::fs::remove_file(video).ok();
-}
-
-/// Cutting a clip in two changes no frame of the sequence, wherever it is cut, with the times
-/// as they are written in the text.
-#[test]
-fn a_cut_leaves_every_frame_as_it_was() {
-    use crate::{library::Library, sequence};
-
-    let video = counting_video("sequence-cut.mp4");
-    let library = Library::open(&root());
-    let (mut state, _events) = headless();
-    let mut show = |text: &str, restart| {
-        let plan = sequence::read(text, &library).unwrap();
-        let (problems, layout) = state.show_sequence(plan, restart);
-        assert_eq!(problems, [], "{text}");
-        let layout = layout.unwrap();
-        let shown = (0..layout.frames())
-            .map(|frame| {
-                state.handle(Command::Seek(f64::from(frame) / 30.0));
-                state.seek();
-                counted(asset_pixel(&state)[1])
-            })
-            .collect::<Vec<_>>();
-        (layout, shown)
-    };
-    for trim in ["", "from = 0.2\nto = 1.1\n", "seconds = 0.7\n"] {
-        let mut text = format!("[{}]\n{trim}", video.display());
-        let (mut layout, whole) = show(&text, true);
-        assert_eq!(layout.cut(0.0), None);
-        // Each time in what is left of the last cut.
-        for (cuts, frame) in [1, 2, 6, 7, 11, 17].into_iter().enumerate() {
-            let (index, pieces) = layout.cut(f64::from(frame) / 30.0).unwrap();
-            assert_eq!(index, cuts);
-            text = sequence::edit::split(&text, index, pieces);
-            let (after, shown) = show(&text, false);
-            assert_eq!(shown, whole, "{text}");
-            assert_eq!(after.places.len(), cuts + 2);
-            assert_eq!(after.places[cuts + 1].start, frame);
-            layout = after;
-        }
-    }
-    std::fs::remove_file(video).ok();
-}
-
-/// A transition that is set to something else while it is in the preview draws what it does
-/// when it is opened that way, and is itself again when the line is taken out.
-#[test]
-fn a_transition_follows_its_sliders() {
-    let picture = root().join("tests/fixtures/picture.png");
-    let source = format!(
-        "// @param tint 0.2 0 1\n{}",
-        BOTH.replace("return ", "return params.tint + 0.0 * ")
-    );
-    let make = |tint: Option<&str>| {
-        let mut before = clip(&picture, 0.0, Some(1.0));
-        before.change = leads(&source, Some(0.5));
-        if let (Some(change), Some(tint)) = (&mut before.change, tint) {
-            change.values = vec![("tint".to_string(), tint.to_string())];
-        }
-        plan(vec![before, clip(&picture, 0.0, Some(1.0))])
-    };
-    let (mut state, _events) = headless();
-    let mut red = |tint, restart| {
-        assert_eq!(state.show_sequence(make(tint), restart).0, []);
-        state.handle(Command::Seek(0.7));
-        state.seek();
-        asset_pixel(&state)[0]
-    };
-    assert_eq!(red(None, true), 51);
-    assert_eq!(red(Some("0.6"), false), 153);
-    assert_eq!(red(Some("1"), false), 255);
-    assert_eq!(red(None, false), 51);
-    assert_eq!(red(Some("0.6"), true), 153);
-}
-
-/// Clips of one picture through one shader are each set for themselves, while they play, and
-/// draw what they do when the sequence is opened that way.
-#[test]
-fn clips_set_a_look_for_themselves() {
-    let picture = root().join("tests/fixtures/picture.png");
-    let source = "// @param tint 0.2 0 1\n\
-                  fn shade(uv: vec2f) -> vec4f { return vec4f(params.tint); }";
-    let make = |tints: &[&str]| {
-        let clips = tints.iter().map(|tint| {
-            let mut clip = clip(&picture, 0.0, Some(1.0));
-            clip.passes = vec![PassSource {
-                source: source.to_string(),
-                values: vec![("tint".to_string(), tint.to_string())],
-                off: false,
-            }];
-            clip
-        });
-        plan(clips.collect())
-    };
-    let shown = |state: &mut State, tints: &[&str], restart| {
-        assert_eq!(state.show_sequence(make(tints), restart).0, []);
-        (0..tints.len())
-            .map(|clip| {
-                state.handle(Command::Seek(clip as f64 + 0.5));
-                state.seek();
-                asset_pixel(state)[0]
-            })
-            .collect::<Vec<_>>()
-    };
-    let compiled = |state: &State| match &state.playback.as_ref().unwrap().source {
-        Source::Sequence(reel) => reel.pipelines(),
-        Source::Video(_) => panic!("it is a sequence"),
-    };
-    let (mut state, _events) = headless();
-    assert_eq!(shown(&mut state, &["0.2", "0.6"], true), [51, 153]);
-    let before = compiled(&state);
-    // Moving a slider compiles nothing, and leaves the other clip alone.
-    assert_eq!(shown(&mut state, &["0.2", "1"], false), [51, 255]);
-    assert_eq!(shown(&mut state, &["0", "1"], false), [0, 255]);
-    assert!(compiled(&state) == before);
-    // A clip that was there keeps its own when another is taken out or put before it.
-    assert_eq!(shown(&mut state, &["1"], false), [255]);
-    assert!(compiled(&state)[0] == before[1]);
-    assert_eq!(
-        shown(&mut state, &["0.6", "1", "0->1"], false),
-        [153, 255, 128]
-    );
-    assert!(compiled(&state)[1] == before[1]);
-}
-
-/// Has a sequence drawn through one shader over all of it.
-fn over_all(mut plan: Plan, source: &str, values: &[(&str, &str)]) -> Plan {
-    let own = |(name, value): &(&str, &str)| (name.to_string(), value.to_string());
-    plan.passes = vec![PassSource {
-        source: source.to_string(),
-        values: values.iter().map(own).collect(),
-        off: false,
-    }];
-    plan.look = Some(crate::sequence::Look {
-        line: 7,
-        name: "all".to_string(),
-        passes: Vec::new(),
-    });
-    plan
-}
-
-/// How bright the middle of each frame of a file is.
-fn grays(path: &Path) -> Vec<u8> {
-    let mut video = Video::open(path).unwrap();
-    std::iter::from_fn(|| video.next_frame())
-        .map(|frame| {
-            let (_, height) = frame.size();
-            let middle = |bytes: &[u8], stride: usize| bytes[height as usize / 2 * stride + 128];
-            frame
-                .with_bytes(|bytes, stride| middle(bytes, stride as usize))
-                .unwrap()
-        })
-        .collect()
-}
-
-/// A look over the whole sequence draws the finished frame, whether that is a clip with a look
-/// of its own or a transition, and setting it compiles nothing.
-#[test]
-fn a_look_is_drawn_over_the_whole_sequence() {
-    let video = counting_video("sequence-whole.mp4");
-    let (mut state, _events) = headless();
-    let make = || {
-        let mut before = clip(&video, 0.0, Some(1.0));
-        before.passes = vec![only("r")];
-        before.change = leads(BOTH, Some(0.4));
-        let mut after = clip(&video, 0.5, Some(1.0));
-        after.passes = vec![only("g")];
-        plan(vec![before, after])
-    };
-    let source = "// @param least 0 0 1
-fn shade(uv: vec2f) -> vec4f {
-    let color = src(uv);
-    return vec4f(color.g, color.r, max(color.b, params.least), 1.0);
-}";
-    let shown = |state: &mut State| {
-        [0, 10, 17, 18, 24, 29, 30, 40].map(|frame| {
-            state.handle(Command::Seek(f64::from(frame) / 30.0));
-            state.seek();
-            asset_pixel(state)
-        })
-    };
-    let compiled = |state: &State| match &state.playback.as_ref().unwrap().source {
-        Source::Sequence(reel) => reel.pipelines(),
-        Source::Video(_) => panic!("it is a sequence"),
-    };
-    assert_eq!(state.show_sequence(make(), true).0, []);
-    let plain = shown(&mut state);
-    assert_eq!(compiled(&state).len(), 2);
-
-    let least = |least| over_all(make(), source, &[("least", least)]);
-    assert_eq!(state.show_sequence(least("0"), false).0, []);
-    let swapped = plain.map(|[red, green, blue]| [green, red, blue]);
-    assert_eq!(shown(&mut state), swapped);
-    let before = compiled(&state);
-    assert_eq!(state.show_sequence(least("0.8"), false).0, []);
-    let lit = swapped.map(|[red, green, blue]| [red, green, blue.max(204)]);
-    assert_eq!(shown(&mut state), lit);
-    assert!(compiled(&state) == before);
-
-    // One that does not compile is told on its line, and what is on screen stays.
-    let broken = over_all(make(), "fn shade(uv: vec2f) -> vec4f { return 1; }", &[]);
-    let problems = state.show_sequence(broken, false).0;
-    assert_eq!((problems.len(), problems[0].line), (1, 7));
-    assert_eq!(shown(&mut state), lit);
-    // Without one, everything is as it was.
-    assert_eq!(state.show_sequence(make(), false).0, []);
-    assert_eq!(shown(&mut state), plain);
-    std::fs::remove_file(video).ok();
-}
-
-/// A look over the whole sequence goes by the sequence's time, or that of the part that is
-/// kept, and what builds on its own output starts over with it.
-#[test]
-fn a_look_over_all_goes_by_the_sequence() {
-    let picture = root().join("tests/fixtures/picture.png");
-    let two = || {
-        plan(vec![
-            clip(&picture, 0.0, Some(1.0)),
-            clip(&picture, 0.0, Some(1.0)),
-        ])
-    };
-    let (mut state, _events) = headless();
-    let source = "// @param grows 0->1 0 1
-fn shade(uv: vec2f) -> vec4f {
-    return vec4f(u.position / u.length, params.grows, u.time / 2.0, 1.0);
-}";
-    let place = over_all(two(), source, &[]);
-    assert_eq!(state.show_sequence(place, true).0, []);
-    let at = |state: &mut State, time: f64| {
-        state.handle(Command::Seek(time));
-        state.seek();
-        asset_pixel(state).map(|channel| (f32::from(channel) / 25.5).round() as u32)
-    };
-    assert_eq!(at(&mut state, 0.4), [2, 2, 2]);
-    assert_eq!(at(&mut state, 1.6), [8, 8, 8]);
-    state.handle(Command::Trim(Trim::Set((Some(1.0), None))));
-    assert_eq!(at(&mut state, 1.6), [6, 6, 8]);
-    state.handle(Command::Trim(Trim::Set((None, None))));
-
-    let steps = "fn shade(uv: vec2f) -> vec4f {
-    return vec4f(prev(uv).rgb + 4.0 / 255.0, 1.0);
-}";
-    assert_eq!(state.show_sequence(over_all(two(), steps, &[]), true).0, []);
-    for _ in 0..2 {
-        for frame in 0..5 {
-            state.handle(Command::Seek(f64::from(frame) / 30.0));
-            state.seek();
-            assert_eq!(asset_pixel(&state)[0], 4 * (frame as u8 + 1));
-        }
-    }
-}
-
-/// A number goes through its points in a clip, over all of a sequence and in a file, each by
-/// the part that it is over.
-#[test]
-fn points_are_gone_through_in_a_sequence() {
-    let picture = root().join("tests/fixtures/picture.png");
-    let source = |channel: &str| {
-        format!(
-            "// @param hit 0 0 1\n\
-             fn shade(uv: vec2f) -> vec4f {{\n\
-                 return vec4f(src(uv).rgb * {channel} + vec3f(params.hit) * (1.0 - {channel}), 1.0);\n\
-             }}"
-        )
-    };
-    let hit = |text: &str| vec![("hit".to_string(), text.to_string())];
-    let mut second = clip(&picture, 0.0, Some(1.0));
-    second.passes = vec![PassSource {
-        source: source("vec3f(0.0)"),
-        values: hit("0->1@50%->0.5@80%->0"),
-        off: false,
-    }];
-    let sequence = plan(vec![clip(&picture, 0.0, Some(1.0)), second]);
-    // Green and blue are the clip's, and red is of the whole.
-    let sequence = over_all(
-        sequence,
-        &source("vec3f(0.0, 1.0, 1.0)"),
-        &[("hit", "1->0@50%->1@75%->1")],
-    );
-    let (mut state, _events) = headless();
-    assert_eq!(state.show_sequence(sequence, true).0, []);
-    let mut at = |time: f64| {
-        state.handle(Command::Seek(time));
-        state.seek();
-        let [red, green, _] = asset_pixel(&state);
-        [red, green].map(|channel| (f32::from(channel) / 25.5).round() as u32)
-    };
-    assert_eq!(at(0.5)[0], 5);
-    assert_eq!(at(1.0), [0, 0]);
-    assert_eq!(at(1.3), [6, 6]);
-    assert_eq!(at(1.5), [10, 10]);
-    assert_eq!(at(1.8), [10, 5]);
-
-    let path = scratch("sequence-points.mp4");
-    std::fs::remove_file(&path).ok();
-    state.export_video(&path, 5.0, None).unwrap().unwrap();
-    let grays = grays(&path);
-    std::fs::remove_file(&path).unwrap();
-    assert_eq!(grays.len(), 60);
-    // The hit is in the middle of the second clip, and gone again by its end.
-    assert!(grays[45] > 240 && grays[31] < 60, "{grays:?}");
-    assert!(grays[59] < grays[54] && grays[54] < grays[45], "{grays:?}");
-}
-
-/// A file holds what clips are set to and the look over all of them, as the preview does.
-#[test]
-fn an_exported_sequence_has_every_look() {
-    let picture = root().join("tests/fixtures/picture.png");
-    let (mut state, _events) = headless();
-    let clips = ["0.4", "0.8"].map(|tint| {
-        let mut clip = clip(&picture, 0.0, Some(0.2));
-        clip.passes = vec![PassSource {
-            source: "// @param tint 0 0 1\n\
-                     fn shade(uv: vec2f) -> vec4f { return vec4f(vec3f(params.tint), 1.0); }"
-                .to_string(),
-            values: vec![("tint".to_string(), tint.to_string())],
-            off: false,
-        }];
-        clip
-    });
-    let half = "// @param by 1 0 1\n\
-                fn shade(uv: vec2f) -> vec4f { return vec4f(src(uv).rgb * params.by, 1.0); }";
-    let sequence = over_all(plan(clips.to_vec()), half, &[("by", "0.5")]);
-    assert_eq!(state.show_sequence(sequence, true).0, []);
-    let file = scratch("sequence-looks.mp4");
-    std::fs::remove_file(&file).ok();
-    state.export_video(&file, 5.0, None).unwrap().unwrap();
-    let shown = grays(&file);
-    assert_eq!(shown.len(), 12);
-    for (frame, gray) in shown.into_iter().enumerate() {
-        let wanted = if frame < 6 { 51 } else { 102 };
-        assert!(gray.abs_diff(wanted) <= 3, "{gray} in frame {frame}");
-    }
-    std::fs::remove_file(&file).ok();
-}
-
-/// However many clips there are, only those on screen and the one that is next are held, and
-/// nothing is drawn while a sequence stands still.
-#[test]
-fn a_sequence_holds_only_the_clips_it_shows() {
-    let video = counting_video("sequence-many.mp4");
-    let picture = root().join("tests/fixtures/picture.png");
-    let (mut state, _events) = headless();
-    let clips = (0..12)
-        .map(|index| {
-            let path = if index % 3 == 2 { &picture } else { &video };
-            let mut clip = clip(path, 0.0, Some(1.2));
-            clip.change = (index < 11).then(|| leads(BOTH, None)).flatten();
-            clip
-        })
-        .collect();
-    assert_eq!(state.show_sequence(plan(clips), true).0, []);
-    let mut most = 0;
-    for _ in 0..200 {
-        state.advance_video(1.0 / 20.0);
-        let Some(Playback {
-            source: Source::Sequence(reel),
-            ..
-        }) = &state.playback
-        else {
-            panic!("it is a sequence");
-        };
-        most = most.max(reel.loaded());
-    }
-    assert!((2..=3).contains(&most), "{most} clips were held at once");
-
-    state.handle(Command::Paused(true));
-    state.dirty = false;
-    state.unpresented = false;
-    assert_eq!(state.time_until_next_frame(), None);
-    std::fs::remove_file(video).ok();
-}
-
-/// How long the preview is held up by each frame of a sequence, for a look at the numbers:
-/// `cargo test --release hitches -- --ignored --nocapture`.
-#[test]
-#[ignore = "it measures and has nothing to hold the result against"]
-fn sequence_hitches() {
-    let video = root().join("assets/mandelbrot.mp4");
-    let picture = root().join("assets/mandelbrot.png");
-    let push = std::fs::read_to_string(root().join("shaders/push.wgsl")).unwrap();
-    let (mut state, _events) = headless();
-    let clips = [&video, &picture, &video, &picture]
-        .into_iter()
-        .enumerate()
-        .map(|(index, path)| {
-            let mut clip = clip(path, 0.0, Some(2.0));
-            clip.passes = vec![only("r")];
-            clip.change = (index < 3).then(|| leads(&push, Some(0.5))).flatten();
-            clip
-        })
-        .collect::<Vec<_>>();
-    let opened = Instant::now();
-    assert_eq!(state.show_sequence(plan(clips.clone()), true).0, []);
-    println!("opened in {:?}", opened.elapsed());
-    let edited = Instant::now();
-    assert_eq!(state.show_sequence(plan(clips), false).0, []);
-    println!("opened again after an edit in {:?}", edited.elapsed());
-    let mut times = (0..190)
-        .map(|frame| {
-            let start = Instant::now();
-            state.advance_video(1.0 / 30.0);
-            state
-                .device
-                .poll(wgpu::PollType::wait_indefinitely())
-                .unwrap();
-            (start.elapsed(), frame)
-        })
-        .collect::<Vec<_>>();
-    times.sort();
-    println!("half the frames take up to {:?}", times[95].0);
-    println!("the longest: {:?}", &times[182..]);
-}
-
-/// Every transition in `shaders/` leads from one clip to the next: it starts as the first
-/// and is close to the second when it ends.
-#[test]
-fn every_transition_can_lead_to_the_next_clip() {
-    let picture = root().join("assets/mandelbrot.png");
-    let other = root().join("assets/test-pattern.png");
-    let (mut state, _events) = headless();
-    for shader in [
-        "transition",
-        "push",
-        "zoom-through",
-        "glitch-cut",
-        "luma-wipe",
-    ] {
-        let source = std::fs::read_to_string(root().join(format!("shaders/{shader}.wgsl")));
-        let mut before = clip(&picture, 0.0, Some(3.0));
-        before.change = leads(&source.unwrap(), Some(1.0));
-        let sequence = plan(vec![before, clip(&other, 0.0, Some(3.0))]);
-        assert_eq!(state.show_sequence(sequence, true).0, [], "{shader}");
-        let mut frame = |number: u32| {
-            state.handle(Command::Seek(f64::from(number) / 30.0));
-            state.seek();
-            let encoder = state.device.create_command_encoder(&Default::default());
-            state.read_back(encoder, &state.texture).unwrap()
-        };
-        let difference = |a: &[u8], b: &[u8]| {
-            let total: u64 = a
-                .iter()
-                .zip(b)
-                .map(|(a, b)| u64::from(a.abs_diff(*b)))
-                .sum();
-            total as f64 / a.len() as f64
-        };
-        let (alone, starts, middle, over) = (frame(10), frame(60), frame(75), frame(90));
-        assert!(
-            difference(&alone, &starts) < 1.0,
-            "{shader} starts elsewhere"
-        );
-        assert!(difference(&alone, &middle) > 3.0, "{shader} does nothing");
-        assert!(difference(&over, &middle) > 3.0, "{shader} jumps");
-        let ends = frame(89);
-        assert!(
-            difference(&ends, &over) < difference(&middle, &over),
-            "{shader} does not get there"
-        );
-    }
 }

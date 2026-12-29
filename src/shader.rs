@@ -309,9 +309,6 @@ fn value_at(value: f32, between: &[Point], to: Option<f32>, along: f32) -> f32 {
     to
 }
 
-/// How far apart two places in a video are that are written the same.
-const SAME_PLACE: f64 = 1e-5;
-
 /// What is written for a number: its value, or all it goes through when it moves.
 struct Course {
     value: f32,
@@ -361,63 +358,6 @@ impl Course {
             max,
         }
     }
-
-    fn text(&self) -> String {
-        let text = |value: f32| trimmed(format!("{value:.6}"));
-        let Some(to) = self.to else {
-            return text(self.value);
-        };
-        let between = self
-            .between
-            .iter()
-            .map(|point| format!("{}@{}->", text(point.value), percent(point.at)))
-            .collect::<String>();
-        format!("{}->{between}{}", text(self.value), text(to))
-    }
-
-    /// Has the points be where they were in the picture when only `part` of the video is left,
-    /// or when more is there. Those outside it are gone.
-    fn keep(&mut self, part: &std::ops::Range<f64>) {
-        let length = (part.end - part.start).max(f64::EPSILON);
-        for point in &mut self.between {
-            point.at = ((f64::from(point.at) - part.start) / length) as f32;
-        }
-        // One at an end would be in the way of the slider for that end.
-        let inside = SAME_PLACE / length..1.0 - SAME_PLACE / length;
-        self.between
-            .retain(|point| inside.contains(&f64::from(point.at)));
-    }
-}
-
-/// What is written for a number that moves over a video when only `part` of it is left, given
-/// from 0 at its start to 1 at its end, or when more is there. The points stay where they are
-/// in the picture, and the number goes from what it was at the start to what it was at the end.
-/// `None` for anything else, and when nothing is different.
-pub fn trim_points(text: &str, part: std::ops::Range<f64>) -> Option<String> {
-    let mut course = Course::parse(text)?;
-    if course.between.is_empty() {
-        return None;
-    }
-    course.keep(&part);
-    Some(course.text()).filter(|new| new != text)
-}
-
-/// What is written for a number that moves over a video for `part` of it to look as it did.
-/// `None` for anything else.
-pub fn cut_out(text: &str, part: std::ops::Range<f64>) -> Option<String> {
-    let mut course = Course::parse(text)?;
-    course.to?;
-    let at = |along: f64| value_at(course.value, &course.between, course.to, along as f32);
-    // A point right at the cut says what the number is there, to the digit.
-    let is_at = |along: f64| move |point: &&Point| (f64::from(point.at) - along).abs() < SAME_PLACE;
-    let points = &course.between;
-    let start = points.iter().rev().find(is_at(part.start));
-    let end = points.iter().find(is_at(part.end));
-    let start = start.map_or_else(|| at(part.start), |point| point.value);
-    let end = end.map_or_else(|| at(part.end), |point| point.value);
-    course.keep(&part);
-    (course.value, course.to) = (start, Some(end));
-    Some(course.text())
 }
 
 /// How many seconds after the asset, or after the shader's change, a second video starts.
@@ -491,46 +431,16 @@ pub fn pack_params(params: &[Param], along: f32) -> [u8; PARAMS_SIZE] {
 }
 
 /// Gives the parameters the values that are named for them and that suit their kind.
-pub fn set_values(params: &mut [Param], values: &[(String, String)]) {
+pub fn set_values(params: &mut [Param], values: &[(&str, impl AsRef<str>)]) {
     for param in params {
         if let Some(kind) = values
             .iter()
             .find(|(name, _)| *name == param.name)
-            .and_then(|(_, text)| param.kind.with_text(text))
+            .and_then(|(_, text)| param.kind.with_text(text.as_ref()))
         {
             param.kind = kind;
-            if let ParamKind::Number { to, between, .. } = &mut param.kind
-                && param.fixed
-            {
-                *to = None;
-                between.clear();
-            }
         }
     }
-}
-
-/// What the second picture goes by among a pass's own values. No parameter can have the name.
-pub const TEXTURE: &str = "@texture";
-
-/// The second picture of a pass with values of its own: the one they name, or else the
-/// shader's. `None` for a shader that reads no second picture.
-pub fn chosen_texture(source: &str, values: &[(String, String)]) -> Option<String> {
-    let declared = parse_texture(source).ok()??;
-    let own = values.iter().find(|(name, _)| name == TEXTURE);
-    Some(own.map_or(declared.name, |(_, name)| name.clone()))
-}
-
-/// Everything there is to set about a pass, as a look holds it.
-pub fn values_of(params: &[Param], texture: Option<String>) -> Vec<(String, String)> {
-    texture
-        .map(|name| (TEXTURE.to_string(), name))
-        .into_iter()
-        .chain(
-            params
-                .iter()
-                .map(|param| (param.name.clone(), param.kind.text())),
-        )
-        .collect()
 }
 
 pub struct Compiled {
@@ -737,29 +647,6 @@ fn parse_change(source: &str, params: &[Param]) -> Result<Option<Change>, Compil
         });
     }
     Ok(change)
-}
-
-/// How many seconds a shader takes to go from one picture to another. `None` for one that
-/// does not do that, and cannot be a transition.
-pub fn transition_seconds(source: &str) -> Option<f64> {
-    parse_texture(source).ok()??;
-    let params = parse_params(source).ok()?;
-    let change = parse_change(source, &params).ok()??;
-    number(&params, &change.seconds).map(f64::from)
-}
-
-/// What there is to set about a shader as a transition: all but when it happens and how long
-/// it takes, which its place between two clips says, and how its second picture is shown.
-pub fn transition_params(source: &str) -> Vec<Param> {
-    let mut params = parse_params(source).unwrap_or_default();
-    let change = parse_change(source, &params).ok().flatten();
-    params.retain(|param| {
-        let timing = change
-            .as_ref()
-            .is_some_and(|change| [&change.moment, &change.seconds].contains(&&param.name));
-        !timing && !param.is_for_second()
-    });
-    params
 }
 
 /// Reads the `// @param`, `// @color` and `// @toggle` lines of a shader, and its `// @fit`,
@@ -1130,19 +1017,17 @@ mod tests {
 
     #[test]
     fn every_shader_in_the_repo_compiles() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path
-                .extension()
-                .is_some_and(|extension| extension == "wgsl")
-            {
-                let source = std::fs::read_to_string(&path).unwrap();
-                if let Err(error) = compile(&source) {
-                    panic!("{}:\n{}", path.display(), error.message);
-                }
-            }
-        }
+        let library =
+            crate::library::Library::open(std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
+        let problems = library
+            .shaders
+            .iter()
+            .filter_map(|path| {
+                let error = compile(&std::fs::read_to_string(path).unwrap()).err()?;
+                Some(format!("{}:\n{}", path.display(), error.message))
+            })
+            .collect::<Vec<_>>();
+        assert!(problems.is_empty(), "\n{}", problems.join("\n\n"));
     }
 
     #[test]
@@ -1198,7 +1083,7 @@ mod tests {
         assert_eq!([level(0.0), level(0.5), level(1.0)], [0.2, 0.6, 1.0]);
 
         let set = |params: &mut Vec<Param>, name: &str, text: &str| {
-            set_values(params, &[(name.to_string(), text.to_string())]);
+            set_values(params, &[(name, text)]);
         };
         set(&mut params, "level", "0.7->0.1");
         assert_eq!(params[0].kind.text(), "0.7->0.1");
@@ -1207,8 +1092,6 @@ mod tests {
         set(&mut params, "level", "0.4->");
         assert_eq!(params[0].kind.text(), "0.3");
         // When a change happens cannot depend on how far the video is.
-        set(&mut params, "moment", "0.1->0.9");
-        assert_eq!(params[1].kind.text(), "0.1");
         for (wrong, line) in [
             (source.replace("moment 0.5", "moment 0->1"), 2),
             ("// @speed 1->2 0 4".to_string(), 1),
@@ -1236,7 +1119,7 @@ mod tests {
         assert_eq!(at.map(|at| along(&params, at)), values);
 
         let mut set = |text: &str| {
-            set_values(&mut params, &[("level".to_string(), text.to_string())]);
+            set_values(&mut params, &[("level", text)]);
             (params[0].kind.text(), params[0].kind.moves())
         };
         // One that comes back to where it was moves all the same.
@@ -1265,57 +1148,10 @@ mod tests {
     }
 
     #[test]
-    fn points_stay_where_they_are_in_the_picture() {
-        let trim = |text, part| trim_points(text, part);
-        let text = "0->1@50%->0.2@75%->0";
-        assert_eq!(
-            trim(text, 0.25..1.0).unwrap(),
-            "0->1@33.333%->0.2@66.667%->0"
-        );
-        assert_eq!(trim(text, 0.0..0.625).unwrap(), "0->1@80%->0");
-        assert_eq!(trim(text, -1.0..1.0).unwrap(), "0->1@75%->0.2@87.5%->0");
-        // What only has two ends goes from one to the other whatever the length is.
-        for other in ["0->1", "0.5", "on", "#ff0000", "textures/a->b.png"] {
-            assert_eq!(trim(other, 0.0..0.5), None);
-        }
-
-        let cut = |text, part| cut_out(text, part);
-        assert_eq!(cut(text, 0.0..0.25).unwrap(), "0->0.5");
-        assert_eq!(
-            cut(text, 0.25..1.0).unwrap(),
-            "0.5->1@33.333%->0.2@66.667%->0"
-        );
-        assert_eq!(cut("0->1", 0.5..1.0).unwrap(), "0.5->1");
-        // A cut at a point, which is written a little beside its frame.
-        let (text, frame) = ("0->0.51@36.667%->0.69@50%->0", 33.0 / 90.0);
-        assert_eq!(cut(text, 0.0..frame).unwrap(), "0->0.51");
-        assert_eq!(cut(text, frame..1.0).unwrap(), "0.51->0.69@21.053%->0");
-        assert_eq!(cut("0->0@50%->1@50%->1", 0.0..0.5).unwrap(), "0->0");
-        assert_eq!(cut("0->0@50%->1@50%->1", 0.5..1.0).unwrap(), "1->1");
-        assert_eq!(cut("0.5", 0.5..1.0), None);
-    }
-
-    #[test]
-    fn a_transition_is_told_from_other_shaders() {
-        let source = "// @texture a.png\n// @param moment 0.5 0 1\n// @param seconds 0.8 0 5\n\
-                      // @param soft 0.1 0 1\n// @fit fill\n// @change moment seconds\n";
-        let seconds = transition_seconds(source).unwrap();
-        assert!((seconds - 0.8).abs() < 1e-6);
-        // Its place between two clips says the rest.
-        let names = transition_params(source)
-            .into_iter()
-            .map(|param| param.name);
-        assert_eq!(names.collect::<Vec<_>>(), ["soft"]);
-        for line in ["// @texture a.png\n", "// @change moment seconds\n"] {
-            assert_eq!(transition_seconds(&source.replace(line, "")), None);
-        }
-    }
-
-    #[test]
     fn a_fit_is_one_of_three_words() {
         let mut params = parse_params("// @fit fit").unwrap();
         assert_eq!(fit(&params), Fit::Fit);
-        set_values(&mut params, &[("@fit".to_string(), "stretch".to_string())]);
+        set_values(&mut params, &[("@fit", "stretch")]);
         assert_eq!(fit(&params), Fit::Stretch);
         assert_eq!(fit(&[]), Fit::Stretch);
         assert!(parse_params("// @fit cover").is_err());

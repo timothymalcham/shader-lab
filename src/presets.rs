@@ -53,36 +53,27 @@ pub fn save(shader: &Path, presets: &[Preset]) -> std::io::Result<()> {
 /// Reads what it can: lines that are neither a `[name]` nor a `name = value` are skipped.
 pub fn parse(text: &str) -> Vec<Preset> {
     let mut presets: Vec<Preset> = Vec::new();
-    for preset in sections(text) {
-        // A name that appears twice keeps its first set of values.
-        if !preset.name.is_empty() && presets.iter().all(|kept| kept.name != preset.name) {
-            presets.push(preset);
-        }
-    }
-    presets
-}
-
-/// Every `[name]` of the text with the values under it, in order.
-pub fn sections(text: &str) -> Vec<Preset> {
-    let mut sections: Vec<Preset> = Vec::new();
     for line in text.lines().map(str::trim) {
         if let Some(name) = line
             .strip_prefix('[')
             .and_then(|rest| rest.strip_suffix(']'))
         {
-            sections.push(Preset {
+            presets.push(Preset {
                 name: name.trim().to_string(),
                 values: Vec::new(),
             });
         } else if let Some((name, value)) = line.split_once('=')
-            && let Some(section) = sections.last_mut()
+            && let Some(preset) = presets.last_mut()
         {
-            section
+            preset
                 .values
                 .push((name.trim().to_string(), value.trim().to_string()));
         }
     }
-    sections
+    // A name that appears twice keeps its first set of values.
+    let mut names = std::collections::HashSet::new();
+    presets.retain(|preset| !preset.name.is_empty() && names.insert(preset.name.clone()));
+    presets
 }
 
 pub fn format(presets: &[Preset]) -> String {

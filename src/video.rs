@@ -242,12 +242,7 @@ const SKIPPED: f64 = 1.0;
 impl Clip {
     /// Opens a video, and returns it with its first frame.
     pub fn open(path: &Path) -> Result<(Self, Frame)> {
-        Self::open_at(path, 0.0)
-    }
-
-    /// Opens a video, and returns it with the frame it shows at a time.
-    pub fn open_at(path: &Path, time: f64) -> Result<(Self, Frame)> {
-        let video = Video::open_range(path, (Some(time), None))?;
+        let video = Video::open(path)?;
         // A file can go on after its last frame, with sound.
         // SAFETY: As in `Video::open`.
         #[allow(deprecated)]
@@ -265,14 +260,8 @@ impl Clip {
             at: None,
             next: None,
         };
-        let first = clip.go_to(time).context("the video has no frames")?;
+        let first = clip.go_to(0.0).context("the video has no frames")?;
         Ok((clip, first))
-    }
-
-    /// Goes to a time as [`Self::go_to`] does, but stands still at the end of the video
-    /// instead of starting over.
-    pub fn go_to_or_end(&mut self, time: f64) -> Option<Frame> {
-        self.go_to(time.min(self.length - SLACK))
     }
 
     /// Goes to a time, and returns the frame to show there unless it is shown already.
@@ -309,39 +298,6 @@ impl Clip {
     pub fn until_next(&self) -> f64 {
         let next = self.next.as_ref().map_or(self.length, |next| next.time);
         (next - self.at.unwrap_or(0.0)).max(0.0)
-    }
-}
-
-/// What there is to know of a video without decoding any of it.
-#[derive(Clone, Copy, Debug)]
-pub struct Facts {
-    pub size: (u32, u32),
-    pub frame_rate: f32,
-    pub seconds: f64,
-}
-
-pub fn measure(path: &Path) -> Result<Facts> {
-    let path = path.to_str().context("the path is not valid UTF-8")?;
-    // SAFETY: As in `Video::open`.
-    unsafe {
-        let url = NSURL::fileURLWithPath(&NSString::from_str(path));
-        let asset = AVURLAsset::URLAssetWithURL_options(&url, None);
-        #[allow(deprecated)]
-        let track = asset
-            .tracksWithMediaType(AVMediaTypeVideo.context("AVFoundation is unavailable")?)
-            .firstObject()
-            .context("the file has no video track")?;
-        let size = track.naturalSize();
-        // A video recorded in portrait is stored on its side.
-        let turned = track.preferredTransform();
-        let side = |x: f64, y: f64| (x * size.width + y * size.height).abs().round() as u32;
-        #[allow(deprecated)]
-        let range = track.timeRange();
-        Ok(Facts {
-            size: (side(turned.a, turned.c), side(turned.b, turned.d)),
-            frame_rate: track.nominalFrameRate(),
-            seconds: range.start.seconds() + range.duration.seconds(),
-        })
     }
 }
 

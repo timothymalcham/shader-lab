@@ -1,34 +1,29 @@
-//! The window: the asset on the left, the shader's code on the right.
+//! The window: the asset in the preview on the left, the shader's code on the right.
 
 use crate::{
-    library::Library,
-    looks::{self, Look},
+    library::{self, Library},
     presets::{self, Preset},
-    render::{
-        self, Ask, AssetInfo, Command, Cue, Event, Exported, PassSource, Pixel, Renderer, Strip,
-        Trim,
-    },
-    sequence::{self, Plan, Problem, edit},
+    render::{self, Ask, AssetInfo, Command, Cue, Event, Exported, Pixel, Renderer, Strip, Trim},
     session::{self, Session},
     shader::{self, CompileError, Param, ParamKind},
-    strip::{Edge, Layout, Spot},
     video::Range,
 };
 use anyhow::{Context as _, Result};
 use gpui::{
-    Anchor, AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase, DragMoveEvent, Entity,
-    ExternalPaths, FocusHandle, Focusable as _, HoverListenerMode, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, NativeView, PathPromptOptions, PinchEvent, Pixels, Point, Rgba,
-    ScrollEvent, SharedString, Stateful, Subscription, Task, Window, actions, canvas, div,
-    prelude::*, px, relative,
+    Anchor, AnyElement, App, Context, DispatchPhase, Entity, ExternalPaths, FocusHandle,
+    HoverListenerMode, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NativeView,
+    PathPromptOptions, PinchEvent, Pixels, Point, Rgba, ScrollEvent, SharedString, Subscription,
+    Task, Window, actions, canvas, div, prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
-    input::{Editor, EditorState, Input, InputEvent, InputState, Position, Redo, TabSize, Undo},
+    input::{Editor, EditorState, Input, InputEvent, InputState, Position, TabSize},
     menu::{DropdownMenu as _, PopupMenuItem},
     resizable::{h_resizable, resizable_panel},
+    searchable_list::{SearchableListItem, SearchableVec},
+    select::{Select, SelectEvent, SelectState},
     slider::{Slider, SliderEvent, SliderState},
     switch::Switch,
 };
@@ -51,9 +46,8 @@ actions!(
         PreviousShader,
         NextAsset,
         PreviousAsset,
-        OpenAsset,
+        UploadAsset,
         NewShader,
-        NewSequence,
         TogglePause,
         StepForward,
         StepBack,
@@ -69,54 +63,46 @@ actions!(
         TrimStart,
         TrimEnd,
         TrimClear,
-        CutClip,
-        RemoveClip,
-        UndoClip,
-        RedoClip,
         Quit
     ]
 );
 
 /// How long the editor is left alone before its text is written to the shader's file.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
-const LIST_WIDTH: f32 = 168.;
+/// How long the status has something to say that is not about the asset.
+const NOTE_TIME: Duration = Duration::from_secs(4);
+/// How tall the bar at the top of either side is, in points.
+const BAR_HEIGHT: f32 = 48.0;
 
-/// One shader of the chain the asset is drawn through.
-struct ChainPass {
-    path: PathBuf,
-    /// The shader's text as the preview last got it.
-    source: String,
-    /// The pass's own parameter values, which a pass of a look has. Its sliders change these
-    /// and leave the shader's file alone. A pass without them follows the file.
-    values: Option<Vec<(String, String)>>,
-    /// Whether the pass is switched off: it keeps its place, and the picture skips it.
-    off: bool,
+/// How near the pointer has to be to an end of the kept part to take hold of it.
+const GRIP_REACH: f32 = 6.0;
+/// How much of the bottom of the preview a video's timeline takes, in points.
+const TIMELINE_HEIGHT: f32 = 24.0;
+/// How far from the sides of the preview the timeline's line starts and ends.
+const TIMELINE_INSET: f32 = 12.0;
+
+/// A file as a dropdown lists it.
+#[derive(Clone)]
+struct Choice {
+    name: SharedString,
+    /// `None` is the test card.
+    path: Option<PathBuf>,
 }
 
-impl ChainPass {
-    fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            source: String::new(),
-            values: None,
-            off: false,
-        }
+impl SearchableListItem for Choice {
+    type Value = Option<PathBuf>;
+
+    fn title(&self) -> SharedString {
+        self.name.clone()
     }
 
-    /// The shader's parameters with the values this pass has for them.
-    fn params(&self) -> Vec<Param> {
-        let mut params = shader::parse_params(&self.source).unwrap_or_default();
-        if let Some(values) = &self.values {
-            shader::set_values(&mut params, values);
-        }
-        params
-    }
-
-    /// The path in `assets/` of the second picture this pass reads, if its shader reads one.
-    fn texture(&self) -> Option<String> {
-        shader::chosen_texture(&self.source, self.values.as_deref().unwrap_or_default())
+    fn value(&self) -> &Self::Value {
+        &self.path
     }
 }
+
+type Choices = SearchableVec<Choice>;
+type Dropdown = Entity<SelectState<Choices>>;
 
 /// Where saving the picture to a file stands.
 enum Export {
@@ -147,118 +133,6 @@ struct Track {
     left: Pixels,
     width: Pixels,
 }
-
-/// A clip in the strip as it is written there.
-struct ClipLabel {
-    name: String,
-    look: Option<String>,
-    /// The transition to the next clip.
-    change: Option<String>,
-}
-
-/// A clip or a transition of the strip that is held by the pointer.
-struct Hold {
-    spot: Spot,
-    /// The edge that is being moved. `None` moves the whole clip.
-    edge: Option<Edge>,
-    /// The sequence as it was when the clip was taken hold of, which every move goes by.
-    text: String,
-    layout: Layout,
-    /// Where the strip is in the window.
-    bounds: Bounds<Pixels>,
-    /// Where the pointer took hold.
-    grabbed_at: Point<Pixels>,
-    /// The gap the clip would be put in.
-    gap: Option<usize>,
-    /// The sequence with the edge where it is now.
-    trimmed: Option<String>,
-    /// Where the pointer has gone while the preview was busy with the last move.
-    waiting: Option<Pixels>,
-}
-
-/// A file from the list of assets on its way to the strip, and the name that goes with the
-/// pointer.
-#[derive(Clone)]
-struct AssetDrag {
-    path: PathBuf,
-    name: String,
-}
-
-impl Render for AssetDrag {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        dragged(&self.name, cx)
-    }
-}
-
-/// A shader from the list on its way to a gap in the strip, to be the transition there.
-#[derive(Clone)]
-struct ChangeDrag {
-    name: String,
-    /// How long it takes by itself.
-    seconds: f64,
-}
-
-impl Render for ChangeDrag {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        dragged(&self.name, cx)
-    }
-}
-
-/// A look, or a shader by itself, on its way to a clip in the strip or to all of it.
-#[derive(Clone)]
-struct LookDrag {
-    name: String,
-    /// How a clip names it.
-    look: String,
-}
-
-impl Render for LookDrag {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        dragged(&self.name, cx)
-    }
-}
-
-/// What the sliders under the text of a sequence set: a transition, or a shader of the look of
-/// a clip or of the whole sequence.
-struct Target<'a> {
-    spot: Spot,
-    /// What the names of its lines start with.
-    prefix: String,
-    /// Its parameters without what the sequence sets.
-    params: Vec<Param>,
-    values: &'a [(String, String)],
-}
-
-/// The name of what is dragged, at the pointer.
-fn dragged(name: &str, cx: &App) -> gpui::Div {
-    let theme = cx.theme();
-    div()
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.popover)
-        .text_color(theme.popover_foreground)
-        .text_xs()
-        .child(name.to_string())
-}
-
-/// How long the status has something to say about a key that did nothing.
-const NOTE_TIME: Duration = Duration::from_secs(3);
-/// How tall the strip of a sequence's clips is, in points.
-const STRIP_HEIGHT: f32 = 44.0;
-/// How tall the bar under it is that has the look of the whole sequence.
-const WHOLE_HEIGHT: f32 = 20.0;
-/// How far a clip has to be pulled before it leaves its place.
-const PULL: f32 = 4.0;
-
-/// How near the pointer has to be to an end of the kept part to take hold of it.
-const GRIP_REACH: f32 = 6.0;
-/// How much of the bottom of the preview a video's timeline takes, in points.
-const TIMELINE_HEIGHT: f32 = 24.0;
-/// How far from the sides of the preview the timeline's line starts and ends.
-const TIMELINE_INSET: f32 = 12.0;
 
 /// A kind of file an export writes.
 #[derive(Clone, Copy, PartialEq)]
@@ -324,63 +198,16 @@ impl Control {
 
 pub struct Lab {
     library: Library,
-    /// Assets opened from outside `assets/`, which last until the app quits.
-    opened_assets: Vec<PathBuf>,
+    /// `None` when there are no shaders, which shows the asset as it is.
     shader: Option<PathBuf>,
-    /// `None` shows the test card, or the sequence if one is open.
+    /// `None` shows the test card.
     asset: Option<PathBuf>,
+    shaders: Dropdown,
+    assets: Dropdown,
 
-    /// The sequence in the preview.
-    sequence: Option<PathBuf>,
-    /// Whether the editor has the sequence's text, and not a shader's. The chain is empty
-    /// then, and one with shaders in it is drawn over the whole sequence.
-    sequence_open: bool,
-    /// The chain that was open before the sequence's text, with the pass being edited and the
-    /// look. It comes back with the next asset.
-    set_aside: Option<(Vec<ChainPass>, usize, Option<String>)>,
-    /// The sequence as the preview last got it.
-    plan: Option<Plan>,
-    /// The id of the newest version of the sequence, and that of the one before it was opened.
-    sequence_id: u64,
-    sequence_since: u64,
-    /// Whether the preview has shown the sequence, in this version or an earlier one.
-    sequence_shown: bool,
-    /// What keeps the newest version from being played.
-    problems: Vec<Problem>,
-    /// Where the clips are in the version of the sequence that `layout_id` tells, for the strip.
-    layout: Option<Layout>,
-    layout_id: u64,
-    labels: Vec<ClipLabel>,
-    /// The clip or the transition of the strip that was last clicked. The sliders under the
-    /// text of a sequence are those of the transition, or of the clip's look, or of the look
-    /// over all of it.
-    spot: Option<Spot>,
-    /// The shader of that look that has its sliders shown.
-    look_pass: usize,
-    /// The look of the whole sequence, as the labels are of the clips.
-    whole_look: Option<String>,
-    hold: Option<Hold>,
-    /// The gap that a file or a shader being dragged over the strip would go in.
-    drop_gap: Option<usize>,
-    /// The clip that a look being dragged over the strip would go on.
-    drop_clip: Option<usize>,
-    /// The slider that was moved on while the preview was busy with its last move.
-    param_waiting: Option<usize>,
-    /// Why a key did nothing, in the place of the status for a while.
-    note: Option<&'static str>,
+    /// What is told in the place of the status for a while.
+    note: Option<SharedString>,
     note_over: Option<Task<()>>,
-    /// What the strip changed while the editor had a shader's text, before and after, and what
-    /// of it was undone. The editor keeps the rest among its own changes.
-    strip_edits: Vec<(String, String)>,
-    strip_undone: Vec<(String, String)>,
-    strip_focus: FocusHandle,
-
-    /// The shaders the asset is drawn through, in order. `shader` is the one at `pass`.
-    chain: Vec<ChainPass>,
-    /// The pass whose shader is in the editor.
-    pass: usize,
-    /// The shader of another pass that does not compile.
-    chain_error: Option<String>,
 
     editor: Entity<EditorState>,
     /// The selected shader's file as this app last read or wrote it, which tells an edit made
@@ -405,10 +232,6 @@ pub struct Lab {
     presets: Vec<Preset>,
     /// Where the name of a preset to save is typed.
     preset_name: Entity<InputState>,
-    looks: Vec<Look>,
-    /// The look that was last opened or saved, which saving without a name replaces.
-    look: Option<String>,
-    look_name: Entity<InputState>,
     /// Where what is open is kept for the next time the app starts.
     session_path: PathBuf,
     /// The session as it was last written, or is about to be.
@@ -492,15 +315,33 @@ impl Lab {
                 })
                 .soft_wrap(false)
         });
-        let look_name = cx.new(|cx| InputState::new(window, cx).placeholder("Look name"));
-        let looks = looks::load_all(&library.looks_dir);
+        let mut dropdown = |choices: Choices| {
+            cx.new(|cx| SelectState::new(choices, None, window, cx).searchable(true))
+        };
+        let shaders = dropdown(shader_choices(&library));
+        let assets = dropdown(asset_choices(&library));
         let subscriptions = vec![
             cx.subscribe_in(
-                &look_name,
+                &shaders,
                 window,
-                |this, _, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) {
-                        this.save_look(window, cx);
+                |this, _, event: &SelectEvent<Choices>, window, cx| {
+                    let SelectEvent::Confirm(Some(path)) = event else {
+                        return;
+                    };
+                    if *path != this.shader {
+                        this.select_shader(path.clone(), window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &assets,
+                window,
+                |this, _, event: &SelectEvent<Choices>, window, cx| {
+                    let SelectEvent::Confirm(Some(path)) = event else {
+                        return;
+                    };
+                    if *path != this.asset {
+                        this.select_asset(path.clone(), window, cx);
                     }
                 },
             ),
@@ -555,35 +396,12 @@ impl Lab {
 
         let mut this = Self {
             library,
-            opened_assets: Vec::new(),
             shader: None,
             asset: None,
-            sequence: None,
-            sequence_open: false,
-            set_aside: None,
-            plan: None,
-            sequence_id: 0,
-            sequence_since: 0,
-            sequence_shown: false,
-            problems: Vec::new(),
-            layout: None,
-            layout_id: 0,
-            labels: Vec::new(),
-            spot: None,
-            look_pass: 0,
-            whole_look: None,
-            hold: None,
-            drop_gap: None,
-            drop_clip: None,
-            param_waiting: None,
+            shaders,
+            assets,
             note: None,
             note_over: None,
-            strip_edits: Vec::new(),
-            strip_undone: Vec::new(),
-            strip_focus: cx.focus_handle(),
-            chain: Vec::new(),
-            pass: 0,
-            chain_error: None,
             editor,
             on_disk: String::new(),
             unsaved: false,
@@ -598,9 +416,6 @@ impl Lab {
             params: Vec::new(),
             presets: Vec::new(),
             preset_name,
-            looks,
-            look: None,
-            look_name,
             session_path: session::path(root),
             session: String::new(),
             session_save: None,
@@ -629,91 +444,50 @@ impl Lab {
             _watcher: watcher,
             _subscriptions: subscriptions,
         };
-        match session::load(root) {
-            Some(session) => this.restore(session, window, cx),
-            None => this.select_asset(this.library.assets.first().cloned(), window, cx),
-        }
-        if this.chain.is_empty()
-            && !this.sequence_open
-            && let Some(shader) = this.library.shaders.first().cloned()
-        {
-            this.select_shader(shader, window, cx);
-        }
+        this.restore(session::load(root), window, cx);
         this.session = session::format(&this.session_now());
         this.focus_handle.focus(window, cx);
         Ok(this)
     }
 
-    fn assets(&self) -> impl Iterator<Item = &PathBuf> {
-        self.library.assets.iter().chain(&self.opened_assets)
-    }
-
-    /// Puts a shader in the place of the one being edited.
-    fn select_shader(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens a shader in the editor and draws the asset through it.
+    fn select_shader(
+        &mut self,
+        path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.write_unsaved(cx);
-        let pass = ChainPass::new(path);
-        if self.chain.len() < 2 {
-            self.look = None;
-        }
-        match self.chain.get_mut(self.pass) {
-            Some(place) => *place = pass,
-            None => {
-                self.chain = vec![pass];
-                self.pass = 0;
-            }
-        }
-        // A lone shader starts its clock again, as a different picture.
-        self.edit_pass(self.pass, self.chain.len() == 1, window, cx);
-    }
-
-    /// Adds a shader to the chain, after the one being edited.
-    fn add_pass(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.write_unsaved(cx);
-        let index = (self.pass + 1).min(self.chain.len());
-        self.chain.insert(index, ChainPass::new(path));
-        self.edit_pass(index, false, window, cx);
-    }
-
-    fn select_pass(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index != self.pass && index < self.chain.len() {
-            self.write_unsaved(cx);
-            self.edit_pass(index, false, window, cx);
-        }
-    }
-
-    fn remove_pass(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chain.len() < 2 || index >= self.chain.len() {
-            return;
-        }
-        self.chain.remove(index);
-        if index == self.pass {
-            self.write_unsaved(cx);
-            self.edit_pass(index.min(self.chain.len() - 1), false, window, cx);
-        } else {
-            if index < self.pass {
-                self.pass -= 1;
-            }
-            self.compile(self.editor.read(cx).value().to_string(), false);
-            cx.notify();
-        }
-    }
-
-    /// Swaps a pass with the one before it.
-    fn move_pass_up(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index == 0 || index >= self.chain.len() {
-            return;
-        }
-        self.chain.swap(index - 1, index);
-        if self.pass == index {
-            self.pass -= 1;
-        } else if self.pass == index - 1 {
-            self.pass += 1;
-        }
-        self.compile(self.editor.read(cx).value().to_string(), false);
+        let source = path
+            .as_ref()
+            .map(|path| std::fs::read_to_string(path).unwrap_or_default());
+        self.on_disk = source.clone().unwrap_or_default();
+        self.editor.update(cx, |editor, cx| {
+            editor.set_value(self.on_disk.clone(), window, cx)
+        });
+        self.presets = path.as_deref().map(presets::load).unwrap_or_default();
+        // The sliders of the last one go now: this one may not compile.
+        self.params.clear();
+        self._param_subscriptions.clear();
+        self.error = None;
+        self.shaders.update(cx, |shaders, cx| {
+            shaders.set_selected_value(&path, window, cx);
+        });
+        self.shader = path;
+        self.compile(source, true);
         cx.notify();
     }
 
-    /// Switches a pass off, or on again.
+    fn select_asset(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.assets.update(cx, |assets, cx| {
+            assets.set_selected_value(&path, window, cx);
+        });
+        self.asset = path.clone();
+        self.asset_error = None;
+        self.renderer.send(Command::Asset(path));
+        cx.notify();
+    }
+
     /// Tells the renderer where the pointer is in the preview, for shaders that follow it.
     fn point(&mut self, position: Point<Pixels>, down: bool, window: &Window) {
         // A drag moves the picture, which only goes anywhere when it is zoomed in.
@@ -749,170 +523,6 @@ impl Lab {
         });
     }
 
-    fn toggle_pass(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(pass) = self.chain.get_mut(index) {
-            pass.off = !pass.off;
-            self.compile(self.editor.read(cx).value().to_string(), false);
-            cx.notify();
-        }
-    }
-
-    /// Opens a pass's shader in the editor.
-    fn edit_pass(
-        &mut self,
-        index: usize,
-        restart: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let path = self.chain[index].path.clone();
-        let source = std::fs::read_to_string(&path).unwrap_or_default();
-        let from_sequence = std::mem::take(&mut self.sequence_open);
-        self.set_aside = None;
-        self.editor.update(cx, |editor, cx| {
-            if from_sequence {
-                editor.set_highlighter("wgsl", cx);
-            }
-            editor.set_value(source.clone(), window, cx)
-        });
-        self.on_disk = source.clone();
-        self.presets = presets::load(&path);
-        self.shader = Some(path);
-        self.pass = index;
-        self.compile(source, restart);
-        cx.notify();
-    }
-
-    fn select_asset(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        self.write_unsaved(cx);
-        self.sequence = None;
-        self.plan = None;
-        self.problems.clear();
-        self.clear_strip();
-        // The text of the sequence goes with it, and the shaders from before are back.
-        if self.sequence_open {
-            let (mut chain, mut pass, look) = self.set_aside.take().unwrap_or_default();
-            chain.retain(|pass| pass.path.exists());
-            if chain.is_empty() {
-                chain.extend(self.library.shaders.first().cloned().map(ChainPass::new));
-            }
-            pass = pass.min(chain.len().saturating_sub(1));
-            self.chain = chain;
-            self.look = look;
-            if self.chain.is_empty() {
-                self.sequence_open = false;
-            } else {
-                self.edit_pass(pass, true, window, cx);
-            }
-        }
-        self.asset = path.clone();
-        self.asset_error = None;
-        self.renderer.send(Command::Asset(path));
-        cx.notify();
-    }
-
-    /// Shows a sequence as its file has it, and puts its text in the editor.
-    fn open_sequence(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.write_unsaved(cx);
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        if !self.chain.is_empty() {
-            let chain = std::mem::take(&mut self.chain);
-            self.set_aside = Some((chain, self.pass, self.look.take()));
-        }
-        self.pass = 0;
-        self.look = None;
-        self.shader = None;
-        self.chain_error = None;
-        self.params.clear();
-        self._param_subscriptions.clear();
-        self.presets.clear();
-        self.asset = None;
-        self.asset_error = None;
-        self.sequence_open = true;
-        let another = self.sequence.as_ref() != Some(&path);
-        self.sequence = Some(path);
-        self.editor.update(cx, |editor, cx| {
-            editor.set_highlighter("sequence", cx);
-            editor.set_value(text.clone(), window, cx)
-        });
-        self.on_disk = text.clone();
-        self.compile(String::new(), another);
-        if another {
-            self.plan = None;
-            self.clear_strip();
-            self.sequence_shown = false;
-            self.sequence_since = self.sequence_id;
-        }
-        self.show_sequence(&text, cx);
-        self.show_target(window, cx);
-        cx.notify();
-    }
-
-    /// Has the preview play the sequence as `text` describes it, if it is not doing so.
-    fn show_sequence(&mut self, text: &str, cx: &mut Context<Self>) {
-        match sequence::read(text, &self.library) {
-            Ok(plan) => {
-                if self.plan.as_ref() != Some(&plan) {
-                    self.sequence_id += 1;
-                    self.renderer.send(Command::Sequence {
-                        plan: Box::new(plan.clone()),
-                        id: self.sequence_id,
-                        restart: !self.sequence_shown,
-                    });
-                    self.plan = Some(plan);
-                }
-                self.tell_problems(Vec::new(), cx);
-            }
-            Err(problems) => {
-                // What the preview has to say of an earlier version is of no use now.
-                self.sequence_id += 1;
-                self.plan = None;
-                if edit::clips(text) == 0 {
-                    self.layout = None;
-                    self.labels.clear();
-                    self.whole_look = None;
-                }
-                if !self.sequence_shown {
-                    self.renderer.send(Command::Asset(None));
-                }
-                self.tell_problems(problems, cx);
-            }
-        }
-    }
-
-    /// Shows what is wrong with the sequence, under its text if that is in the editor.
-    fn tell_problems(&mut self, problems: Vec<Problem>, cx: &mut Context<Self>) {
-        self.problems = problems;
-        if !self.sequence_open {
-            return;
-        }
-        let text = self.editor.read(cx).value().to_string();
-        // The whole of a problem's line, without the space around what is on it.
-        let range = |line: usize| {
-            let content = text.lines().nth(line.saturating_sub(1)).unwrap_or_default();
-            let start = content.as_ptr() as usize - text.as_ptr() as usize;
-            let indent = content.len() - content.trim_start().len();
-            start + indent..start + content.trim_end().len().max(indent)
-        };
-        let marks = self
-            .problems
-            .iter()
-            .map(|problem| (range(problem.line), problem.message.clone()))
-            .collect::<Vec<_>>();
-        self.error = self.problems.first().map(|first| CompileError {
-            message: self
-                .problems
-                .iter()
-                .map(|problem| format!("line {}: {}", problem.line, problem.message))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            line: Some(first.line as u32),
-            range: None,
-        });
-        self.mark(marks, cx);
-        cx.notify();
-    }
-
     /// Underlines parts of the editor's text, each with what is wrong with it.
     fn mark(&self, marks: Vec<(std::ops::Range<usize>, String)>, cx: &mut Context<Self>) {
         self.editor.update(cx, |editor, cx| {
@@ -931,37 +541,11 @@ impl Lab {
         });
     }
 
-    fn new_sequence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let path = self.library.unused_sequence_path();
-        if std::fs::write(&path, sequence::template(&self.library)).is_ok() {
-            self.library.rescan();
-            self.open_sequence(path, window, cx);
-        }
-    }
-
-    /// Shows the chain, with `source` as the text of the shader being edited.
-    fn compile(&mut self, source: String, restart: bool) {
-        // A shader on its own has no switch, so it cannot be left off.
-        if let [only] = &mut self.chain[..] {
-            only.off = false;
-        }
-        // Every pass that uses the shader gets the edit.
-        for pass in &mut self.chain {
-            if Some(&pass.path) == self.shader.as_ref() {
-                pass.source = source.clone();
-            }
-        }
+    /// Has the preview draw the asset through a shader, or with `None` as it is.
+    fn compile(&mut self, source: Option<String>, restart: bool) {
         self.compile_id += 1;
-        self.renderer.send(Command::Chain {
-            passes: self
-                .chain
-                .iter()
-                .map(|pass| PassSource {
-                    source: pass.source.clone(),
-                    values: pass.values.clone().unwrap_or_default(),
-                    off: pass.off,
-                })
-                .collect(),
+        self.renderer.send(Command::Shader {
+            source,
             id: self.compile_id,
             restart,
         });
@@ -973,11 +557,7 @@ impl Lab {
         if !std::mem::take(&mut self.unsaved) {
             return;
         }
-        let open = match self.sequence_open {
-            true => &self.sequence,
-            false => &self.shader,
-        };
-        let Some(path) = open else {
+        let Some(path) = &self.shader else {
             return;
         };
         let source = self.editor.read(cx).value().to_string();
@@ -1000,14 +580,11 @@ impl Lab {
 
     /// Shows the editor's text at once, and writes it to the file when edits pause.
     fn source_changed(&mut self, cx: &mut Context<Self>) {
-        let source = self.editor.read(cx).value().to_string();
-        if self.sequence_open {
-            self.show_sequence(&source, cx);
-        } else if self.shader.is_some() {
-            self.compile(source, false);
-        } else {
+        if self.shader.is_none() {
             return;
         }
+        let source = self.editor.read(cx).value().to_string();
+        self.compile(Some(source), false);
         self.unsaved = true;
         self.save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
@@ -1030,85 +607,27 @@ impl Lab {
                 self.sound_kept(kept, cx);
                 return;
             }
-            Event::Chain { id, results } => {
-                // The text in the editor is not a shader's while a sequence's is.
-                if id != self.compile_id || self.sequence_open {
+            Event::Shader { id, result } => {
+                if id != self.compile_id {
                     return;
                 }
-                self.chain_error = results
-                    .iter()
-                    .zip(&self.chain)
-                    .enumerate()
-                    .find(|(index, (result, pass))| {
-                        *index != self.pass && !pass.off && result.is_err()
-                    })
-                    .map(|(_, (_, pass))| self.library.shader_name(&pass.path));
-                match results.into_iter().nth(self.pass) {
-                    Some(Ok(params)) => {
-                        self.error = None;
+                self.error = match result {
+                    Ok(params) => {
                         self.set_params(params, window, cx);
+                        None
                     }
-                    Some(Err(error)) => self.error = Some(error),
-                    None => self.error = None,
-                }
+                    Err(error) => Some(error),
+                };
                 let marks = self.error.iter().filter_map(|error| {
                     let summary = error.message.lines().next().unwrap_or_default();
                     Some((error.range.clone()?, summary.to_string()))
                 });
                 self.mark(marks.collect(), cx);
             }
-            Event::Sequence {
-                id,
-                problems,
-                layout,
-            } => {
-                if self.sequence.is_none() || id <= self.sequence_since {
-                    return;
-                }
-                self.sequence_shown |= problems.is_empty();
-                if id != self.sequence_id {
-                    return;
-                }
-                if let (Some(layout), Some(plan)) = (layout, &self.plan) {
-                    let name = |path: &Path| self.library.asset_name(path);
-                    self.labels = plan
-                        .clips
-                        .iter()
-                        .map(|clip| ClipLabel {
-                            name: name(&clip.path),
-                            look: clip.look.as_ref().map(|look| look.name.clone()),
-                            change: clip.change.as_ref().map(|change| change.shader.clone()),
-                        })
-                        .collect();
-                    self.whole_look = plan.look.as_ref().map(|look| look.name.clone());
-                    self.spot = self.spot.filter(|spot| match spot {
-                        Spot::Whole => plan.look.is_some(),
-                        Spot::Clip(index) => *index < layout.places.len(),
-                        Spot::Change(index) => layout.change(*index).is_some(),
-                    });
-                    self.layout = Some(layout);
-                    self.layout_id = id;
-                }
-                if !problems.is_empty() {
-                    // The same text is worth another try, as when a file has come back.
-                    self.plan = None;
-                }
-                self.tell_problems(problems, cx);
-                if let Some(x) = self.hold.as_mut().and_then(|hold| hold.waiting.take()) {
-                    self.pull_edge(x, cx);
-                }
-                match self.param_waiting.take() {
-                    Some(index) => self.show_param(index, cx),
-                    None => self.show_target(window, cx),
-                }
-            }
             Event::Now(ask, time) => self.answer(ask, time, window, cx),
             Event::Asset(Ok(info)) => {
                 self.asset_info = Some(info);
-                // A sequence comes again with every change to it, and stays where it is.
-                if self.sequence.is_none() {
-                    self.position = 0.0;
-                }
+                self.position = 0.0;
                 self.grip = None;
                 self.asset_error = None;
             }
@@ -1320,25 +839,9 @@ impl Lab {
         });
     }
 
-    /// The part of the video, or of the sequence, that the numbers of the sliders move over:
-    /// when it starts and how long it is, in seconds. `None` over a picture, which has no
-    /// playhead to put a point at.
+    /// The part of the video that the numbers of the sliders move over: when it starts and how
+    /// long it is, in seconds. `None` over a picture, which has no playhead to put a point at.
     fn span(&self) -> Option<(f64, f64)> {
-        let clip = match self.spot.filter(|_| self.sequence_open) {
-            Some(Spot::Clip(index)) => {
-                let place = self.layout.as_ref()?.places.get(index)?;
-                Some((place.start, place.frames))
-            }
-            Some(Spot::Change(index)) => {
-                let (start, end) = self.layout.as_ref()?.change(index)?;
-                Some((start, end - start))
-            }
-            Some(Spot::Whole) | None => None,
-        };
-        if let Some((start, frames)) = clip {
-            let rate = f64::from(self.layout.as_ref()?.rate);
-            return Some((f64::from(start) / rate, f64::from(frames.max(1)) / rate));
-        }
         let start = self.trim.0.unwrap_or(0.0);
         let end = self.trim.1.or(self.asset_info?.video_seconds)?;
         (end > start).then_some((start, end - start))
@@ -1359,14 +862,9 @@ impl Lab {
     /// Does what the time of the frame on screen was asked for.
     fn answer(&mut self, ask: Ask, time: f64, window: &mut Window, cx: &mut Context<Self>) {
         let (index, moved) = match ask {
-            Ask::Cut => return self.cut_clip(time, window, cx),
             Ask::AddPoint(param) => (param, None),
             Ask::MovePoint { param, point } => (param, Some(point)),
         };
-        // The clips may be changing places right now.
-        if self.sequence_open && self.layout_now().is_none() {
-            return;
-        }
         let Some((start, length)) = self.span() else {
             return;
         };
@@ -1385,11 +883,7 @@ impl Lab {
         let since = time - start;
         let note = match () {
             _ if since < -near || since > length + near => {
-                Some(match self.spot.filter(|_| self.sequence_open) {
-                    Some(Spot::Clip(_)) => "The playhead is not in this clip",
-                    Some(Spot::Change(_)) => "The playhead is not in this transition",
-                    _ => "The playhead is not between In and Out",
-                })
+                Some("The playhead is not between In and Out")
             }
             _ if since < near => Some("The first slider is for the start"),
             _ if since > length - near => Some("The second slider is for the end"),
@@ -1444,6 +938,11 @@ impl Lab {
         cx.notify();
     }
 
+    fn go_to(&mut self, time: f64) {
+        self.position = time;
+        self.renderer.send(Command::Seek(time));
+    }
+
     /// Shows a parameter's new value in the preview, without touching the shader's text.
     /// Returns whether the value is a new one.
     fn set_kind(&mut self, index: usize, kind: ParamKind, cx: &mut Context<Self>) -> bool {
@@ -1454,52 +953,18 @@ impl Lab {
             return false;
         }
         param.kind = kind;
-        if self.sequence_open {
-            self.show_param(index, cx);
-            cx.notify();
-            return true;
-        }
         let params = self
             .params
             .iter()
             .map(|(param, _)| param.clone())
             .collect::<Vec<_>>();
-        match self.chain.get_mut(self.pass) {
-            // A pass of a look keeps the value to itself.
-            Some(pass) if pass.values.is_some() => {
-                pass.values = Some(shader::values_of(&params, pass.texture()));
-                self.renderer.send(Command::Params {
-                    pass: self.pass,
-                    params,
-                });
-            }
-            // The value is on its way to the shader's file, which other passes follow too.
-            _ => {
-                for (pass, _) in self.chain.iter().enumerate().filter(|(_, pass)| {
-                    pass.values.is_none() && Some(&pass.path) == self.shader.as_ref()
-                }) {
-                    let params = params.clone();
-                    self.renderer.send(Command::Params { pass, params });
-                }
-            }
-        }
+        self.renderer.send(Command::Params(params));
         cx.notify();
         true
     }
 
     /// Makes a parameter's value its default in the shader's text, which is what saves it.
     fn write_param(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sequence_open {
-            self.param_waiting = None;
-            if let Some(text) = self.param_text(index, cx) {
-                self.change_sequence(text, window, cx);
-            }
-            return;
-        }
-        // A pass of a look has its values in the look, not in the shader.
-        if self.pass_has_own_values() {
-            return;
-        }
         let Some((param, _)) = self.params.get(index) else {
             return;
         };
@@ -1520,35 +985,21 @@ impl Lab {
         self.replace_in_source(declared.value_range, text, window, cx);
     }
 
-    /// Has the selected pass read another second picture: a path in `assets/`. Like the value
-    /// of a parameter, it goes into the look when the pass is of one, and otherwise into the
-    /// shader's file.
+    /// Has the shader read another second picture: a path in `assets/`.
     fn set_texture(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sequence_open {
-            if let (Some((spot, _, look)), Some(text)) =
-                (self.selected_pass(), self.sequence_text(cx))
-                && self.second().as_ref() != Some(&name)
-            {
-                let line = format!("{}.{}", look.key, shader::TEXTURE);
-                let text = edit::put(&text, spot, &line, &name);
-                self.change_sequence(text, window, cx);
-            }
-            return;
-        }
         let source = self.editor.read(cx).value().to_string();
-        let Some(pass) = self.chain.get_mut(self.pass) else {
-            return;
-        };
-        if pass.texture().as_ref() == Some(&name) {
-            return;
-        }
-        if pass.values.is_some() {
-            pass.values = Some(shader::values_of(&pass.params(), Some(name)));
-            self.compile(source, false);
-            cx.notify();
-        } else if let Ok(Some(declared)) = shader::parse_texture(&source) {
+        if let Ok(Some(declared)) = shader::parse_texture(&source)
+            && declared.name != name
+        {
             self.replace_in_source(declared.name_range, name, window, cx);
         }
+    }
+
+    /// The second picture of the shader, if it reads one.
+    fn second(&self, cx: &App) -> Option<String> {
+        let source = self.editor.read(cx).value();
+        let declared = shader::parse_texture(&source).ok()??;
+        Some(declared.name)
     }
 
     /// Replaces a part of the shader's text, which shows and saves it.
@@ -1578,101 +1029,47 @@ impl Lab {
         self.source_changed(cx);
     }
 
-    fn pass_has_own_values(&self) -> bool {
-        self.chain
-            .get(self.pass)
-            .is_some_and(|pass| pass.values.is_some())
-    }
-
-    /// The chain as a look would hold it: each pass's shader and the values it has.
-    fn look_passes(&self) -> Vec<looks::Pass> {
-        self.chain
-            .iter()
-            .map(|pass| looks::Pass {
-                shader: self.library.shader_name(&pass.path),
-                off: pass.off,
-                values: Some(shader::values_of(&pass.params(), pass.texture())),
-            })
-            .collect()
-    }
-
-    /// The chain that a look or a session describes. Shaders that are no longer in the
-    /// library are left out.
-    fn chain_of(&self, passes: &[looks::Pass]) -> Vec<ChainPass> {
-        passes
-            .iter()
-            .filter_map(|saved| {
-                let path = self
-                    .library
-                    .shaders
-                    .iter()
-                    .find(|path| self.library.shader_name(path) == saved.shader)?;
-                Some(ChainPass {
-                    path: path.clone(),
-                    source: std::fs::read_to_string(path).ok()?,
-                    values: saved.values.clone(),
-                    off: saved.off,
-                })
-            })
-            .collect()
-    }
-
     /// What is open, as the next start of the app is to find it.
     fn session_now(&self) -> Session {
         Session {
-            sequence: self
-                .sequence
+            asset: self
+                .asset
                 .as_ref()
-                .map(|path| self.library.sequence_name(path)),
-            asset: self.asset.as_ref().map(|path| {
-                path.strip_prefix(&self.library.assets_dir)
-                    .unwrap_or(path)
-                    .to_string_lossy()
-                    .into_owned()
-            }),
-            look: self.look.clone(),
-            editing: self.pass,
+                .map(|path| self.library.asset_name(path)),
+            shader: self
+                .shader
+                .as_ref()
+                .map(|path| self.library.shader_name(path)),
             still_seconds: Some(self.still_seconds),
             export_size: self.export_size,
             muted: self.muted,
-            passes: self
-                .chain
-                .iter()
-                .map(|pass| looks::Pass {
-                    shader: self.library.shader_name(&pass.path),
-                    off: pass.off,
-                    values: pass.values.clone(),
-                })
-                .collect(),
         }
     }
 
     /// Opens what was open when the app last ran, as far as it is still there.
-    fn restore(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
-        let asset = match &session.asset {
-            // A path outside `assets/` is a whole one, which joining leaves as it is.
-            Some(name) => {
-                let path = self.library.assets_dir.join(name);
-                match path.is_file() && render::is_asset(&path) {
-                    true => {
-                        if !self.library.assets.contains(&path) {
-                            self.opened_assets.push(path.clone());
-                        }
-                        Some(path)
-                    }
-                    false => self.library.assets.first().cloned(),
-                }
-            }
-            None => None,
+    fn restore(&mut self, session: Option<Session>, window: &mut Window, cx: &mut Context<Self>) {
+        let assets = &self.library.assets;
+        let asset = match &session {
+            // It was the test card.
+            Some(Session { asset: None, .. }) => None,
+            session => session
+                .as_ref()
+                .and_then(|session| session.asset.as_ref())
+                .and_then(|name| {
+                    let mut assets = assets.iter();
+                    assets.find(|path| self.library.asset_name(path) == *name)
+                })
+                .or(assets.first())
+                .cloned(),
         };
-        let sequence = session.sequence.as_ref().and_then(|name| {
-            let mut sequences = self.library.sequences.iter();
-            sequences.find(|path| self.library.sequence_name(path) == *name)
-        });
-        match sequence.cloned() {
-            Some(path) => self.open_sequence(path, window, cx),
-            None => self.select_asset(asset, window, cx),
-        }
+        let session = session.unwrap_or_default();
+        let mut shaders = self.library.shaders.iter();
+        let shader = shaders
+            .find(|path| Some(self.library.shader_name(path)) == session.shader)
+            .or(self.library.shaders.first())
+            .cloned();
+        self.select_asset(asset, window, cx);
+        self.select_shader(shader, window, cx);
         if let Some(seconds) = session.still_seconds.filter(|seconds| *seconds > 0) {
             self.still_seconds = seconds;
             self.renderer.send(Command::StillSeconds(seconds));
@@ -1681,16 +1078,6 @@ impl Lab {
         self.muted = session.muted;
         let kept = self.sound.set_muted(self.muted);
         self.sound_kept(kept, cx);
-        let chain = self.chain_of(&session.passes);
-        if chain.is_empty() {
-            return;
-        }
-        self.look = session
-            .look
-            .filter(|name| self.looks.iter().any(|look| look.name == *name));
-        let editing = session.editing.min(chain.len() - 1);
-        self.chain = chain;
-        self.edit_pass(editing, true, window, cx);
     }
 
     /// Writes the session once it has stopped changing. Nothing is written while it is as
@@ -1712,95 +1099,6 @@ impl Lab {
         if let Err(error) = std::fs::write(&self.session_path, &self.session) {
             eprintln!("the session could not be saved: {error}");
         }
-    }
-
-    /// Whether the chain is the look's: the same shaders with the same values. A parameter
-    /// the look says nothing about counts at the shader's default.
-    fn look_is_active(&self, look: &Look) -> bool {
-        look.passes.len() == self.chain.len()
-            && look.passes.iter().zip(&self.chain).all(|(saved, pass)| {
-                saved.shader == self.library.shader_name(&pass.path) && saved.off == pass.off && {
-                    let values = saved.values.as_deref().unwrap_or_default();
-                    let mut defaults = shader::parse_params(&pass.source).unwrap_or_default();
-                    shader::set_values(&mut defaults, values);
-                    defaults
-                        .iter()
-                        .map(|param| &param.kind)
-                        .eq(pass.params().iter().map(|param| &param.kind))
-                        && shader::chosen_texture(&pass.source, values) == pass.texture()
-                }
-            })
-    }
-
-    /// Saves the chain and its values under the name typed, or as the look that is open.
-    fn save_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chain.is_empty() {
-            return;
-        }
-        let passes = self.look_passes();
-        let mut name = looks::clean_name(&self.look_name.read(cx).value());
-        if name.is_empty() {
-            name = self.look.clone().unwrap_or_else(|| {
-                let shaders = passes
-                    .iter()
-                    .map(|pass| looks::clean_name(&pass.shader))
-                    .collect::<Vec<_>>()
-                    .join(" + ");
-                (1..)
-                    .map(|number| match number {
-                        1 => shaders.clone(),
-                        _ => format!("{shaders} {number}"),
-                    })
-                    .find(|name| self.looks.iter().all(|look| look.name != *name))
-                    .expect("an unused name exists")
-            });
-        }
-        // From here the passes are the look's, with values of their own.
-        for (pass, saved) in self.chain.iter_mut().zip(&passes) {
-            pass.values = saved.values.clone();
-        }
-        let look = Look { name, passes };
-        if let Err(error) = looks::save(&self.library.looks_dir, &look) {
-            eprintln!("the look could not be saved: {error}");
-            return;
-        }
-        self.look = Some(look.name.clone());
-        self.looks.retain(|saved| saved.name != look.name);
-        self.looks.push(look);
-        self.looks
-            .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        self.look_name
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        cx.notify();
-    }
-
-    /// Replaces the chain with a look's, which also puts an edited look back as it was saved.
-    fn open_look(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(look) = self.looks.get(index).cloned() else {
-            return;
-        };
-        let chain = self.chain_of(&look.passes);
-        if chain.is_empty() {
-            return;
-        }
-        self.write_unsaved(cx);
-        self.chain = chain;
-        self.look = Some(look.name);
-        self.edit_pass(0, true, window, cx);
-    }
-
-    fn delete_look(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.looks.len() {
-            return;
-        }
-        let look = self.looks.remove(index);
-        if let Err(error) = looks::delete(&self.library.looks_dir, &look.name) {
-            eprintln!("the look could not be deleted: {error}");
-        }
-        if self.look.as_ref() == Some(&look.name) {
-            self.look = None;
-        }
-        cx.notify();
     }
 
     /// Whether every parameter has the value the preset gives it.
@@ -1953,100 +1251,13 @@ impl Lab {
             )
     }
 
-    /// What the sliders of the selected look are of, and what to do with it.
-    fn render_look_title(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
-        let (spot, drawn, look) = self.selected_look().filter(|_| self.sequence_open)?;
-        let shown = self.look_pass.min(look.passes.len().saturating_sub(1));
-        // Lines of the sequence's own add to what the look has, or stand in for it.
-        let is_set = |at: usize| {
-            let (pass, look) = (drawn.get(at), look.passes.get(at));
-            pass.zip(look)
-                .is_some_and(|(pass, look)| pass.values != look.saved)
-        };
-        let passes = (look.passes.len() > 1).then(|| {
-            div().flex().flex_wrap().flex_none().gap_1().children(
-                look.passes.iter().enumerate().map(|(at, pass)| {
-                    let mark = if is_set(at) { " •" } else { "" };
-                    Button::new(("look-pass", at))
-                        .label(format!("{}{mark}", pass.key))
-                        .ghost()
-                        .xsmall()
-                        .selected(at == shown)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_look_pass(at, window, cx);
-                        }))
-                }),
-            )
-        });
-        let label = match spot {
-            Spot::Clip(index) => self.labels.get(index).map(|label| label.name.as_str()),
-            _ => Some("the whole sequence"),
-        };
-        let title = format!("{} on {}", look.name, label.unwrap_or("the clip"));
-        Some(
-            div()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .pb_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(title),
-                        )
-                        .when(is_set(shown), |this| {
-                            this.child(
-                                Button::new("reset-look")
-                                    .label("Reset")
-                                    .ghost()
-                                    .xsmall()
-                                    .tooltip("Go back to the values it has everywhere else")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.reset_look(window, cx);
-                                    })),
-                            )
-                        })
-                        .child(
-                            Button::new("undress-clip")
-                                .label("Take off")
-                                .ghost()
-                                .xsmall()
-                                .tooltip(match spot {
-                                    Spot::Clip(_) => "Show the clip as it is",
-                                    _ => "Show the sequence as it is",
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| match spot {
-                                    Spot::Clip(index) => this.dress_clip(index, None, window, cx),
-                                    _ => this.dress_whole(None, window, cx),
-                                })),
-                        ),
-                )
-                .children(passes),
-        )
-    }
-
     /// The menu that picks the second picture of the shader on screen, if it reads one.
     fn render_texture(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
-        let current = self.second()?;
+        let current = self.second(cx)?;
         let theme = cx.theme();
-        // An asset from outside the folder goes by its whole path.
-        let names = self
-            .assets()
-            .map(|path| {
-                path.strip_prefix(&self.library.assets_dir)
-                    .unwrap_or(path)
-                    .to_string_lossy()
-                    .into_owned()
-            })
+        let assets = self.library.assets.iter();
+        let names = assets
+            .map(|path| self.library.asset_name(path))
             .collect::<Vec<_>>();
         let lab = cx.entity();
         let picked = current.clone();
@@ -2096,38 +1307,23 @@ impl Lab {
 
     /// Picks up what changed in `shaders/` and `assets/`, such as a shader an agent rewrote.
     fn library_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before = (self.library.shaders.clone(), self.library.assets.clone());
         self.library.rescan();
-        self.looks = looks::load_all(&self.library.looks_dir);
-        if let Some(path) = self.sequence.clone() {
-            self.sequence_changed(path, window, cx);
+        if self.library.shaders != before.0 {
+            self.shaders.update(cx, |shaders, cx| {
+                shaders.set_items(shader_choices(&self.library), window, cx);
+                shaders.set_selected_value(&self.shader, window, cx);
+            });
         }
-        if self.sequence_open {
-            cx.notify();
-            return;
-        }
-
-        // Passes go with their files, and the others follow what is on disk.
-        let edited = self.shader.clone();
-        let passes = self.chain.len();
-        let kept_before = self.chain[..self.pass.min(passes)]
-            .iter()
-            .filter(|pass| pass.path.exists())
-            .count();
-        self.chain.retain(|pass| pass.path.exists());
-        let mut stale = self.chain.len() != passes;
-        for pass in &mut self.chain {
-            if Some(&pass.path) != edited.as_ref()
-                && let Ok(source) = std::fs::read_to_string(&pass.path)
-                && source != pass.source
-            {
-                pass.source = source;
-                stale = true;
-            }
+        if self.library.assets != before.1 {
+            self.assets.update(cx, |assets, cx| {
+                assets.set_items(asset_choices(&self.library), window, cx);
+                assets.set_selected_value(&self.asset, window, cx);
+            });
         }
 
-        match edited {
+        match self.shader.clone() {
             Some(path) if path.exists() => {
-                self.pass = kept_before;
                 // An agent may have written presets too.
                 self.presets = presets::load(&path);
                 if let Ok(source) = std::fs::read_to_string(&path)
@@ -2139,99 +1335,93 @@ impl Lab {
                     self.editor.update(cx, |editor, cx| {
                         editor.set_value(source.clone(), window, cx)
                     });
-                    self.compile(source, false);
-                } else if stale {
-                    self.compile(self.editor.read(cx).value().to_string(), false);
+                    self.compile(Some(source), false);
                 }
             }
-            _ => {
+            shown => {
+                // What was not yet saved of it goes with its file.
                 self.save = None;
                 self.unsaved = false;
-                self.shader = None;
-                self.pass = kept_before.min(self.chain.len().saturating_sub(1));
-                if !self.chain.is_empty() {
-                    self.edit_pass(self.pass, false, window, cx);
-                } else if let Some(first) = self.library.shaders.first().cloned() {
+                let first = self.library.shaders.first().cloned();
+                if first != shown {
                     self.select_shader(first, window, cx);
-                } else {
-                    self.compile(String::new(), false);
                 }
             }
         }
 
-        let asset_is_listed = self
-            .asset
-            .as_ref()
-            .is_some_and(|asset| self.assets().any(|path| path == asset));
-        if self.sequence.is_none()
-            && !asset_is_listed
-            && (self.asset.is_some() || !self.library.assets.is_empty())
-        {
+        let is_listed = |asset| self.library.assets.contains(asset);
+        if !self.asset.as_ref().is_none_or(is_listed) {
             self.select_asset(self.library.assets.first().cloned(), window, cx);
         }
         cx.notify();
     }
 
-    /// Picks up a change to the sequence, or to a clip, a look or a shader it may use.
-    fn sequence_changed(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            // It goes with its file, and so does what of it was not yet saved.
-            self.save = None;
-            self.unsaved = false;
-            self.select_asset(self.library.assets.first().cloned(), window, cx);
+    /// Copies images and videos into `assets/`, and shows the first.
+    fn upload(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let count = paths.len();
+        let files = paths
+            .into_iter()
+            .filter(|path| render::is_asset(path))
+            .collect::<Vec<_>>();
+        if files.len() < count {
+            self.tell_note("Only images and videos can be uploaded", cx);
+        }
+        if files.is_empty() {
             return;
-        };
-        if !self.sequence_open {
-            self.show_sequence(&text, cx);
-            return;
         }
-        if text != self.on_disk {
-            self.save = None;
-            self.unsaved = false;
-            self.on_disk = text.clone();
-            self.editor
-                .update(cx, |editor, cx| editor.set_value(text, window, cx));
-        }
-        let text = self.editor.read(cx).value().to_string();
-        self.show_sequence(&text, cx);
-    }
-
-    fn add_assets(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let mut first = None;
-        for path in paths.into_iter().filter(|path| render::is_asset(path)) {
-            if !self.assets().any(|known| *known == path) {
-                self.opened_assets.push(path.clone());
-            }
-            first.get_or_insert(path);
-        }
-        if let Some(first) = first {
-            self.select_asset(Some(first), window, cx);
-        }
+        let assets_dir = self.library.assets_dir.clone();
+        // A video can take a while to copy.
+        let copies = cx.background_executor().spawn(async move {
+            files
+                .iter()
+                .map(|file| library::import(file, &assets_dir))
+                .collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let copies = copies.await;
+            this.update_in(cx, |this, window, cx| {
+                this.library_changed(window, cx);
+                let mut first = None;
+                for copy in copies {
+                    match copy {
+                        Ok(path) => {
+                            first.get_or_insert(path);
+                        }
+                        Err(error) => this.tell_note(format!("{error:#}"), cx),
+                    }
+                }
+                if let Some(first) = first {
+                    this.select_asset(Some(first), window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn step_shader(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
         let shaders = &self.library.shaders;
-        if let Some(path) = stepped(shaders.iter(), self.shader.as_ref(), step) {
-            self.select_shader(path, window, cx);
+        if let Some(path) = stepped(shaders, self.shader.as_ref(), step) {
+            self.select_shader(Some(path), window, cx);
         }
     }
 
     fn step_asset(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = stepped(self.assets(), self.asset.as_ref(), step) {
+        if let Some(path) = stepped(&self.library.assets, self.asset.as_ref(), step) {
             self.select_asset(Some(path), window, cx);
         }
     }
 
-    fn open_asset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn choose_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Open".into()),
+            prompt: Some("Upload".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = paths.await {
-                this.update_in(cx, |this, window, cx| this.add_assets(paths, window, cx))
+                this.update_in(cx, |this, window, cx| this.upload(paths, window, cx))
                     .ok();
             }
         })
@@ -2240,9 +1430,12 @@ impl Lab {
 
     fn new_shader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path = self.library.unused_shader_path();
-        if std::fs::write(&path, shader::TEMPLATE).is_ok() {
-            self.library.rescan();
-            self.select_shader(path, window, cx);
+        match std::fs::write(&path, shader::TEMPLATE) {
+            Ok(()) => {
+                self.library_changed(window, cx);
+                self.select_shader(Some(path), window, cx);
+            }
+            Err(error) => self.tell_note(format!("The shader could not be made: {error}"), cx),
         }
     }
 
@@ -2328,12 +1521,6 @@ impl Lab {
         if matches!(self.export, Export::Running { .. }) {
             return;
         }
-        // What is in the preview then is the last version that could be played.
-        if self.sequence.is_some() && !self.problems.is_empty() {
-            self.export = Export::Failed("the sequence has errors".to_string());
-            cx.notify();
-            return;
-        }
         let stem = |path: &Option<PathBuf>, fallback: &str| {
             path.as_deref()
                 .and_then(Path::file_stem)
@@ -2341,22 +1528,11 @@ impl Lab {
                     stem.to_string_lossy().into_owned()
                 })
         };
-        let drawn = self
-            .chain
-            .iter()
-            .filter(|pass| !pass.off)
-            .map(|pass| stem(&Some(pass.path.clone()), "shader"))
-            .collect::<Vec<_>>();
-        let shader = match self.original || drawn.is_empty() {
+        let shader = match self.original {
             true => "original".to_string(),
-            false => drawn.join("+"),
+            false => stem(&self.shader, "original"),
         };
-        let name = match &self.sequence {
-            // A sequence has its looks in it.
-            Some(_) if self.chain.is_empty() => stem(&self.sequence, "sequence"),
-            Some(_) => format!("{}-{shader}", stem(&self.sequence, "sequence")),
-            None => format!("{}-{shader}", stem(&self.asset, "test-card")),
-        };
+        let name = format!("{}-{shader}", stem(&self.asset, "test-card"));
         let extension = match kind {
             Kind::Png => "png",
             Kind::Mp4 => "mp4",
@@ -2626,461 +1802,8 @@ impl Lab {
             .collect()
     }
 
-    /// The transition that is selected in the strip, as the newest version of the sequence has
-    /// it.
-    fn selected_change(&self) -> Option<(usize, &sequence::Change)> {
-        let Some(Spot::Change(index)) = self.spot else {
-            return None;
-        };
-        let clip = self.plan.as_ref()?.clips.get(index)?;
-        Some((index, clip.change.as_ref()?))
-    }
-
-    /// The look that is selected, of a clip in the strip or of the whole sequence, with the
-    /// shaders it comes to there.
-    fn selected_look(&self) -> Option<(Spot, &[PassSource], &sequence::Look)> {
-        let (spot, plan) = (self.spot?, self.plan.as_ref()?);
-        let (passes, look) = match spot {
-            Spot::Clip(index) => {
-                let clip = plan.clips.get(index)?;
-                (&clip.passes, &clip.look)
-            }
-            Spot::Whole => (&plan.passes, &plan.look),
-            Spot::Change(_) => return None,
-        };
-        Some((spot, passes, look.as_ref()?))
-    }
-
-    /// The shader of the selected look whose sliders are shown.
-    fn selected_pass(&self) -> Option<(Spot, &PassSource, &sequence::LookPass)> {
-        let (spot, passes, look) = self.selected_look()?;
-        let at = self.look_pass.min(look.passes.len().checked_sub(1)?);
-        Some((spot, passes.get(at)?, look.passes.get(at)?))
-    }
-
-    fn target(&self) -> Option<Target<'_>> {
-        if let Some((index, change)) = self.selected_change() {
-            return Some(Target {
-                spot: Spot::Change(index),
-                prefix: String::new(),
-                params: shader::transition_params(&change.source),
-                values: &change.values,
-            });
-        }
-        let (spot, pass, look) = self.selected_pass()?;
-        let mut params = shader::parse_params(&pass.source).unwrap_or_default();
-        shader::set_values(&mut params, &look.saved);
-        Some(Target {
-            spot,
-            prefix: format!("{}.", look.key),
-            params,
-            values: &pass.values,
-        })
-    }
-
-    /// Puts the sliders of what is selected in the strip under the text of the sequence.
-    fn show_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.sequence_open {
-            return;
-        }
-        let params = self.target().map(|target| {
-            let mut params = target.params;
-            shader::set_values(&mut params, target.values);
-            params
-        });
-        self.set_params(params.unwrap_or_default(), window, cx);
-    }
-
-    /// The sequence with a slider where it is now.
-    fn param_text(&self, index: usize, cx: &App) -> Option<String> {
-        let (param, _) = self.params.get(index)?;
-        let target = self.target()?;
-        let text = self.sequence_text(cx)?;
-        let name = format!("{}{}", target.prefix, param.name);
-        // What the shader's file or the look has goes without saying.
-        let same = |own: &Param| own.name == param.name && own.kind == param.kind;
-        if !edit::has(&text, target.spot, &name) && target.params.iter().any(same) {
-            return Some(text);
-        }
-        Some(edit::put(&text, target.spot, &name, &param.kind.text()))
-    }
-
-    /// Shows the sequence with a slider where it is now. The text is left as it is until the
-    /// slider is let go of.
-    fn show_param(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.layout_id != self.sequence_id {
-            self.param_waiting = Some(index);
-        } else if let Some(text) = self.param_text(index, cx) {
-            self.show_sequence(&text, cx);
-        }
-    }
-
-    /// The second picture of the shader whose sliders are shown, if it reads one.
-    fn second(&self) -> Option<String> {
-        if !self.sequence_open {
-            return self.chain.get(self.pass)?.texture();
-        }
-        // That of a transition is the clip after it.
-        let (_, pass, _) = self.selected_pass()?;
-        shader::chosen_texture(&pass.source, &pass.values)
-    }
-
-    fn select_look_pass(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.look_pass = at;
-        self.param_waiting = None;
-        self.show_target(window, cx);
-        cx.notify();
-    }
-
-    /// Has the selected look be as it is saved again.
-    fn reset_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some((spot, _, look)), Some(text)) = (self.selected_pass(), self.sequence_text(cx))
-        else {
-            return;
-        };
-        let text = edit::undress(&text, spot, &look.key);
-        self.change_sequence(text, window, cx);
-    }
-
-    /// Follows a look that is dragged over the strip.
-    fn drag_look(
-        &mut self,
-        position: Point<Pixels>,
-        bounds: Bounds<Pixels>,
-        cx: &mut Context<Self>,
-    ) {
-        let along = f64::from(position.x - bounds.origin.x) / f64::from(bounds.size.width);
-        let clip = self
-            .layout_now()
-            .filter(|_| bounds.contains(&position))
-            .and_then(|layout| layout.clip_at(along * f64::from(layout.frames())));
-        if self.drop_clip != clip {
-            self.drop_clip = clip;
-            cx.notify();
-        }
-    }
-
-    /// Gives a clip a look, or with `None` takes the one it has.
-    fn dress_clip(
-        &mut self,
-        index: usize,
-        look: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (Some(layout), Some(text)) = (self.layout_now(), self.sequence_text(cx)) else {
-            return;
-        };
-        // The clip is gone to if it is not on screen by itself already.
-        let time = match self.paused {
-            true => layout.middle(index),
-            false => layout.time_at(index, Edge::Start),
-        };
-        let there = self.paused && layout.is_alone(index, self.position);
-        self.spot = Some(Spot::Clip(index));
-        self.look_pass = 0;
-        self.strip_focus.focus(window, cx);
-        let text = edit::dress(&text, Spot::Clip(index), look);
-        self.change_sequence(text.clone(), window, cx);
-        self.show_in_text(&text, Spot::Clip(index), cx);
-        if !there {
-            self.go_to(time);
-        }
-        self.show_target(window, cx);
-        cx.notify();
-    }
-
-    /// Gives the whole sequence a look, or with `None` takes the one it has.
-    fn dress_whole(&mut self, look: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(_), Some(text)) = (self.layout_now(), self.sequence_text(cx)) else {
-            return;
-        };
-        self.spot = look.map(|_| Spot::Whole);
-        self.look_pass = 0;
-        self.strip_focus.focus(window, cx);
-        let text = edit::dress(&text, Spot::Whole, look);
-        self.change_sequence(text.clone(), window, cx);
-        self.show_in_text(&text, Spot::Whole, cx);
-        self.show_target(window, cx);
-        cx.notify();
-    }
-
-    /// Selects the look of the whole sequence, for its sliders.
-    fn select_whole(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.strip_focus.focus(window, cx);
-        if self.whole_look.is_none() {
-            return;
-        }
-        if self.spot != Some(Spot::Whole) {
-            self.look_pass = 0;
-        }
-        self.spot = Some(Spot::Whole);
-        if let Some(text) = self.sequence_text(cx) {
-            self.show_in_text(&text, Spot::Whole, cx);
-        }
-        self.show_target(window, cx);
-        cx.notify();
-    }
-
-    fn clear_strip(&mut self) {
-        self.layout = None;
-        self.labels.clear();
-        self.whole_look = None;
-        self.spot = None;
-        self.look_pass = 0;
-        self.hold = None;
-        self.drop_gap = None;
-        self.drop_clip = None;
-        self.param_waiting = None;
-        self.position = 0.0;
-        self.strip_edits.clear();
-        self.strip_undone.clear();
-    }
-
-    /// Where the clips are, if that is known of the newest version of the sequence.
-    fn layout_now(&self) -> Option<&Layout> {
-        self.layout
-            .as_ref()
-            .filter(|_| self.layout_id == self.sequence_id)
-    }
-
-    /// The text of the sequence in the preview, saved or not.
-    fn sequence_text(&self, cx: &App) -> Option<String> {
-        let path = self.sequence.as_ref()?;
-        match self.sequence_open {
-            true => Some(self.editor.read(cx).value().to_string()),
-            false => std::fs::read_to_string(path).ok(),
-        }
-    }
-
-    /// Changes the text of the sequence from the strip, as one step to undo.
-    fn change_sequence(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(before) = self.sequence_text(cx) else {
-            return;
-        };
-        if before == text {
-            // The preview may have been shown something else on the way here.
-            self.show_sequence(&text, cx);
-            return;
-        }
-        if !self.sequence_open {
-            self.strip_edits.push((before.clone(), text.clone()));
-            self.strip_undone.clear();
-        }
-        self.put_sequence(&before, text, window, cx);
-    }
-
-    fn put_sequence(
-        &mut self,
-        before: &str,
-        text: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.sequence_open {
-            // Only what differs, so that the rest of the text stays where it is in view.
-            let (range, new) = difference(before, &text);
-            self.replace_in_source(range, new.to_string(), window, cx);
-        } else if let Some(path) = &self.sequence
-            && std::fs::write(path, &text).is_ok()
-        {
-            self.show_sequence(&text, cx);
-        }
-        cx.notify();
-    }
-
-    /// Takes back the last change to the sequence, or makes it again.
-    fn step_history(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.hold = None;
-        if self.sequence_open {
-            let editor = self.editor.read(cx).focus_handle(cx);
-            window.defer(cx, move |window, cx| match back {
-                true => editor.dispatch_action(&Undo, window, cx),
-                false => editor.dispatch_action(&Redo, window, cx),
-            });
-            return;
-        }
-        let edit = match back {
-            true => self.strip_edits.pop(),
-            false => self.strip_undone.pop(),
-        };
-        let (Some((before, after)), Some(now)) = (edit, self.sequence_text(cx)) else {
-            return;
-        };
-        let (from, to, other) = match back {
-            true => (&after, &before, &mut self.strip_undone),
-            false => (&before, &after, &mut self.strip_edits),
-        };
-        // The file was changed elsewhere since, and that is not to be lost.
-        if *from != now {
-            return;
-        }
-        other.push((before.clone(), after.clone()));
-        self.put_sequence(&now, to.clone(), window, cx);
-    }
-
-    /// Takes hold of the clip under the pointer, or of its edge.
-    fn grab_clip(
-        &mut self,
-        position: Point<Pixels>,
-        bounds: Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.strip_focus.focus(window, cx);
-        self.hold = None;
-        let before = self.spot.take();
-        if let (Some(layout), Some(text)) = (self.layout_now().cloned(), self.sequence_text(cx)) {
-            let in_frames = f64::from(layout.frames()) / f64::from(bounds.size.width.max(px(1.)));
-            let at = f64::from(position.x - bounds.origin.x) * in_frames;
-            if let Some((spot, edge)) = layout.at(at, f64::from(GRIP_REACH) * in_frames) {
-                self.spot = Some(spot);
-                self.go_to(match spot {
-                    Spot::Clip(index) => layout.time_at(index, edge.unwrap_or(Edge::Start)),
-                    Spot::Change(index) => layout.halfway(index),
-                    Spot::Whole => self.position,
-                });
-                self.show_in_text(&text, spot, cx);
-                self.hold = Some(Hold {
-                    spot,
-                    edge,
-                    text,
-                    layout,
-                    bounds,
-                    grabbed_at: position,
-                    gap: None,
-                    trimmed: None,
-                    waiting: None,
-                });
-            }
-        }
-        if self.spot != before {
-            self.look_pass = 0;
-        }
-        self.show_target(window, cx);
-        cx.notify();
-    }
-
-    /// Puts the cursor of the editor at the section of a clip or of a transition.
-    fn show_in_text(&self, text: &str, spot: Spot, cx: &mut Context<Self>) {
-        if self.sequence_open
-            && let Some(offset) = edit::place(text, spot)
-        {
-            // Not `set_cursor_position`, which gives the editor the focus: its cursor would go on
-            // blinking once that is taken back.
-            self.editor.update(cx, |editor, cx| {
-                editor.set_selected_range(offset..offset, cx);
-            });
-        }
-    }
-
-    fn go_to(&mut self, time: f64) {
-        self.position = time;
-        self.renderer.send(Command::Seek(time));
-    }
-
-    /// Follows the pointer with the clip that is held.
-    fn drag_clip(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(hold) = &mut self.hold else {
-            return;
-        };
-        if hold.edge.is_some() {
-            self.pull_edge(position.x, cx);
-            return;
-        }
-        // A transition is between the clips it is between.
-        if !matches!(hold.spot, Spot::Clip(_)) {
-            return;
-        }
-        let pulled = f32::from(position.x - hold.grabbed_at.x).abs();
-        if hold.gap.is_none() && pulled < PULL {
-            return;
-        }
-        let along = f64::from(position.x - hold.bounds.origin.x)
-            / f64::from(hold.bounds.size.width.max(px(1.)));
-        let gap = hold.layout.gap(along * f64::from(hold.layout.frames()));
-        if hold.gap != Some(gap) {
-            hold.gap = Some(gap);
-            cx.notify();
-        }
-    }
-
-    /// Moves the held edge to the pointer and shows the frame there. The text is left as it is
-    /// until the edge is let go of.
-    fn pull_edge(&mut self, x: Pixels, cx: &mut Context<Self>) {
-        let busy = self.layout_id != self.sequence_id;
-        let Some(hold) = &mut self.hold else {
-            return;
-        };
-        if busy {
-            hold.waiting = Some(x);
-            return;
-        }
-        let Some((text, time)) = hold.pulled(x) else {
-            return;
-        };
-        if hold.trimmed.as_ref().unwrap_or(&hold.text) == &text {
-            return;
-        }
-        hold.trimmed = Some(text.clone());
-        self.show_sequence(&text, cx);
-        self.go_to(time);
-        cx.notify();
-    }
-
-    /// Writes down what became of the clip that is held.
-    fn release_clip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(hold) = self.hold.take() else {
-            return;
-        };
-        cx.notify();
-        // Another version came from elsewhere in the meantime, and is not to be lost.
-        if self.sequence_text(cx).as_ref() != Some(&hold.text) {
-            return;
-        }
-        if hold.edge.is_some() {
-            let last = hold.waiting.and_then(|x| hold.pulled(x));
-            if let Some((_, time)) = last {
-                self.go_to(time);
-            }
-            if let Some(text) = last.map(|(text, _)| text).or(hold.trimmed) {
-                self.change_sequence(text, window, cx);
-            }
-        } else if let (Spot::Clip(index), Some(gap)) = (hold.spot, hold.gap)
-            && edit::landing(index, gap) != index
-        {
-            self.spot = Some(Spot::Clip(edit::landing(index, gap)));
-            self.change_sequence(edit::shift(&hold.text, index, gap), window, cx);
-        }
-    }
-
-    /// Cuts the clip that is on screen in two, before the frame at a time.
-    fn cut_clip(&mut self, time: f64, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(layout), Some(text)) = (self.layout_now(), self.sequence_text(cx)) else {
-            return;
-        };
-        let Some((index, pieces)) = layout.cut(time) else {
-            let during = layout.is_during_change(time);
-            self.tell_note(
-                match during {
-                    true => "A transition cannot be cut",
-                    false => "There is a cut here already",
-                },
-                cx,
-            );
-            return;
-        };
-        let second = Spot::Clip(index + 1);
-        let text = edit::split(&text, index, pieces);
-        self.hold = None;
-        self.spot = Some(second);
-        self.strip_focus.focus(window, cx);
-        self.change_sequence(text.clone(), window, cx);
-        self.show_in_text(&text, second, cx);
-    }
-
-    fn tell_note(&mut self, note: &'static str, cx: &mut Context<Self>) {
-        self.note = Some(note);
+    fn tell_note(&mut self, note: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.note = Some(note.into());
         self.note_over = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(NOTE_TIME).await;
             this.update(cx, |this, cx| {
@@ -3090,548 +1813,6 @@ impl Lab {
             .ok();
         }));
         cx.notify();
-    }
-
-    fn remove_clip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.layout_now().is_some()
-            && let (Some(spot), Some(text)) = (self.spot.take(), self.sequence_text(cx))
-        {
-            self.hold = None;
-            let text = match spot {
-                Spot::Clip(index) => edit::remove(&text, index),
-                Spot::Change(index) => edit::join(&text, index),
-                Spot::Whole => edit::dress(&text, Spot::Whole, None),
-            };
-            self.change_sequence(text, window, cx);
-            self.show_target(window, cx);
-        }
-    }
-
-    /// Follows files that are dragged over the strip.
-    fn drag_files(
-        &mut self,
-        position: Point<Pixels>,
-        bounds: Bounds<Pixels>,
-        cx: &mut Context<Self>,
-    ) {
-        let gap = bounds.contains(&position).then(|| {
-            let along = f64::from(position.x - bounds.origin.x) / f64::from(bounds.size.width);
-            match self.layout_now() {
-                Some(layout) => Some(layout.gap(along * f64::from(layout.frames()))),
-                // One without clips has no layout, and one with errors has none that holds.
-                None => (edit::clips(&self.sequence_text(cx)?) == 0).then_some(0),
-            }
-        });
-        let gap = gap.flatten();
-        if self.drop_gap != gap {
-            self.drop_gap = gap;
-            cx.notify();
-        }
-    }
-
-    /// Puts files in the sequence where they were dropped.
-    fn drop_files(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(gap), Some(mut text)) = (self.drop_gap.take(), self.sequence_text(cx)) else {
-            return;
-        };
-        let paths = paths.iter().filter(|path| render::is_asset(path));
-        for (index, path) in paths.enumerate() {
-            let name = sequence::clip_name(path, &self.library);
-            text = edit::insert(&text, gap + index, &name);
-            self.spot = Some(Spot::Clip(gap + index));
-        }
-        self.strip_focus.focus(window, cx);
-        self.change_sequence(text, window, cx);
-    }
-
-    /// Follows a shader that is dragged over the strip to be a transition.
-    fn drag_change(
-        &mut self,
-        position: Point<Pixels>,
-        bounds: Bounds<Pixels>,
-        cx: &mut Context<Self>,
-    ) {
-        let along = f64::from(position.x - bounds.origin.x) / f64::from(bounds.size.width);
-        let gap = self
-            .layout_now()
-            .filter(|_| bounds.contains(&position))
-            .and_then(|layout| layout.joint(along * f64::from(layout.frames())));
-        if self.drop_gap != gap {
-            self.drop_gap = gap;
-            cx.notify();
-        }
-    }
-
-    /// Has a shader lead from one clip to the next where it was dropped.
-    fn drop_change(&mut self, drag: &ChangeDrag, window: &mut Window, cx: &mut Context<Self>) {
-        let gap = self.drop_gap.take();
-        cx.notify();
-        let (Some(gap), Some(layout), Some(text)) =
-            (gap, self.layout_now(), self.sequence_text(cx))
-        else {
-            return;
-        };
-        let index = gap - 1;
-        let seconds = layout.change_seconds(gap, drag.seconds);
-        // One that is there already leaves its length to this one, if it is written down.
-        let halfway = match edit::has(&text, Spot::Change(index), "seconds") {
-            true => layout.halfway(index),
-            false => layout.with_change(index, seconds).halfway(index),
-        };
-        let text = edit::lead(&text, gap, &drag.name, seconds);
-        self.spot = Some(Spot::Change(index));
-        self.strip_focus.focus(window, cx);
-        self.change_sequence(text.clone(), window, cx);
-        self.show_in_text(&text, Spot::Change(index), cx);
-        self.go_to(halfway);
-    }
-
-    /// The clips of the sequence, under the timeline and as long as it.
-    fn render_strip(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
-        self.sequence.as_ref()?;
-        let theme = cx.theme();
-        let places = self
-            .layout
-            .as_ref()
-            .map_or(&[][..], |layout| &layout.places);
-        // While an edge is held the scale stays, and what is on its other side stays put.
-        let trimming = self.hold.as_ref().filter(|hold| hold.edge.is_some());
-        let frames = trimming
-            .map(|hold| &hold.layout)
-            .or(self.layout.as_ref())
-            .map_or(1, Layout::frames) as f32;
-        let moved = trimming
-            .and_then(|hold| {
-                let then = &hold.layout.places;
-                match (hold.spot, hold.edge?) {
-                    (Spot::Clip(index), Edge::Start) => {
-                        Some(then.get(index)?.frames as f32 - places.get(index)?.frames as f32)
-                    }
-                    (Spot::Change(index), Edge::End) => {
-                        let (then, now) = (then.get(index + 1)?, places.get(index + 1)?);
-                        Some(then.start as f32 - now.start as f32)
-                    }
-                    _ => None,
-                }
-            })
-            .unwrap_or(0.0);
-        let along = |frame: f32| relative((frame + moved) / frames);
-        let part = |of: u32, all: u32| relative(of as f32 / all.max(1) as f32);
-
-        let clips = places.iter().zip(&self.labels).enumerate();
-        let clips = clips
-            .map(|(index, (place, label))| {
-                let selected = self.spot == Some(Spot::Clip(index));
-                let before = index.checked_sub(1).map_or(0, |at| places[at].overlap);
-                let held = self.hold.as_ref().is_some_and(|hold| {
-                    hold.spot == Spot::Clip(index) && (hold.gap.is_some() || hold.trimmed.is_some())
-                });
-                let length = match (held, place.whole) {
-                    (true, Some(_)) => {
-                        format!("{:.2}–{:.2} s", place.from, place.from + place.seconds)
-                    }
-                    _ => match &label.look {
-                        Some(look) => format!("{:.2} s · {look}", place.seconds),
-                        None => format!("{:.2} s", place.seconds),
-                    },
-                };
-                // Where a look would go is marked as what is selected is.
-                let selected = match self.drop_clip {
-                    Some(clip) => clip == index,
-                    None => selected,
-                };
-                div()
-                    .absolute()
-                    .top_0()
-                    .h_full()
-                    .left(along(place.start as f32))
-                    .w(relative(place.frames as f32 / frames))
-                    .child(
-                        div()
-                            .size_full()
-                            .relative()
-                            .overflow_hidden()
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(if selected {
-                                theme.ring
-                            } else {
-                                theme.background
-                            })
-                            .bg(if selected {
-                                theme.secondary_active
-                            } else {
-                                theme.secondary
-                            })
-                            .when(
-                                held && self.hold.as_ref().is_some_and(|h| h.gap.is_some()),
-                                |this| this.opacity(0.5),
-                            )
-                            // The name is where only this clip is on screen.
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .left(part(before, place.frames))
-                                    .right(part(place.overlap, place.frames))
-                                    .px(px(7.))
-                                    .overflow_hidden()
-                                    .flex()
-                                    .flex_col()
-                                    .justify_center()
-                                    .text_xs()
-                                    .child(div().truncate().child(label.name.clone()))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_color(theme.muted_foreground)
-                                            .child(length),
-                                    ),
-                            ),
-                    )
-            })
-            .collect::<Vec<_>>();
-
-        let layout = self.layout.as_ref();
-        let range = |spot: Spot| match spot {
-            Spot::Clip(index) => layout?.own(index),
-            Spot::Change(index) => layout?.change(index),
-            Spot::Whole => None,
-        };
-        let changes = self
-            .labels
-            .iter()
-            .enumerate()
-            .filter_map(|(index, label)| {
-                let spot = Spot::Change(index);
-                let (start, end) = range(spot)?;
-                let selected = self.spot == Some(spot);
-                let name = label.change.clone().unwrap_or_default();
-                let seconds = f64::from(end - start) / f64::from(layout?.rate);
-                let tip = format!("{name}, {seconds:.2} s");
-                let pulled = trimming.is_some_and(|hold| hold.spot == spot);
-                let shown = match pulled {
-                    true => format!("{seconds:.2} s"),
-                    false => name,
-                };
-                Some(
-                    div()
-                        .id(("change", index))
-                        .absolute()
-                        .top_0()
-                        .h_full()
-                        .left(along(start as f32))
-                        .w(relative((end - start) as f32 / frames))
-                        .rounded(px(4.))
-                        .overflow_hidden()
-                        .flex()
-                        // Under the button that takes it out.
-                        .items_end()
-                        .justify_center()
-                        .pb(px(2.))
-                        .border_1()
-                        .border_color(match selected {
-                            true => theme.ring,
-                            false => gpui::transparent_black(),
-                        })
-                        .bg(theme.blue.opacity(if selected { 0.55 } else { 0.35 }))
-                        .cursor_pointer()
-                        .text_xs()
-                        .child(div().truncate().px(px(2.)).child(shown))
-                        .tooltip(move |window, cx| {
-                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                        }),
-                )
-            })
-            .collect::<Vec<_>>();
-
-        // Over everything, to show what can be pulled.
-        let light = theme.foreground.opacity(0.35);
-        let edges = (0..places.len())
-            .flat_map(|index| [Spot::Clip(index), Spot::Change(index)])
-            .filter_map(range)
-            .flat_map(|(start, end)| [(start, 0.0), (end, -GRIP_REACH)])
-            .enumerate()
-            .map(|(id, (frame, shift))| {
-                div()
-                    .id(("edge", id))
-                    .absolute()
-                    .top_0()
-                    .h_full()
-                    .left(along(frame as f32))
-                    .ml(px(shift))
-                    .w(px(GRIP_REACH))
-                    .rounded(px(3.))
-                    .cursor(CursorStyle::ResizeLeftRight)
-                    .hover(move |style| style.bg(light))
-            })
-            .collect::<Vec<_>>();
-
-        let remove = self
-            .spot
-            .filter(|_| self.hold.is_none())
-            .and_then(|spot| Some((spot, range(spot)?)))
-            .map(|(spot, (_, end))| {
-                div()
-                    .absolute()
-                    .top(px(1.))
-                    .left(along(end as f32))
-                    .ml(px(-28.))
-                    // It can be over the name of a short clip.
-                    .rounded(px(4.))
-                    .bg(theme.secondary_active)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        Button::new("remove-clip")
-                            .label("×")
-                            .ghost()
-                            .xsmall()
-                            .tooltip(match spot {
-                                Spot::Clip(_) => "Take the clip out",
-                                _ => "Take the transition out",
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.remove_clip(window, cx);
-                            })),
-                    )
-            });
-
-        let gap = self
-            .drop_gap
-            .or_else(|| {
-                let hold = self.hold.as_ref()?;
-                let Spot::Clip(index) = hold.spot else {
-                    return None;
-                };
-                hold.gap.filter(|gap| edit::landing(index, *gap) != index)
-            })
-            .map(|gap| {
-                let at = self
-                    .layout
-                    .as_ref()
-                    .map_or(0.0, |layout| layout.gap_at(gap));
-                div()
-                    .absolute()
-                    .top(px(-3.))
-                    .bottom(px(-3.))
-                    .left(along(at as f32))
-                    .ml(px(-1.))
-                    .w(px(2.))
-                    .rounded(px(1.))
-                    .bg(theme.foreground)
-            });
-
-        // What is shown of a version with an error is an earlier one, which cannot be changed.
-        let stale = self.layout_now().is_none() && !self.problems.is_empty();
-        let empty = places.is_empty();
-        let cursor = self
-            .hold
-            .as_ref()
-            .and_then(|hold| match (hold.edge, hold.gap) {
-                (Some(_), _) => Some(CursorStyle::ResizeLeftRight),
-                (None, Some(_)) => Some(CursorStyle::ClosedHand),
-                (None, None) => None,
-            });
-        let lab = cx.entity();
-        let pointer = canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| {
-                if let Some(cursor) = cursor {
-                    window.set_window_cursor_style(cursor);
-                }
-                window.on_mouse_event({
-                    let lab = lab.clone();
-                    move |event: &MouseDownEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Bubble
-                            && event.button == MouseButton::Left
-                            && bounds.contains(&event.position)
-                        {
-                            cx.stop_propagation();
-                            lab.update(cx, |this, cx| {
-                                this.grab_clip(event.position, bounds, window, cx)
-                            });
-                        }
-                    }
-                });
-                // The pointer is followed wherever it goes in the window while it holds on.
-                window.on_mouse_event({
-                    let lab = lab.clone();
-                    move |event: &MouseMoveEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Bubble && lab.read(cx).hold.is_some() {
-                            cx.stop_propagation();
-                            lab.update(cx, |this, cx| match event.pressed_button {
-                                Some(MouseButton::Left) => this.drag_clip(event.position, cx),
-                                _ => this.release_clip(window, cx),
-                            });
-                        }
-                    }
-                });
-                window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Bubble && lab.read(cx).hold.is_some() {
-                        cx.stop_propagation();
-                        lab.update(cx, |this, cx| this.release_clip(window, cx));
-                    }
-                });
-            },
-        )
-        .absolute()
-        .size_full();
-
-        let clips = div()
-            .id("clips")
-            .relative()
-            .flex_none()
-            .h(px(STRIP_HEIGHT))
-            .on_drag_move(
-                cx.listener(|this, event: &DragMoveEvent<AssetDrag>, _, cx| {
-                    this.drag_files(event.event.position, event.bounds, cx);
-                }),
-            )
-            .on_drag_move(
-                cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
-                    this.drag_files(event.event.position, event.bounds, cx);
-                }),
-            )
-            .on_drag_move(
-                cx.listener(|this, event: &DragMoveEvent<ChangeDrag>, _, cx| {
-                    this.drag_change(event.event.position, event.bounds, cx);
-                }),
-            )
-            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<LookDrag>, _, cx| {
-                this.drag_look(event.event.position, event.bounds, cx);
-            }))
-            .on_drop(cx.listener(|this, drag: &LookDrag, window, cx| {
-                if let Some(index) = this.drop_clip.take() {
-                    this.dress_clip(index, Some(&drag.look), window, cx);
-                }
-            }))
-            .on_drop(cx.listener(|this, drag: &ChangeDrag, window, cx| {
-                this.drop_change(drag, window, cx);
-            }))
-            .on_drop(cx.listener(|this, drag: &AssetDrag, window, cx| {
-                this.drop_files(std::slice::from_ref(&drag.path), window, cx);
-            }))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.drop_files(paths.paths(), window, cx);
-            }))
-            .child(pointer)
-            .child(
-                div()
-                    .absolute()
-                    .size_full()
-                    // A clip that is made longer than there is room for ends out of sight.
-                    .when(trimming.is_some(), |this| this.overflow_hidden())
-                    .when(stale, |this| this.opacity(0.4))
-                    .when(!empty, |this| this.cursor(CursorStyle::OpenHand))
-                    .children(clips)
-                    .children(changes)
-                    .children(edges)
-                    .children(remove),
-            )
-            .when(empty, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_dashed()
-                        .border_color(theme.border)
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("Drag assets here"),
-                )
-            })
-            .children(gap);
-        let whole = (!empty).then(|| self.render_whole(stale, cx));
-        Some(
-            div()
-                .id("strip")
-                .key_context("Strip")
-                .track_focus(&self.strip_focus)
-                .flex_none()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .mx(px(12. + TIMELINE_INSET))
-                .mb_3()
-                .on_action(
-                    cx.listener(|this, _: &RemoveClip, window, cx| this.remove_clip(window, cx)),
-                )
-                .on_action(
-                    cx.listener(|this, _: &UndoClip, window, cx| {
-                        this.step_history(true, window, cx)
-                    }),
-                )
-                .on_action(cx.listener(|this, _: &RedoClip, window, cx| {
-                    this.step_history(false, window, cx)
-                }))
-                .child(clips)
-                .children(whole),
-        )
-    }
-
-    /// The look of the whole sequence, as long as the strip above it, or the place to drop one.
-    fn render_whole(&self, stale: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let selected = self.spot == Some(Spot::Whole);
-        let (ring, active) = (theme.ring, theme.secondary_active);
-        let bar = div()
-            .id("whole")
-            .relative()
-            .flex_none()
-            .h(px(WHOLE_HEIGHT))
-            .px(px(7.))
-            .flex()
-            .items_center()
-            .rounded(px(4.))
-            .border_1()
-            .text_xs()
-            .when(stale, |this| this.opacity(0.4))
-            .drag_over::<LookDrag>(move |style, _, _, _| style.border_color(ring).bg(active))
-            .on_drop(cx.listener(|this, drag: &LookDrag, window, cx| {
-                this.dress_whole(Some(&drag.look), window, cx);
-            }));
-        let Some(look) = self.whole_look.clone() else {
-            return bar
-                .border_dashed()
-                .border_color(theme.border)
-                .text_color(theme.muted_foreground)
-                .child(
-                    div()
-                        .truncate()
-                        .child("Drag a look here for the whole sequence"),
-                );
-        };
-        bar.border_color(if selected { ring } else { theme.background })
-            .bg(if selected { active } else { theme.secondary })
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, window, cx| this.select_whole(window, cx)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(format!("{look} on the whole sequence")),
-            )
-            .when(selected, |this| {
-                this.child(
-                    Button::new("remove-whole")
-                        .label("×")
-                        .ghost()
-                        .xsmall()
-                        .tooltip("Take the look off")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.dress_whole(None, window, cx);
-                        })),
-                )
-            })
     }
 
     /// Moves on to the next size an export can have.
@@ -3663,58 +1844,9 @@ impl Lab {
             .is_some_and(|info| info.video_frame_rate.is_some())
     }
 
-    fn render_asset_side(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_preview_side(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let rows = std::iter::once((None, "Test card".to_string()))
-            .chain(
-                self.assets()
-                    .map(|path| (Some(path.clone()), self.library.asset_name(path))),
-            )
-            .enumerate()
-            .map(|(index, (path, name))| {
-                let selected = self.sequence.is_none() && self.asset == path;
-                // Only the strip of a sequence takes one.
-                let dragged = self
-                    .sequence
-                    .as_ref()
-                    .and(path.clone())
-                    .map(|path| AssetDrag {
-                        path,
-                        name: name.clone(),
-                    });
-                row(("asset", index), name, selected, cx)
-                    .when_some(dragged, |row, dragged| {
-                        row.on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_asset(path.clone(), window, cx);
-                    }))
-            })
-            .collect::<Vec<_>>();
-
-        let sequences = self
-            .library
-            .sequences
-            .iter()
-            .enumerate()
-            .map(|(index, path)| {
-                let selected = self.sequence.as_ref() == Some(path);
-                let (name, path) = (self.library.sequence_name(path), path.clone());
-                row(("sequence", index), name, selected, cx).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        this.open_sequence(path.clone(), window, cx);
-                    },
-                ))
-            })
-            .collect::<Vec<_>>();
-
         let status = match (&self.asset_error, &self.asset_info) {
-            _ if self.sequence.is_some() && !self.problems.is_empty() => {
-                match self.sequence_shown {
-                    true => "Showing the last version that worked".to_string(),
-                    false => "The sequence has errors".to_string(),
-                }
-            }
             (Some(error), _) => error.clone(),
             (None, Some(info)) => {
                 let mut status = format!("{} × {}", info.width, info.height);
@@ -3734,11 +1866,8 @@ impl Lab {
         };
         // An export's outcome takes the status's place until the next one.
         let (status, failed) = match &self.export {
-            _ if let Some(note) = self.note => (note.to_string(), false),
-            Export::Idle => (
-                status,
-                self.asset_error.is_some() || !self.problems.is_empty(),
-            ),
+            _ if let Some(note) = &self.note => (note.to_string(), false),
+            Export::Idle => (status, self.asset_error.is_some()),
             Export::Running { video: false, .. } => ("Exporting…".to_string(), false),
             Export::Running { progress, .. } => {
                 (format!("Exporting {:.0}%", progress * 100.0), false)
@@ -3795,7 +1924,7 @@ impl Lab {
         };
 
         // While the pointer is over the picture, what is under it takes the status's place:
-        // where it is, its color as the shaders leave it, and its color in the asset.
+        // where it is, its color as the shader leaves it, and its color in the asset.
         let readout = self.pixel.map(|pixel| {
             let color = |[red, green, blue]: [u8; 3]| {
                 let hex = u32::from_be_bytes([0, red, green, blue]);
@@ -3828,7 +1957,6 @@ impl Lab {
         });
 
         let timeline = self.render_timeline(cx);
-        let strip = self.render_strip(cx);
         let renderer = self.renderer.clone();
         let preview_size = self.preview_size.clone();
         let preview_origin = self.preview_origin.clone();
@@ -3858,370 +1986,303 @@ impl Lab {
         div()
             .size_full()
             .flex()
+            .flex_col()
             .child(
-                list("assets", cx)
-                    .border_r_1()
+                bar(cx)
                     .child(
-                        header("Sequence", cx).child(
-                            Button::new("new-sequence")
-                                .label("New")
-                                .ghost()
-                                .xsmall()
-                                .tooltip("Clips one after another, as one video")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.new_sequence(window, cx)
-                                    }),
-                                ),
+                        div().flex_1().min_w_0().child(
+                            Select::new(&self.assets)
+                                .small()
+                                .accessibility_label("Asset")
+                                .search_placeholder("Search assets")
+                                .menu_max_h(px(420.)),
                         ),
                     )
-                    .children(sequences)
                     .child(
-                        header("Asset", cx).child(
-                            Button::new("open-asset")
-                                .label("Open…")
-                                .ghost()
-                                .xsmall()
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.open_asset(window, cx)),
-                                ),
-                        ),
-                    )
-                    .children(rows),
+                        Button::new("upload")
+                            .label("Upload")
+                            .outline()
+                            .small()
+                            .tooltip("Copy images or videos into assets/ (⌘O)")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.choose_upload(window, cx)),
+                            ),
+                    ),
             )
             .child(
                 div()
+                    .relative()
                     .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
+                    .min_h_0()
+                    .m_3()
+                    .child(measure)
+                    .child(self.native_view.clone())
+                    // The view would take the pointer for itself. This takes it first.
                     .child(
                         div()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .m_3()
-                            .child(measure)
-                            .child(self.native_view.clone())
-                            // The view would take the pointer for itself. This takes it first.
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .size_full()
-                                    .id("preview")
-                                    .occlude()
-                                    .key_context("Preview")
-                                    .track_focus(&self.preview_focus)
-                                    // A key that steps through a video leaves the pointer
-                                    // where it is.
-                                    .hover_listener_mode(
-                                        HoverListenerMode::InputModalityIndependent,
-                                    )
-                                    .on_hover(cx.listener(|this, hovered: &bool, _, _| {
-                                        if !*hovered {
-                                            this.renderer.send(Command::PointerLeft);
-                                        }
-                                    }))
-                                    .on_mouse_move(cx.listener(
-                                        |this, event: &MouseMoveEvent, window, _| {
-                                            let down =
-                                                event.pressed_button == Some(MouseButton::Left);
-                                            this.point(event.position, down, window);
-                                        },
-                                    ))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                            this.preview_focus.focus(window, cx);
-                                            this.point(event.position, true, window);
-                                        }),
-                                    )
-                                    .on_mouse_up(
-                                        MouseButton::Left,
-                                        cx.listener(|this, event: &MouseUpEvent, window, _| {
-                                            this.point(event.position, false, window);
-                                        }),
-                                    )
-                                    .on_scroll(cx.listener(
-                                        |this, event: &ScrollEvent, window, _| {
-                                            let delta = event.delta.pixel_delta(px(20.));
-                                            // A notch of a wheel is about a fifth larger.
-                                            let factor = (f32::from(delta.y) * 0.01).exp();
-                                            this.zoom(
-                                                factor.clamp(0.5, 2.0),
-                                                event.position,
-                                                window,
-                                            );
-                                        },
-                                    ))
-                                    .on_pinch(cx.listener(
-                                        |this, event: &PinchEvent, window, _| {
-                                            this.zoom(1.0 + event.delta, event.position, window);
-                                        },
-                                    )),
-                            )
-                            .children(timeline),
-                    )
-                    .children(strip)
-                    .child(
-                        div()
-                            .h(px(36.))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .child(
-                                Button::new("pause")
-                                    .label(if self.paused { "Play" } else { "Pause" })
-                                    .ghost()
-                                    .xsmall()
-                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
-                            )
-                            .child(
-                                Button::new("restart")
-                                    .label("Restart")
-                                    .ghost()
-                                    .xsmall()
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        this.renderer.send(Command::Restart);
-                                    })),
-                            )
-                            .child(
-                                Button::new("original")
-                                    .label("Original")
-                                    .ghost()
-                                    .xsmall()
-                                    .selected(self.original)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.toggle_original(cx)),
-                                    ),
-                            )
-                            .child(
-                                Button::new("split")
-                                    .label("Split")
-                                    .ghost()
-                                    .xsmall()
-                                    .selected(self.split)
-                                    .tooltip(
-                                        "The asset as it is on the left of a line. Drag the line.",
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_split(cx))),
-                            )
-                            .when(
-                                // A sequence is silent.
-                                self.sequence.is_none()
-                                    && self
-                                        .asset_info
-                                        .is_some_and(|info| info.video_seconds.is_some()),
-                                |row| {
-                                    row.child(
-                                        Button::new("sound")
-                                            .label("Sound")
-                                            .ghost()
-                                            .xsmall()
-                                            .selected(!self.muted)
-                                            .tooltip("Play the video's sound with the picture.")
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.toggle_sound(cx)),
-                                            ),
-                                    )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .id("preview")
+                            .occlude()
+                            .key_context("Preview")
+                            .track_focus(&self.preview_focus)
+                            // A key that steps through a video leaves the pointer
+                            // where it is.
+                            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+                            .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                                if !*hovered {
+                                    this.renderer.send(Command::PointerLeft);
+                                }
+                            }))
+                            .on_mouse_move(cx.listener(
+                                |this, event: &MouseMoveEvent, window, _| {
+                                    let down = event.pressed_button == Some(MouseButton::Left);
+                                    this.point(event.position, down, window);
                                 },
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                    this.preview_focus.focus(window, cx);
+                                    this.point(event.position, true, window);
+                                }),
                             )
-                            .when(self.sequence.is_some(), |row| {
-                                row.child(
-                                    Button::new("cut-clip")
-                                        .label("Cut")
-                                        .ghost()
-                                        .xsmall()
-                                        .tooltip("Cut the clip in two at the frame on screen (C)")
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            this.renderer.send(Command::Now(Ask::Cut));
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("zoom-to-fit")
-                                    .label("Fit")
-                                    .ghost()
-                                    .xsmall()
-                                    .selected(self.scale.1)
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        this.renderer.send(Command::Scale(None));
-                                    })),
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseUpEvent, window, _| {
+                                    this.point(event.position, false, window);
+                                }),
                             )
-                            .child(
-                                Button::new("zoom-to-actual-size")
-                                    .label("1:1")
-                                    .ghost()
-                                    .xsmall()
-                                    .selected(!self.scale.1 && self.scale.0 == 1.0)
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        this.renderer.send(Command::Scale(Some(1.0)));
-                                    })),
-                            )
-                            .child(div().flex_1())
-                            .when_some(exported, |this, path| {
-                                this.child(
-                                    Button::new("reveal-export")
-                                        .label("Reveal")
-                                        .ghost()
-                                        .xsmall()
-                                        .on_click(move |_, _, cx| cx.reveal_path(&path)),
-                                )
-                            })
-                            .child(match readout {
-                                Some(readout) => readout.into_any_element(),
-                                None => div()
-                                    .text_xs()
-                                    .text_color(if failed {
-                                        theme.danger
-                                    } else {
-                                        theme.muted_foreground
-                                    })
-                                    .truncate()
-                                    .child(status)
-                                    .into_any_element(),
-                            }),
+                            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, _| {
+                                let delta = event.delta.pixel_delta(px(20.));
+                                // A notch of a wheel is about a fifth larger.
+                                let factor = (f32::from(delta.y) * 0.01).exp();
+                                this.zoom(factor.clamp(0.5, 2.0), event.position, window);
+                            }))
+                            .on_pinch(cx.listener(|this, event: &PinchEvent, window, _| {
+                                this.zoom(1.0 + event.delta, event.position, window);
+                            })),
+                    )
+                    .children(timeline),
+            )
+            .child(
+                div()
+                    .h(px(36.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(
+                        Button::new("pause")
+                            .label(if self.paused { "Play" } else { "Pause" })
+                            .ghost()
+                            .xsmall()
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
                     )
                     .child(
+                        Button::new("restart")
+                            .label("Restart")
+                            .ghost()
+                            .xsmall()
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.renderer.send(Command::Restart);
+                            })),
+                    )
+                    .child(
+                        Button::new("original")
+                            .label("Original")
+                            .ghost()
+                            .xsmall()
+                            .selected(self.original)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_original(cx))),
+                    )
+                    .child(
+                        Button::new("split")
+                            .label("Split")
+                            .ghost()
+                            .xsmall()
+                            .selected(self.split)
+                            .tooltip("The asset as it is on the left of a line. Drag the line.")
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_split(cx))),
+                    )
+                    .when(self.asset_is_video(), |row| {
+                        row.child(
+                            Button::new("sound")
+                                .label("Sound")
+                                .ghost()
+                                .xsmall()
+                                .selected(!self.muted)
+                                .tooltip("Play the video's sound with the picture.")
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_sound(cx))),
+                        )
+                    })
+                    .child(
+                        Button::new("zoom-to-fit")
+                            .label("Fit")
+                            .ghost()
+                            .xsmall()
+                            .selected(self.scale.1)
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.renderer.send(Command::Scale(None));
+                            })),
+                    )
+                    .child(
+                        Button::new("zoom-to-actual-size")
+                            .label("1:1")
+                            .ghost()
+                            .xsmall()
+                            .selected(!self.scale.1 && self.scale.0 == 1.0)
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.renderer.send(Command::Scale(Some(1.0)));
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .when_some(exported, |this, path| {
+                        this.child(
+                            Button::new("reveal-export")
+                                .label("Reveal")
+                                .ghost()
+                                .xsmall()
+                                .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                        )
+                    })
+                    .child(match readout {
+                        Some(readout) => readout.into_any_element(),
+                        None => div()
+                            .text_xs()
+                            .text_color(if failed {
+                                theme.danger
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .truncate()
+                            .child(status)
+                            .into_any_element(),
+                    }),
+            )
+            .child(
+                div()
+                    .h(px(32.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
                         div()
-                            .h(px(32.))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .pr_1()
-                                    .child("Export"),
-                            )
-                            .child(
-                                Button::new("export-frame")
-                                    .label("PNG")
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .pr_1()
+                            .child("Export"),
+                    )
+                    .child(
+                        Button::new("export-frame")
+                            .label("PNG")
+                            .ghost()
+                            .xsmall()
+                            .disabled(exporting)
+                            .on_click(cx.listener(|this, _, _, cx| this.export(Kind::Png, cx))),
+                    )
+                    .when(!exporting_video, |this| {
+                        this.child(
+                            Button::new("export-video")
+                                .label("MP4")
+                                .ghost()
+                                .xsmall()
+                                .disabled(exporting)
+                                .on_click(cx.listener(|this, _, _, cx| this.export(Kind::Mp4, cx))),
+                        )
+                        .child(
+                            Button::new("export-gif")
+                                .label("GIF")
+                                .ghost()
+                                .xsmall()
+                                .disabled(exporting)
+                                .on_click(cx.listener(|this, _, _, cx| this.export(Kind::Gif, cx))),
+                        )
+                    })
+                    .when(exporting_video, |this| {
+                        this.child(
+                            Button::new("cancel-export")
+                                .label("Cancel")
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.renderer.cancel_export();
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("export-size")
+                            .label(export_size)
+                            .ghost()
+                            .xsmall()
+                            .disabled(exporting)
+                            .tooltip(export_size_tip)
+                            .on_click(cx.listener(|this, _, _, cx| this.step_export_size(cx))),
+                    )
+                    .when(self.asset_is_video(), |this| {
+                        this.child(
+                            Button::new("trim-start")
+                                .label("In")
+                                .ghost()
+                                .xsmall()
+                                .disabled(exporting)
+                                .selected(self.trim.0.is_some())
+                                .tooltip("Start the video at the frame on screen.")
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.renderer.send(Command::Trim(Trim::Start));
+                                })),
+                        )
+                        .child(
+                            Button::new("trim-end")
+                                .label("Out")
+                                .ghost()
+                                .xsmall()
+                                .disabled(exporting)
+                                .selected(self.trim.1.is_some())
+                                .tooltip("End the video with the frame on screen.")
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.renderer.send(Command::Trim(Trim::End));
+                                })),
+                        )
+                        .when(trimmed, |this| {
+                            this.child(
+                                Button::new("trim-clear")
+                                    .label("Whole")
                                     .ghost()
                                     .xsmall()
                                     .disabled(exporting)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.export(Kind::Png, cx)),
-                                    ),
+                                    .tooltip("Keep the whole video.")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.renderer.send(Command::Trim(Trim::Clear));
+                                    })),
                             )
-                            .when(!exporting_video, |this| {
-                                this.child(
-                                    Button::new("export-video")
-                                        .label("MP4")
-                                        .ghost()
-                                        .xsmall()
-                                        .disabled(exporting)
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.export(Kind::Mp4, cx)
-                                            }),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("export-gif")
-                                        .label("GIF")
-                                        .ghost()
-                                        .xsmall()
-                                        .disabled(exporting)
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.export(Kind::Gif, cx)
-                                            }),
-                                        ),
-                                )
-                            })
-                            .when(exporting_video, |this| {
-                                this.child(
-                                    Button::new("cancel-export")
-                                        .label("Cancel")
-                                        .ghost()
-                                        .xsmall()
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            this.renderer.cancel_export();
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("export-size")
-                                    .label(export_size)
-                                    .ghost()
-                                    .xsmall()
-                                    .disabled(exporting)
-                                    .tooltip(export_size_tip)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.step_export_size(cx)),
-                                    ),
-                            )
-                            .when(self.asset_is_video(), |this| {
-                                this.child(
-                                    Button::new("trim-start")
-                                        .label("In")
-                                        .ghost()
-                                        .xsmall()
-                                        .disabled(exporting)
-                                        .selected(self.trim.0.is_some())
-                                        .tooltip("Start the video at the frame on screen.")
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            this.renderer.send(Command::Trim(Trim::Start));
-                                        })),
-                                )
-                                .child(
-                                    Button::new("trim-end")
-                                        .label("Out")
-                                        .ghost()
-                                        .xsmall()
-                                        .disabled(exporting)
-                                        .selected(self.trim.1.is_some())
-                                        .tooltip("End the video with the frame on screen.")
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            this.renderer.send(Command::Trim(Trim::End));
-                                        })),
-                                )
-                                .when(trimmed, |this| {
-                                    this.child(
-                                        Button::new("trim-clear")
-                                            .label("Whole")
-                                            .ghost()
-                                            .xsmall()
-                                            .disabled(exporting)
-                                            .tooltip("Keep the whole video.")
-                                            .on_click(cx.listener(|this, _, _, _| {
-                                                this.renderer.send(Command::Trim(Trim::Clear));
-                                            })),
-                                    )
-                                })
-                            })
-                            .when(!self.asset_is_video(), |this| {
-                                this.child(
-                                    Button::new("still-seconds")
-                                        .label(format!("{} s", self.still_seconds))
-                                        .ghost()
-                                        .xsmall()
-                                        .disabled(exporting)
-                                        .tooltip(
-                                            "How long the video of an image is. Click to change.",
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.step_still_seconds(cx)
-                                        })),
-                                )
-                            })
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .truncate()
-                                    .child(trim),
-                            ),
+                        })
+                    })
+                    .when(!self.asset_is_video(), |this| {
+                        this.child(
+                            Button::new("still-seconds")
+                                .label(format!("{} s", self.still_seconds))
+                                .ghost()
+                                .xsmall()
+                                .disabled(exporting)
+                                .tooltip("How long the video of an image is. Click to change.")
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.step_still_seconds(cx)),
+                                ),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(trim),
                     ),
             )
     }
@@ -4232,217 +2293,62 @@ impl Lab {
         let has_second = texture.is_some();
         // Only a video can be timed.
         let second_moves = self
-            .second()
+            .second(cx)
             .is_some_and(|name| render::is_video(Path::new(&name)));
-        let rows = self
-            .library
-            .shaders
-            .iter()
-            .enumerate()
-            .map(|(index, path)| {
-                let selected = self.shader.as_ref() == Some(path);
-                let name = self.library.shader_name(path);
-                // Only the strip of a sequence takes one.
-                let change = self
-                    .sequence
-                    .as_ref()
-                    .and_then(|_| {
-                        let mut transitions = self.library.transitions.iter();
-                        transitions.find(|(transition, _)| transition == path)
-                    })
-                    .map(|(_, seconds)| ChangeDrag {
-                        name: name.clone(),
-                        seconds: *seconds,
-                    });
-                // Any other goes on a clip.
-                let look = (self.sequence.is_some() && change.is_none()).then(|| LookDrag {
-                    look: sequence::shader_look(&name, &self.library),
-                    name: name.clone(),
-                });
-                let (path, added) = (path.clone(), path.clone());
-                row(("shader", index), name, selected, cx)
-                    .when_some(look, |row, look| {
-                        row.on_drag(look, |look, _, _, cx| cx.new(|_| look.clone()))
-                            .tooltip(|window, cx| {
-                                let tip = "Drag it onto a clip, or under the strip for the whole sequence";
-                                gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
-                            })
-                    })
-                    .when_some(change, |row, change| {
-                        row.on_drag(change, |change, _, _, cx| cx.new(|_| change.clone()))
-                            .tooltip(|window, cx| {
-                                let tip = "Drag it between two clips to lead from one to the other";
-                                gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
-                            })
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_shader(path.clone(), window, cx);
-                    }))
-                    .child(
-                        Button::new(("add-pass", index))
-                            .label("+")
-                            .ghost()
-                            .xsmall()
-                            .tooltip("Add to the chain")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.add_pass(added.clone(), window, cx);
-                            })),
-                    )
-            })
-            .collect::<Vec<_>>();
-        let looks = self
-            .looks
-            .iter()
-            .enumerate()
-            .map(|(index, look)| {
-                // The open look stays marked while the chain has changes it lacks.
-                let open = self.look.as_ref() == Some(&look.name);
-                let active = self.look_is_active(look);
-                let name = match open && !active {
-                    true => format!("{} •", look.name),
-                    false => look.name.clone(),
-                };
-                let drag = self.sequence.is_some().then(|| LookDrag {
-                    name: look.name.clone(),
-                    look: look.name.clone(),
-                });
-                row(("look", index), name, open || active, cx)
-                    .when_some(drag, |row, look| {
-                        row.on_drag(look, |look, _, _, cx| cx.new(|_| look.clone()))
-                            .tooltip(|window, cx| {
-                                let tip = "Drag it onto a clip, or under the strip for the whole sequence";
-                                gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
-                            })
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_look(index, window, cx);
-                    }))
-                    .child(
-                        Button::new(("delete-look", index))
-                            .label("×")
-                            .ghost()
-                            .xsmall()
-                            .tooltip("Delete the look")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.delete_look(index, cx);
-                            })),
-                    )
-            })
-            .collect::<Vec<_>>();
-        // A chain of one is the shader on its own, which the list below already shows.
-        let passes = (self.chain.len() > 1)
-            .then(|| {
-                self.chain.iter().enumerate().map(|(index, pass)| {
-                    let name = format!("{}. {}", index + 1, self.library.shader_name(&pass.path));
-                    row(("pass", index), name, index == self.pass, cx)
-                        .when(pass.off && index != self.pass, |this| {
-                            this.text_color(theme.muted_foreground)
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_pass(index, window, cx);
-                        }))
-                        .child(
-                            Button::new(("toggle-pass", index))
-                                .label(if pass.off { "○" } else { "●" })
-                                .ghost()
-                                .xsmall()
-                                .tooltip(if pass.off { "Switch on" } else { "Switch off" })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_pass(index, cx);
-                                })),
-                        )
-                        .when(index > 0, |this| {
-                            this.child(
-                                Button::new(("move-pass", index))
-                                    .label("↑")
-                                    .ghost()
-                                    .xsmall()
-                                    .tooltip("Move earlier")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.move_pass_up(index, cx);
-                                    })),
-                            )
-                        })
-                        .child(
-                            Button::new(("remove-pass", index))
-                                .label("×")
-                                .ghost()
-                                .xsmall()
-                                .tooltip("Remove from the chain")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.remove_pass(index, window, cx);
-                                })),
-                        )
-                })
-            })
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-
-        let change_title = self
-            .selected_change()
-            .filter(|_| self.sequence_open)
-            .and_then(|(index, change)| {
-                let (from, to) = (self.labels.get(index)?, self.labels.get(index + 1)?);
-                Some(format!(
-                    "{}, from {} to {}",
-                    change.shader, from.name, to.name
-                ))
-            });
-        let look_title = self.render_look_title(cx);
         let has_playhead = self.span().is_some();
-        let edited_look = self
-            .looks
-            .iter()
-            .find(|look| self.look.as_ref() == Some(&look.name) && !self.look_is_active(look))
-            .map(|look| look.name.clone());
-
-        let (status, status_color) = match (&self.shader, &self.error, &self.chain_error) {
-            (None, None, _) if self.sequence_open => {
-                let clips = self.plan.as_ref().map_or(0, |plan| plan.clips.len());
-                let seconds = self.asset_info.and_then(|info| info.video_seconds);
-                let mut status = match clips {
-                    1 => "1 clip".to_string(),
-                    _ => format!("{clips} clips"),
-                };
-                // It is not known until the preview has opened them.
-                if let Some(seconds) = seconds {
-                    status.push_str(&format!(", {seconds:.2} s"));
-                }
-                (status, theme.success)
-            }
-            (None, Some(error), _) if self.sequence_open => (
-                format!("Error on line {}", error.line.unwrap_or(1)),
-                theme.danger,
-            ),
-            (None, ..) => ("No shader".to_string(), theme.muted_foreground),
-            (Some(_), None, None) => ("Compiled".to_string(), theme.success),
-            (Some(_), None, Some(name)) => (format!("Error in {name}"), theme.danger),
-            (Some(_), Some(error), _) => (
-                match error.line {
-                    Some(line) => format!("Error on line {line}"),
-                    None => "Error".to_string(),
-                },
-                theme.danger,
-            ),
+        let (status, status_color) = match &self.error {
+            None => ("Compiled".to_string(), theme.success),
+            Some(CompileError {
+                line: Some(line), ..
+            }) => (format!("Error on line {line}"), theme.danger),
+            Some(_) => ("Error".to_string(), theme.danger),
+        };
+        let new_shader = |id: &'static str| {
+            Button::new(id)
+                .outline()
+                .small()
+                .on_click(cx.listener(|this, _, window, cx| this.new_shader(window, cx)))
         };
 
         div()
             .size_full()
             .flex()
+            .flex_col()
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
+                bar(cx)
                     .child(
+                        div().flex_1().min_w_0().child(
+                            Select::new(&self.shaders)
+                                .small()
+                                .accessibility_label("Shader")
+                                .placeholder("No shaders yet")
+                                .search_placeholder("Search shaders")
+                                .disabled(self.library.shaders.is_empty())
+                                .menu_max_h(px(420.)),
+                        ),
+                    )
+                    .child(
+                        new_shader("new-shader")
+                            .label("New")
+                            .tooltip("Make a new file in shaders/ (⌘N)"),
+                    ),
+            )
+            .when(self.shader.is_none(), |this| {
+                this.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .text_color(theme.muted_foreground)
+                        .child("Your shaders go here, one .wgsl file each in shaders/.")
+                        .child(new_shader("first-shader").label("New shader")),
+                )
+            })
+            .when(self.shader.is_some(), |this| {
+                this.child(
                         div().flex_1().min_h_0().child(
                             Editor::new(&self.editor)
                                 .appearance(false)
@@ -4470,15 +2376,8 @@ impl Lab {
                                 ),
                         )
                     })
-                    // A sequence with an error is not in the preview to be changed.
                     .when(
-                        match self.sequence_open {
-                            true => {
-                                self.problems.is_empty()
-                                    && (change_title.is_some() || look_title.is_some())
-                            }
-                            false => texture.is_some() || !self.params.is_empty(),
-                        },
+                        texture.is_some() || !self.params.is_empty(),
                         |this| {
                         this.child(
                             div()
@@ -4494,27 +2393,8 @@ impl Lab {
                                 .border_t_1()
                                 .border_color(theme.border)
                                 .text_xs()
-                                .when(!self.params.is_empty() && !self.sequence_open, |this| {
+                                .when(!self.params.is_empty(), |this| {
                                     this.child(self.render_presets(cx))
-                                })
-                                .when_some(change_title, |this, title| {
-                                    this.child(
-                                        div()
-                                            .flex_none()
-                                            .pb_1()
-                                            .text_color(theme.muted_foreground)
-                                            .child(title),
-                                    )
-                                })
-                                .children(look_title)
-                                .when(self.pass_has_own_values(), |this| {
-                                    this.child(
-                                        div()
-                                            .flex_none()
-                                            .pb_1()
-                                            .text_color(theme.muted_foreground)
-                                            .child("These values are the look's. The shader's file keeps its own."),
-                                    )
                                 })
                                 .children(texture)
                                 .children(self.params.iter().enumerate().filter(
@@ -4571,12 +2451,7 @@ impl Lab {
                                                                         .ghost()
                                                                         .xsmall()
                                                                         .selected(to.is_some())
-                                                                        .tooltip(match (self.sequence_open, self.spot) {
-                                                                            (true, Some(Spot::Change(_))) => "Go from one value to another over the transition",
-                                                                            (true, Some(Spot::Whole)) => "Go from one value to another over the sequence",
-                                                                            (true, _) => "Go from one value to another over the clip",
-                                                                            _ => "Go from one value to another over the video",
-                                                                        })
+                                                                        .tooltip("Go from one value to another over the video")
                                                                         .on_click(cx.listener(
                                                                             move |this, _, window, cx| {
                                                                                 this.toggle_moving(index, window, cx);
@@ -4671,50 +2546,8 @@ impl Lab {
                             .text_xs()
                             .text_color(status_color)
                             .child(status),
-                    ),
-            )
-            .child(
-                list("shaders", cx)
-                    .border_l_1()
-                    .child(
-                        header("Look", cx).child(
-                            Button::new("save-look")
-                                .label("Save")
-                                .ghost()
-                                .xsmall()
-                                .tooltip(match &edited_look {
-                                    Some(name) => format!("Save the changes to {name}"),
-                                    None => "Save the chain and its values as a look".to_string(),
-                                })
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.save_look(window, cx)),
-                                ),
-                        ),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .px_2()
-                            .pb_1()
-                            .child(Input::new(&self.look_name).xsmall()),
-                    )
-                    .children(looks)
-                    .when(!passes.is_empty(), |this| {
-                        this.child(header("Chain", cx)).children(passes)
-                    })
-                    .child(
-                        header("Shader", cx).child(
-                            Button::new("new-shader")
-                                .label("New")
-                                .ghost()
-                                .xsmall()
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.new_shader(window, cx)),
-                                ),
-                        ),
-                    )
-                    .children(rows),
-            )
+            })
     }
 }
 
@@ -4745,19 +2578,13 @@ impl Render for Lab {
             .on_action(
                 cx.listener(|this, _: &PreviousAsset, window, cx| this.step_asset(-1, window, cx)),
             )
-            .on_action(cx.listener(|this, _: &OpenAsset, window, cx| this.open_asset(window, cx)))
-            .on_action(cx.listener(|this, _: &NewShader, window, cx| this.new_shader(window, cx)))
             .on_action(
-                cx.listener(|this, _: &NewSequence, window, cx| this.new_sequence(window, cx)),
+                cx.listener(|this, _: &UploadAsset, window, cx| this.choose_upload(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &NewShader, window, cx| this.new_shader(window, cx)))
             .on_action(cx.listener(|this, _: &TogglePause, _, cx| this.toggle_pause(cx)))
             .on_action(cx.listener(|this, _: &StepForward, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &StepBack, _, cx| this.step(-1, cx)))
-            .on_action(cx.listener(|this, _: &CutClip, _, _| {
-                if this.sequence.is_some() {
-                    this.renderer.send(Command::Now(Ask::Cut));
-                }
-            }))
             .on_action(cx.listener(|this, _: &Restart, _, _| {
                 this.renderer.send(Command::Restart);
             }))
@@ -4789,65 +2616,47 @@ impl Render for Lab {
                 cx.quit();
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.add_assets(paths.paths().to_vec(), window, cx);
+                this.upload(paths.paths().to_vec(), window, cx);
             }))
             .child(
                 h_resizable("sides")
-                    .child(resizable_panel().child(self.render_asset_side(cx)))
+                    .child(resizable_panel().child(self.render_preview_side(cx)))
                     .child(resizable_panel().child(self.render_shader_side(cx))),
             )
     }
 }
 
-impl Hold {
-    /// The sequence with the held edge at `x`, and the time of the frame to show for it.
-    fn pulled(&self, x: Pixels) -> Option<(String, f64)> {
-        let edge = self.edge?;
-        let seconds = f64::from(self.layout.frames()) / f64::from(self.layout.rate);
-        let width = f64::from(self.bounds.size.width.max(px(1.)));
-        let by = f64::from(x - self.grabbed_at.x) / width * seconds;
-        let index = match self.spot {
-            Spot::Clip(index) => index,
-            Spot::Whole => return None,
-            Spot::Change(index) => {
-                return Some(match self.layout.stretch(index, edge, by) {
-                    Some(seconds) => (
-                        edit::stretch(&self.text, index, seconds),
-                        self.layout.with_change(index, seconds).halfway(index),
-                    ),
-                    None => (self.text.clone(), self.layout.halfway(index)),
-                });
-            }
-        };
-        let Some(cut) = self.layout.trim(index, edge, by) else {
-            return Some((self.text.clone(), self.layout.time_at(index, edge)));
-        };
-        let mut layout = self.layout.clone();
-        layout.places[index].frames =
-            ((cut.seconds * f64::from(layout.rate)).round() as u32).max(1);
-        let rate = f64::from(layout.rate);
-        let seconds = |layout: &Layout| f64::from(layout.places[index].frames) / rate;
-        let (was, now) = (seconds(&self.layout), seconds(&layout));
-        let text = edit::trim(&self.text, index, edge, cut);
-        Some((
-            edit::hold_points(&text, index, edge, was, now),
-            layout.time_at(index, edge),
-        ))
-    }
+/// The bar at the top of either side.
+fn bar(cx: &App) -> gpui::Div {
+    div()
+        .h(px(BAR_HEIGHT))
+        .flex_none()
+        .px_3()
+        .flex()
+        .items_center()
+        .gap_2()
+        .border_b_1()
+        .border_color(cx.theme().border)
 }
 
-/// The part of `before` that is something else in `after`, and what it is there.
-fn difference<'a>(before: &str, after: &'a str) -> (std::ops::Range<usize>, &'a str) {
-    let same = |pairs: &mut dyn Iterator<Item = (char, char)>| {
-        pairs
-            .take_while(|(a, b)| a == b)
-            .map(|(a, _)| a.len_utf8())
-            .sum::<usize>()
+fn shader_choices(library: &Library) -> Choices {
+    let shaders = library.shaders.iter().map(|path| Choice {
+        name: library.shader_name(path).into(),
+        path: Some(path.clone()),
+    });
+    SearchableVec::new(shaders.collect::<Vec<_>>())
+}
+
+fn asset_choices(library: &Library) -> Choices {
+    let assets = library.assets.iter().map(|path| Choice {
+        name: library.asset_name(path).into(),
+        path: Some(path.clone()),
+    });
+    let test_card = Choice {
+        name: "Test card".into(),
+        path: None,
     };
-    let start = same(&mut before.chars().zip(after.chars()));
-    let (old, new) = (&before[start..], &after[start..]);
-    let end = same(&mut old.chars().rev().zip(new.chars().rev()));
-    (start..before.len() - end, &new[..new.len() - end])
+    SearchableVec::new(assets.chain([test_card]).collect::<Vec<_>>())
 }
 
 /// A parameter's color as the color picker takes it.
@@ -4862,16 +2671,11 @@ fn hsla(color: [u8; 3]) -> gpui::Hsla {
 }
 
 /// The item `step` places after `current` in `items`, wrapping around.
-fn stepped<'a>(
-    items: impl Iterator<Item = &'a PathBuf>,
-    current: Option<&PathBuf>,
-    step: isize,
-) -> Option<PathBuf> {
-    let items = items.collect::<Vec<_>>();
+fn stepped(items: &[PathBuf], current: Option<&PathBuf>, step: isize) -> Option<PathBuf> {
     if items.is_empty() {
         return None;
     }
-    let index = match current.and_then(|current| items.iter().position(|item| *item == current)) {
+    let index = match current.and_then(|current| items.iter().position(|item| item == current)) {
         Some(index) => (index as isize + step).rem_euclid(items.len() as isize) as usize,
         None => 0,
     };
@@ -4894,80 +2698,4 @@ fn preformatted(line: &str) -> SharedString {
         return "\u{a0}".into();
     }
     line.replace(' ', "\u{a0}").into()
-}
-
-fn list(id: &'static str, cx: &App) -> Stateful<gpui::Div> {
-    let theme = cx.theme();
-    div()
-        .id(id)
-        .w(px(LIST_WIDTH))
-        .flex_none()
-        .h_full()
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .gap_px()
-        .pb_2()
-        .border_color(theme.border)
-        .bg(theme.sidebar)
-}
-
-fn header(title: &'static str, cx: &App) -> gpui::Div {
-    div()
-        .h(px(36.))
-        .flex_none()
-        .pl_3()
-        .pr_1()
-        .flex()
-        .items_center()
-        .justify_between()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(title)
-}
-
-fn row(
-    id: impl Into<gpui::ElementId>,
-    name: String,
-    selected: bool,
-    cx: &App,
-) -> Stateful<gpui::Div> {
-    let theme = cx.theme();
-    let hover = theme.list_hover;
-    div()
-        .id(id)
-        .mx_1()
-        .pl_2()
-        .pr_1()
-        .h(px(26.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .rounded_md()
-        .text_xs()
-        .cursor_pointer()
-        .when(selected, |this| {
-            this.bg(theme.list_active)
-                .text_color(theme.accent_foreground)
-        })
-        .when(!selected, |this| this.hover(move |style| style.bg(hover)))
-        .child(div().flex_1().min_w_0().truncate().child(name))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_what_differs_is_replaced() {
-        for (before, after, range, new) in [
-            ("from = 1\nto = 4", "from = 2\nto = 4", 7..8, "2"),
-            ("aa", "aaa", 2..2, "a"),
-            ("aaa", "aa", 2..3, ""),
-            ("é1", "è1", 0..2, "è"),
-            ("same", "same", 4..4, ""),
-        ] {
-            assert_eq!(difference(before, after), (range, new), "{before}");
-        }
-    }
 }

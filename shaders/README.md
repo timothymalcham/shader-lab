@@ -43,7 +43,7 @@ for where it has got to by the end, and the comment then holds both values:
 
 It goes evenly from the one to the other over the part between In and Out, or over the length
 of the video an export makes of an image. The shader needs nothing for it: `params.strength`
-is the value at the frame being drawn. Presets and looks hold both values too.
+is the value at the frame being drawn. Presets hold both values too.
 
 Between the two there can be points, each with a value and how far along it is:
 
@@ -105,42 +105,6 @@ Each value is written as it would be in the shader's own comment. A preset may l
 parameters out, and those keep their values when it is applied. The app writes this file when
 a preset is saved or deleted, and picks up edits made to it by hand.
 
-## Chains
-
-The app can stack shaders into a chain, where each one reads the picture the one before it
-drew. A shader needs nothing special for this: `src` returns the asset when the shader is
-first in the chain and the previous shader's output otherwise. Keep a shader to one effect, so
-that it combines with others.
-
-## Looks
-
-A look is a chain with each pass's values, in `looks/<name>.look`. Each `[section]` is a pass,
-named after its shader's path in `shaders/` without the extension, with the values written
-as the shader's own `// @param`, `// @color` and `// @toggle` lines would write them:
-
-```text
-[kuwahara]
-radius = 7
-
-[halftone]
-cell = 10.1
-paper = #fde047
-
-[crt]
-off
-curvature = 0.12
-```
-
-A parameter the look leaves out has the shader's default, and a name the shader does not
-declare is ignored, so a look keeps working when its shaders gain or lose parameters. A line
-that says `off` keeps the pass in the chain without drawing it, and one that says `defaults`
-makes the pass follow the shader's own values instead of holding its own. The app lists a
-look as soon as its file is written.
-
-The second picture a pass reads (see below) is in a look too, as
-`@texture = textures/noise.png`, so the same shader can read another in each look, and in each
-pass.
-
 ## Feedback
 
 `prev(uv)` returns what this shader itself drew at `uv` in the frame before, so an effect can
@@ -161,8 +125,6 @@ fn shade(uv: vec2f) -> vec4f {
 - The history is kept at 16 bits per channel, finer than the picture on screen or in a
   file, so a fade by a factor close to 1 goes all the way to black. What `shade` returns
   is held between 0 and 1.
-- In a chain, each shader has its own history: `prev` is that shader's output, not the
-  chain's.
 
 ## A second picture
 
@@ -179,16 +141,11 @@ fn shade(uv: vec2f) -> vec4f {
 
 - `tex(uv)` stretches the picture over the whole of `uv`, unless a `// @fit` line says
   otherwise, see below. To repeat it at its own size instead, read it with `tex_px` and wrap
-  the coordinates with `%` (see `grain`).
+  the coordinates with `%`.
 - `assets/textures/` holds pictures made for this: `noise.png`, 256 pixels square with
-  different noise in each channel, and `teal-orange.png`, a color lookup table (see `lut`
-  for how a table is read and how to make another).
+  different noise in each channel, and `teal-orange.png`, a color lookup table.
 - Any image or video in `assets/` can be named. The app shows a menu of them above the
-  sliders, and picking one writes its name into the line, or into the look when the pass is
-  of one. `blend`
-  lays it over the asset, `displace` bends the asset by it, and `mask` shows the asset where
-  it is bright. `transition`, `push`, `zoom-through`, `glitch-cut` and `luma-wipe` go from
-  one to the other.
+  sliders, and picking one writes its name into the line.
 - A video plays in step with the asset. Three seconds into the asset's video it is three
   seconds into the second one, however the preview got there and whatever part is kept or
   exported. A second video that is shorter starts over at its end, and both start over
@@ -212,7 +169,7 @@ buttons for it:
   between bars, and `stretch` pulls it into the frame's shape, which is also what happens
   without the line.
 - `tex` does this by itself, and returns black on the bars. `tex_inside(uv)` tells whether
-  `uv` is on the picture (see `blend`, which leaves the asset alone beside it).
+  `uv` is on the picture, to leave the asset alone beside it.
 - `tex_px` and `u.tex_size` are always of the picture as it is.
 - Leave the line out for a picture that is data, such as a lookup table.
 
@@ -230,8 +187,8 @@ Two more lines give the app a slider each for how a second video is timed:
 - `@offset` is how many seconds after the asset the second video starts. Until then its first
   frame is on. Below 0, it is already that far in when the asset starts.
 - `@speed` is how fast it plays: 0.5 is half as fast, and at 0 it stands still.
-- The app shows the sliders only while the second picture is a video, and a look holds the
-  values for each pass. The shader is not told them: `tex` reads the frame that is on.
+- The app shows the sliders only while the second picture is a video. The shader is not told
+  them: `tex` reads the frame that is on.
 - Without the lines, the two play together from the start.
 
 ## Changing over
@@ -256,7 +213,6 @@ fn shade(uv: vec2f) -> vec4f {
 - A second video starts when the change does, so that it is cut to from its beginning.
   `@offset` then counts from there: at -2, the first 2 seconds of it are skipped.
 - Return the asset at 0 and the second picture at 1, so that nothing jumps at either end.
-  `cargo test` checks this for every shader with the line.
 - The two parameters say when things happen, so they cannot move over the video themselves.
 
 ## The place in the video
@@ -297,7 +253,7 @@ every shader. Don't declare bindings, uniforms, or `@vertex` / `@fragment` entry
 | `tex_inside(uv: vec2f) -> bool` | Whether `uv` is on the second picture and not on a bar beside it. |
 | `tex_px(px: vec2i) -> vec4f` | The second picture's texel at integer pixel coordinates, unfiltered. |
 | `u.resolution: vec2f` | Size in pixels of the picture being drawn, which is the asset's size, in the preview as in an export. |
-| `u.asset_size: vec2f` | Size in pixels of what `src` reads: the image or video frame, or in a chain the picture from the shader before. |
+| `u.asset_size: vec2f` | Size in pixels of what `src` reads: the image or video frame. |
 | `u.time: f32` | Seconds since the shader was selected. Stops while paused. |
 | `u.position: f32` | Seconds from the start of the video to the frame being drawn, see The place in the video. |
 | `u.length: f32` | How many seconds long the video is, see The place in the video. |
@@ -323,27 +279,23 @@ Names starting with `sl_` or `Sl`, the names in the table, and `params` are take
 - **A shader that never mentions `u.time`, `u.delta`, `u.frame` or `prev` is drawn once** per
   asset frame, not continuously. Leave them out of effects that don't move.
 - **A shader that mentions `u.mouse` is drawn again when the pointer moves** over the preview,
-  and not otherwise (see `spotlight`). An export uses where the pointer was when it started.
-- **`u.level` follows the sound of a video** (see `pulse`), the same in an export as in the
+  and not otherwise. An export uses where the pointer was when it started.
+- **`u.level` follows the sound of a video**, the same in an export as in the
   preview. It is measured over a thirtieth of a second, so it jumps with every beat: for
   something that swells and fades, hold on to it with `prev`, as in
-  `max(u.level, prev(uv).a - 0.05)`. The sound is decoded only for a chain that mentions
+  `max(u.level, prev(uv).a - 0.05)`. The sound is decoded only for a shader that mentions
   `u.level`, once per video, and reads as 0 for the moment that takes.
 - **Sample with `src`, not `textureSample`.** `src` works inside loops and branches;
   `textureSample` does not compile there.
 - **Blur with `src_blur`, not a loop of samples.** It costs one sample however wide the blur,
   because it reads smaller copies of the picture, which are made only for shaders that call
   it. The blur is a quick one, slightly blocky when very wide: add two or three widths
-  together for a soft glow (see `bloom`), and loop over `src` only when the shape of the blur
-  matters. In a chain it blurs the picture from the shader before.
+  together for a soft glow, and loop over `src` only when the shape of the blur matters.
 - **The only state is `prev`.** A shader sees the current frame and its own last output: no
   second texture, no older frames.
 - Sizes in pixels of the picture divide by `u.resolution`; sizes in pixels of what `src`
   reads divide by `u.asset_size`. The two are the same size, so either works.
 - Start the file with a comment that says what the effect is.
 
-Run `cargo test` to check that every shader in this folder compiles. It also draws each one
-over a small picture and compares the result with the picture saved in `tests/renders/`, so a
-new shader, or one that now draws something else, fails until you run
-`UPDATE_RENDERS=1 cargo test renders` and have looked at what it wrote. Each case there is a
-look with values of its own: changing a parameter's default does not change its picture.
+Run `cargo test` to check that every shader in this folder compiles. It prints the errors of
+those that do not, with their lines.

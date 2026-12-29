@@ -3,9 +3,7 @@
 
 use crate::{
     gif::Gif,
-    sequence::{Plan, Problem},
-    shader::{self, CompileError, PARAMS_SIZE, Param, ParamKind},
-    strip::Layout,
+    shader::{self, CompileError, PARAMS_SIZE, Param},
     video::{self, Clip, Frame, Loudness, Range, Video, Writer},
 };
 use anyhow::{Context as _, Result};
@@ -27,10 +25,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod reel;
-
-use reel::Reel;
-
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "m4v"];
 pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"];
 
@@ -51,30 +45,18 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
 pub enum Command {
     /// The size of the preview in physical pixels.
     Resize(u32, u32),
-    /// The shaders the asset is drawn through, each reading what the one before it drew.
-    Chain {
-        passes: Vec<PassSource>,
-        /// Echoed in the [`Event::Chain`] that reports how compiling went.
+    /// The shader the asset is drawn through. With `None` it is shown as it is.
+    Shader {
+        source: Option<String>,
+        /// Echoed in the [`Event::Shader`] that reports how compiling went.
         id: u64,
-        /// Whether this is a different chain rather than an edit, which restarts its clock.
+        /// Whether this is a different shader rather than an edit, which restarts its clock.
         restart: bool,
     },
-    /// The parameters of one shader of the chain.
-    Params {
-        pass: usize,
-        params: Vec<Param>,
-    },
+    /// The shader's parameters with the values they are to have.
+    Params(Vec<Param>),
     /// `None` shows the built-in test card.
     Asset(Option<PathBuf>),
-    /// Shows a sequence. One that cannot be played leaves the one on screen there, unless
-    /// `restart`.
-    Sequence {
-        plan: Box<Plan>,
-        /// Echoed in the [`Event::Sequence`] that reports what is wrong with it.
-        id: u64,
-        /// Whether this is a different sequence rather than an edit, which keeps its place.
-        restart: bool,
-    },
     /// How many seconds long the video is that an export makes of a picture.
     StillSeconds(u32),
     Paused(bool),
@@ -134,8 +116,6 @@ pub enum Command {
 /// What the time of the frame on screen is asked for, as the video may be playing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Ask {
-    /// To cut a clip there.
-    Cut,
     /// To have a parameter, counted among those shown, go through a point there.
     AddPoint(usize),
     /// To move a point of a parameter there.
@@ -192,31 +172,13 @@ enum Sink {
     Gif(Gif),
 }
 
-/// One shader of a chain as the window describes it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PassSource {
-    pub source: String,
-    /// The values the pass has for its parameters where they are not the shader's defaults,
-    /// each spelled as the shader's file would spell it.
-    pub values: Vec<(String, String)>,
-    /// Whether the pass is switched off: compiled, so that its errors show, but not drawn.
-    pub off: bool,
-}
-
 pub enum Event {
-    Chain {
+    /// The parameters the shader declares, or why it does not compile.
+    Shader {
         id: u64,
-        /// For each shader of the chain, the parameters it declares with the values it has.
-        results: Vec<Result<Vec<Param>, CompileError>>,
+        result: Result<Vec<Param>, CompileError>,
     },
     Asset(Result<AssetInfo, String>),
-    /// What keeps a sequence from being played, which is nothing for one that is.
-    Sequence {
-        id: u64,
-        problems: Vec<Problem>,
-        /// Where its clips are, or would be if it could be played. `None` when that is not known.
-        layout: Option<Layout>,
-    },
     /// Frames drawn per second, sent when it changes. Zero while nothing is animating.
     FrameRate(u32),
     /// How large the picture is in the preview, in physical pixels for each of its own, and
@@ -246,7 +208,7 @@ pub enum Event {
 }
 
 /// A pixel of the picture: where it is, counted from the top left, and its color as the
-/// shaders left it and as the asset has it, in red, green and blue.
+/// shader left it and as the asset has it, in red, green and blue.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pixel {
     pub x: u32,
@@ -453,16 +415,17 @@ struct Moving {
 /// A frame of video where the decoder left it, as a texture the GPU can copy from.
 type Adopted = (wgpu::Texture, Frame);
 
-/// One shader of the chain.
-struct Pass {
+/// The shader the asset is drawn through.
+#[derive(Default)]
+struct Shader {
     source: String,
-    /// The last version of the source that compiled. Until one has, the pass draws what it
-    /// reads unchanged.
+    /// The last version of the source that compiled. Until one has, the asset is shown as it
+    /// is.
     pipeline: Option<wgpu::RenderPipeline>,
     animated: bool,
     /// Whether the shader reads what it drew in the frame before.
     feedback: bool,
-    /// Whether the shader reads what it is given blurred.
+    /// Whether the shader reads the asset blurred.
     blurs: bool,
     /// Whether the shader reads where the pointer is.
     pointed: bool,
@@ -472,172 +435,65 @@ struct Pass {
     positioned: bool,
     /// The change the shader makes once in the asset.
     change: Option<shader::Change>,
-    /// The second picture to read, which may be another than the source names.
-    texture: Option<String>,
-    /// The picture the shader reads beside what it is drawn over.
+    /// The picture the shader reads beside the asset.
     second: Option<Second>,
-    /// The parameters as the source has them.
-    params: Vec<Param>,
     /// The parameters with the values they are set to.
-    set: Vec<Param>,
-    /// Why the source as it is now does not compile.
-    error: Option<CompileError>,
-    uniform_buffer: wgpu::Buffer,
-    params_buffer: wgpu::Buffer,
+    params: Vec<Param>,
 }
 
-impl Pass {
+impl Shader {
     /// Whether a parameter goes from one value to another over the video.
     fn moves(&self) -> bool {
-        self.set.iter().any(|param| param.kind.moves())
+        self.params.iter().any(|param| param.kind.moves())
     }
 
     /// Whether what is drawn depends on where in the video it is.
     fn is_placed(&self) -> bool {
-        self.positioned || self.moves()
+        self.pipeline.is_some() && (self.positioned || self.moves())
+    }
+
+    /// Whether it builds on what it drew in the frame before.
+    fn feeds_back(&self) -> bool {
+        self.pipeline.is_some() && self.feedback
     }
 }
 
-/// What the chain draws through for an output of one size.
+/// What the shader draws through for an output of one size.
 struct Targets {
     size: (u32, u32),
-    /// A pair of textures that the passes before the last take turns drawing into.
-    textures: Vec<wgpu::Texture>,
-    /// For each pass that reads its own previous frame, the two textures it alternates
-    /// between: it draws into one while reading the other.
-    history: Vec<Option<[wgpu::Texture; 2]>>,
-    /// Which of a history's two textures is drawn into next.
+    /// For a shader that reads its own previous frame, the two textures it alternates between:
+    /// it draws into one while reading the other.
+    history: Option<[wgpu::Texture; 2]>,
+    /// Which of the history's two textures is drawn into next.
     turn: usize,
-    /// What each pass reads, for either turn.
-    bind_groups: [Vec<wgpu::BindGroup>; 2],
-    /// For either turn, what copies the last pass's history to the output, when it has one.
-    copies: [Option<wgpu::BindGroup>; 2],
+    /// What the shader reads, for either turn.
+    bind_groups: [wgpu::BindGroup; 2],
+    /// For either turn, what copies the history to the output, when there is one.
+    copies: Option<[wgpu::BindGroup; 2]>,
     /// The finished picture, which the preview keeps to show at whatever size it has.
     shown: wgpu::Texture,
     shows: wgpu::BindGroup,
     /// The same, but showing each pixel of the picture as a square, for looking at closely.
     shows_pixels: wgpu::BindGroup,
-    texture_mips: Vec<Mips>,
-    history_mips: Vec<Option<[Mips; 2]>>,
     shown_mips: Mips,
-    /// Whether `shown` has its smaller copies.
     /// How many of the shown picture's smaller copies hold the picture it has now.
     mipped: usize,
     /// Whether `shown` has a picture yet.
     drawn: bool,
 }
 
-/// What a video on screen is read from.
-enum Source {
-    Video(Video),
-    Sequence(Box<Reel>),
-}
-
-/// A frame of a video on screen.
-enum Shot {
-    Decoded(Frame),
-    /// A frame of a sequence by its number, which is made when it is shown.
-    Numbered(u32, f64),
-}
-
-impl Shot {
-    /// Seconds from the start of the video.
-    fn time(&self) -> f64 {
-        match self {
-            Self::Decoded(frame) => frame.time,
-            Self::Numbered(_, time) => *time,
-        }
-    }
-}
-
-impl Source {
-    fn frame_rate(&self) -> f32 {
-        match self {
-            Self::Video(video) => video.frame_rate,
-            Self::Sequence(reel) => reel.rate,
-        }
-    }
-
-    /// Seconds.
-    fn duration(&self) -> f64 {
-        match self {
-            Self::Video(video) => video.duration,
-            Self::Sequence(reel) => reel.duration(),
-        }
-    }
-
-    /// Which part of it is read. A later start is gone to at the next [`Self::rewind`].
-    fn set_range(&mut self, range: Range) {
-        match self {
-            Self::Video(video) => video.set_range(range),
-            Self::Sequence(reel) => reel.set_range(range),
-        }
-    }
-
-    fn rewind(&mut self) -> Result<()> {
-        match self {
-            Self::Video(video) => video.rewind(),
-            Self::Sequence(reel) => {
-                reel.rewind();
-                Ok(())
-            }
-        }
-    }
-
-    fn seek(&mut self, time: f64) -> Result<()> {
-        match self {
-            Self::Video(video) => video.seek(time),
-            Self::Sequence(reel) => {
-                reel.seek(time);
-                Ok(())
-            }
-        }
-    }
-
-    fn next_shot(&mut self) -> Option<Shot> {
-        match self {
-            Self::Video(video) => video.next_frame().map(Shot::Decoded),
-            Self::Sequence(reel) => reel.next_shot(),
-        }
-    }
-}
-
 struct Playback {
-    source: Source,
+    video: Video,
     /// The frame that follows the one on screen.
-    next: Option<Shot>,
+    next: Option<Frame>,
     /// Seconds into the video.
     clock: f64,
     /// The time of the frame on screen.
     shown: f64,
 }
 
-/// What is made once and serves every [`State`]: the preview's, and that of each clip of a
-/// sequence.
-#[derive(Clone)]
-struct Shared {
-    instance: wgpu::Instance,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
-    background: wgpu::Color,
-    bind_group_layout: wgpu::BindGroupLayout,
-    pipeline_layout: wgpu::PipelineLayout,
-    sampler: wgpu::Sampler,
-    pixel_sampler: wgpu::Sampler,
-    passthrough: wgpu::RenderPipeline,
-    mip_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
-    show: wgpu::RenderPipeline,
-    mip_params_buffer: wgpu::Buffer,
-    blank: wgpu::Texture,
-    timeline: wgpu::RenderPipeline,
-    timeline_params: Vec<Param>,
-    assets_dir: PathBuf,
-}
-
-/// An asset, the chain it is drawn through, and where in time it is.
+/// An asset, the shader it is drawn through, and where in time it is.
 struct State {
-    instance: wgpu::Instance,
     /// Where the preview is shown. `None` draws to files only, as the tests do.
     surface: Option<wgpu::Surface<'static>>,
     device: wgpu::Device,
@@ -653,13 +509,9 @@ struct State {
     /// Reads the nearest pixel instead of mixing the ones around a place.
     pixel_sampler: wgpu::Sampler,
     passthrough: wgpu::RenderPipeline,
-    /// The chain, which always has at least one pass.
-    passes: Vec<Pass>,
-    /// The passes that are switched off, which wait here with what they compiled to.
-    parked: Vec<Pass>,
-    /// For each pass of the chain as the window has it, its place in `passes`, or `None`
-    /// for one that is switched off.
-    places: Vec<Option<usize>>,
+    shader: Shader,
+    uniform_buffer: wgpu::Buffer,
+    params_buffer: wgpu::Buffer,
     /// The preview's targets, made when it next draws.
     targets: Option<Targets>,
 
@@ -670,7 +522,7 @@ struct State {
     /// A frame of video still where the decoder left it, on its way into `texture`.
     incoming: RefCell<Option<Adopted>>,
     /// The frames the GPU may not have finished reading, kept from being decoded over: those
-    /// of each of the last few times the chain was drawn.
+    /// of each of the last few times the asset was drawn.
     in_flight: RefCell<VecDeque<Vec<Adopted>>>,
     /// What draws a texture of each format into its next smaller copy.
     mip_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
@@ -701,12 +553,6 @@ struct State {
     place: [f64; 2],
     /// How many seconds long the video is that an export makes of a picture.
     still_seconds: f32,
-    /// For a clip of a sequence, where in its video it starts and how long it is on screen.
-    part: Option<(f64, f64)>,
-    /// What every shader's second picture is instead of the one it names: for a transition of
-    /// a sequence, the clip it leads to.
-    stand_in: Option<wgpu::Texture>,
-
     /// Where the pictures are that shaders name with `// @texture`.
     assets_dir: PathBuf,
     paused: bool,
@@ -744,15 +590,14 @@ struct State {
     bypass: bool,
     time: f64,
     frame: u32,
-    /// Whether the preview no longer shows what it should.
-    /// Whether the chain has something new to draw.
+    /// Whether there is something new to draw.
     dirty: bool,
     /// Whether the picture has to reach the screen again, as after the preview changed size.
     unpresented: bool,
     /// Whether the last frame could not be shown, as when the window is hidden. Nothing
     /// moves on until one can be: a frame of video that is never drawn would only pile up.
     hidden: bool,
-    /// When a chain that builds on its own output next takes a step over a still asset.
+    /// When a shader that builds on its own output next takes a step over a still asset.
     next_step: Instant,
     /// The uniforms of the pass that puts the finished picture on screen.
     show_uniform_buffer: wgpu::Buffer,
@@ -921,18 +766,40 @@ impl State {
                 mip_pipelines.push((target, built_in(shader::PASSTHROUGH, target)?));
             }
         }
-        let mip_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: PARAMS_SIZE as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let buffer = |size: usize| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: size as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let uniform_buffer = buffer(size_of::<Uniforms>());
+        let params_buffer = buffer(PARAMS_SIZE);
+        let show_uniform_buffer = buffer(size_of::<Uniforms>());
+        let mip_params_buffer = buffer(PARAMS_SIZE);
+        let timeline_uniform_buffer = buffer(size_of::<Uniforms>());
+        let timeline_params_buffer = buffer(PARAMS_SIZE);
         let blank = create_texture(&device, 1, 1, wgpu::TextureFormat::Rgba8Unorm);
-        let shared = Shared {
-            instance,
+        let texture = create_texture(&device, 1, 1, wgpu::TextureFormat::Rgba8Unorm);
+        let timeline_bind_group = create_bind_group(
+            &device,
+            &bind_group_layout,
+            &timeline_uniform_buffer,
+            &timeline_params_buffer,
+            &blank,
+            &blank,
+            &blank,
+            &sampler,
+        );
+
+        let mut state = Self {
+            surface,
             device,
             queue,
             config,
+            events,
+            cancel_export,
             background: wgpu::Color {
                 r: background[0],
                 g: background[1],
@@ -944,119 +811,9 @@ impl State {
             sampler,
             pixel_sampler,
             passthrough,
-            mip_pipelines,
-            show,
-            mip_params_buffer,
-            blank,
-            timeline,
-            timeline_params,
-            assets_dir,
-        };
-        let mut state = Self::over(shared, surface, events, cancel_export);
-        state.load_asset(None)?;
-        Ok(state)
-    }
-
-    /// One more state on the same GPU, with a chain and an asset of its own. Nothing of it is
-    /// shown by itself, and nobody is told of its events.
-    fn sibling(&self) -> Self {
-        let shared = Shared {
-            instance: self.instance.clone(),
-            device: self.device.clone(),
-            queue: self.queue.clone(),
-            config: self.config.clone(),
-            background: self.background,
-            bind_group_layout: self.bind_group_layout.clone(),
-            pipeline_layout: self.pipeline_layout.clone(),
-            sampler: self.sampler.clone(),
-            pixel_sampler: self.pixel_sampler.clone(),
-            passthrough: self.passthrough.clone(),
-            mip_pipelines: self.mip_pipelines.clone(),
-            show: self.show.clone(),
-            mip_params_buffer: self.mip_params_buffer.clone(),
-            blank: self.blank.clone(),
-            timeline: self.timeline.clone(),
-            timeline_params: self.timeline_params.clone(),
-            assets_dir: self.assets_dir.clone(),
-        };
-        let (events, _) = flume::unbounded();
-        Self::over(shared, None, events, Arc::default())
-    }
-
-    /// A state that has no asset yet, only a pixel in its place.
-    fn over(
-        shared: Shared,
-        surface: Option<wgpu::Surface<'static>>,
-        events: flume::Sender<Event>,
-        cancel_export: Arc<AtomicBool>,
-    ) -> Self {
-        let Shared {
-            instance,
-            device,
-            queue,
-            config,
-            background,
-            bind_group_layout,
-            pipeline_layout,
-            sampler,
-            pixel_sampler,
-            passthrough,
-            mip_pipelines,
-            show,
-            mip_params_buffer,
-            blank,
-            timeline,
-            timeline_params,
-            assets_dir,
-        } = shared;
-        let texture = create_texture(&device, 1, 1, wgpu::TextureFormat::Rgba8Unorm);
-        let passes = vec![create_pass(&device)];
-        let timeline_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let timeline_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: PARAMS_SIZE as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let timeline_bind_group = create_bind_group(
-            &device,
-            &bind_group_layout,
-            &timeline_uniform_buffer,
-            &timeline_params_buffer,
-            &blank,
-            &blank,
-            &blank,
-            &sampler,
-        );
-        let show_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let mut state = Self {
-            instance,
-            surface,
-            device,
-            queue,
-            config,
-            events,
-            cancel_export,
-            background,
-            bind_group_layout,
-            pipeline_layout,
-            sampler,
-            pixel_sampler,
-            passthrough,
-            passes,
-            parked: Vec::new(),
-            places: Vec::new(),
+            shader: Shader::default(),
+            uniform_buffer,
+            params_buffer,
             targets: None,
             texture,
             texture_mips: Mips(Vec::new()),
@@ -1078,8 +835,6 @@ impl State {
             level: 0.0,
             place: [0.0; 2],
             still_seconds: 5.0,
-            part: None,
-            stand_in: None,
             assets_dir,
             zoom: None,
             center: [0.5; 2],
@@ -1110,7 +865,8 @@ impl State {
             reported_frame_rate: 0,
         };
         state.texture_mips = state.create_mips(&state.texture);
-        state
+        state.load_asset(None)?;
+        Ok(state)
     }
 
     fn run(&mut self, commands: flume::Receiver<Command>) {
@@ -1166,7 +922,7 @@ impl State {
                 self.follow(self.place_in_time());
                 self.listen(false);
                 self.cue();
-                // A chain that builds on its own output takes its steps at the rate an export
+                // A shader that builds on its own output takes its steps at the rate an export
                 // would, so that it builds the same picture.
                 let paced = self.step_interval();
                 let due = paced.is_some_and(|interval| {
@@ -1223,32 +979,21 @@ impl State {
         delta
     }
 
-    /// Whether the chain has a shader that reads what it drew in the frame before.
+    /// Whether the picture is made from the one in the frame before.
     fn feeds_back(&self) -> bool {
-        !self.bypass
-            && self
-                .passes
-                .iter()
-                .any(|pass| pass.feedback && pass.pipeline.is_some())
+        !self.bypass && self.shader.feeds_back()
     }
 
     /// Whether the picture is drawn again at every refresh of the display.
     fn animates(&self) -> bool {
-        !self.paused
-            && !self.bypass
-            // Feedback takes a step for each frame of an export instead.
-            && !self.feeds_back()
-            && self
-                .passes
-                .iter()
-                .any(|pass| {
-                    // Over a video, the place in it changes only when the frame does.
-                    let moves = pass.animated || pass.is_placed() && self.playback.is_none();
-                    moves && pass.pipeline.is_some()
-                })
+        // Over a video, the place in it changes only when the frame does.
+        let moves = self.shader.animated && self.shader.pipeline.is_some()
+            || self.shader.is_placed() && self.playback.is_none();
+        // Feedback takes a step for each frame of an export instead.
+        moves && !self.paused && !self.bypass && !self.feeds_back()
     }
 
-    /// How far apart the steps of a chain with feedback are over an asset that is not a
+    /// How far apart the steps of a shader with feedback are over an asset that is not a
     /// video. Over a video, it takes a step whenever the video shows a new frame.
     fn step_interval(&self) -> Option<Duration> {
         (!self.paused && self.playback.is_none() && self.feeds_back())
@@ -1280,33 +1025,29 @@ impl State {
         let frame = self
             .playback
             .as_ref()
-            .and_then(|playback| Some((playback.next.as_ref()?.time(), playback.clock)))
+            .and_then(|playback| Some((playback.next.as_ref()?.time, playback.clock)))
             .map(|(next, clock)| Duration::from_secs_f64((next - clock).clamp(0.0, 1.0)));
-        // Over a video, second pictures change only when it does.
+        // Over a video, a second picture changes only when it does.
         let second = match self.playback {
             Some(_) => None,
             None => self
                 .moving()
-                .map(|(_, _, moving)| moving.borrow().until_next)
+                .map(|(_, moving)| moving.borrow().until_next)
                 // One that stands still has no next frame.
                 .filter(|wait| wait.is_finite())
-                .min_by(f64::total_cmp)
                 .map(|wait| Duration::from_secs_f64(wait.min(1.0))),
         };
         [frame, sound, second].into_iter().flatten().min()
     }
 
-    /// The second pictures that are videos, each with the pass that reads it and the texture
-    /// it is shown in. There are none to see in the asset as it is.
-    fn moving(&self) -> impl Iterator<Item = (&Pass, &wgpu::Texture, &RefCell<Moving>)> {
-        self.passes
-            .iter()
-            .filter(|_| !self.bypass)
-            .filter_map(|pass| Some((pass, pass.second.as_ref()?)))
-            .filter_map(|(pass, second)| Some((pass, &second.texture, &**second.moving.as_ref()?)))
+    /// The second picture when it is a video, with the texture it is shown in. There is none to
+    /// see in the asset as it is.
+    fn moving(&self) -> Option<(&wgpu::Texture, &RefCell<Moving>)> {
+        let second = self.shader.second.as_ref().filter(|_| !self.bypass)?;
+        Some((&second.texture, &**second.moving.as_ref()?))
     }
 
-    /// The time that second pictures are shown at: that of the video's frame on screen, so
+    /// The time that a second picture is shown at: that of the video's frame on screen, so
     /// that the two are always seen together the same way, or over a picture the shaders'
     /// clock.
     fn place_in_time(&self) -> f64 {
@@ -1319,13 +1060,10 @@ impl State {
     /// Where a time is in the part of the video that is kept, and how long that part is.
     /// Over a picture, that is the video an export would make of it, over and over.
     fn place_in_part(&self, time: f64) -> [f64; 2] {
-        if let Some((start, length)) = self.part {
-            return [(time - start).clamp(0.0, length), length];
-        }
         match &self.playback {
             Some(playback) => {
                 let start = self.trim.0.unwrap_or(0.0);
-                let length = self.trim.1.unwrap_or(playback.source.duration()) - start;
+                let length = self.trim.1.unwrap_or(playback.video.duration) - start;
                 [(time - start).clamp(0.0, length.max(0.0)), length]
             }
             None => {
@@ -1335,41 +1073,38 @@ impl State {
         }
     }
 
-    /// How far the change that a pass makes is, from 0 to 1.
-    fn change(&self, pass: &Pass) -> f32 {
+    /// How far the change that the shader makes is, from 0 to 1.
+    fn change(&self) -> f32 {
         let [position, length] = self.place;
-        pass.change.as_ref().map_or(0.0, |change| {
-            let (start, seconds) = change.times(&pass.set, length);
+        self.shader.change.as_ref().map_or(0.0, |change| {
+            let (start, seconds) = change.times(&self.shader.params, length);
             ((position - start) / seconds.max(0.001)).clamp(0.0, 1.0) as f32
         })
     }
 
-    /// How many seconds a pass's second video has played, by its own clock, when the asset is
-    /// at a time, and how fast that clock runs. Before the video starts it is below zero.
-    fn played(&self, pass: &Pass, time: f64) -> (f64, f64) {
-        let set = |name, default| f64::from(shader::number(&pass.set, name).unwrap_or(default));
+    /// How many seconds the second video has played, by its own clock, when the asset is at a
+    /// time, and how fast that clock runs. Before the video starts it is below zero.
+    fn played(&self, time: f64) -> (f64, f64) {
+        let params = &self.shader.params;
+        let set = |name, default| f64::from(shader::number(params, name).unwrap_or(default));
         let (offset, speed) = (set(shader::OFFSET, 0.0), set(shader::SPEED, 1.0));
         // A shader that changes over to the video has it start with the change.
-        let since = match &pass.change {
-            Some(change) => self.place[0] - change.times(&pass.set, self.place[1]).0,
+        let since = match &self.shader.change {
+            Some(change) => self.place[0] - change.times(params, self.place[1]).0,
             None => time,
         };
         ((since - offset) * speed, speed)
     }
 
-    /// Brings everything that goes by the asset's place in time to a time: what shaders are
-    /// told of it, and the second pictures that are videos.
+    /// Brings everything that goes by the asset's place in time to a time: what the shader is
+    /// told of it, and a second picture that is a video.
     fn follow(&mut self, time: f64) {
         let place = self.place_in_part(time);
-        let mut changed = place != self.place
-            && self
-                .passes
-                .iter()
-                .any(|pass| pass.is_placed() && pass.pipeline.is_some());
+        let mut changed = place != self.place && self.shader.is_placed();
         self.place = place;
-        for (pass, texture, moving) in self.moving() {
+        if let Some((texture, moving)) = self.moving() {
             let mut moving = moving.borrow_mut();
-            let (played, speed) = self.played(pass, time);
+            let (played, speed) = self.played(time);
             // Its first frame is on until it starts.
             let shown = moving.clip.go_to(played);
             moving.until_next = (moving.clip.until_next() - played.min(0.0)) / speed;
@@ -1426,7 +1161,7 @@ impl State {
         })
     }
 
-    /// Reads a pixel of the picture back from the GPU: of what the chain last drew into
+    /// Reads a pixel of the picture back from the GPU: of what the shader last drew into
     /// `targets`, and of the asset.
     fn read_pixel(&self, targets: &Targets, x: u32, y: u32) -> Option<Pixel> {
         let (shown, asset) = (&targets.shown, &self.texture);
@@ -1520,14 +1255,10 @@ impl State {
         }
     }
 
-    /// Finds how loud the video's sound is at the frame on screen, if a shader of the chain
-    /// reads that. The sound is decoded once, when one first does, and away from the
+    /// Finds how loud the video's sound is at the frame on screen, if the shader reads that. The sound is decoded once, when one first does, and away from the
     /// preview unless `wait` has the preview wait for it.
     fn listen(&mut self, wait: bool) {
-        let listens = self
-            .passes
-            .iter()
-            .any(|pass| pass.listens && pass.pipeline.is_some());
+        let listens = self.shader.listens && self.shader.pipeline.is_some();
         let (true, Some(path)) = (listens, &self.video_path) else {
             self.level = 0.0;
             return;
@@ -1717,11 +1448,11 @@ impl State {
                         self.trim = (start, end);
                     }
                 }
-                playback.source.set_range(self.trim);
+                playback.video.set_range(self.trim);
                 // The frame after the one on screen is already decoded, and may be past
                 // the new end.
                 if let (Some(end), Some(next)) = (self.trim.1, &playback.next)
-                    && next.time() > end
+                    && next.time > end
                 {
                     playback.next = None;
                 }
@@ -1740,8 +1471,8 @@ impl State {
             }
             Command::Step(frames) => {
                 if let Some(playback) = &self.playback {
-                    let frame = 1.0 / f64::from(playback.source.frame_rate().max(1.0));
-                    let last = (playback.source.duration() - frame).max(0.0);
+                    let frame = 1.0 / f64::from(playback.video.frame_rate.max(1.0));
+                    let last = (playback.video.duration - frame).max(0.0);
                     let start = self.trim.0.unwrap_or(0.0);
                     let end = self.trim.1.unwrap_or(last).max(start);
                     // Steps that come faster than they are taken add up.
@@ -1780,10 +1511,7 @@ impl State {
                 let moved = (mouse, down) != (self.mouse, self.mouse_down);
                 self.mouse = mouse;
                 self.mouse_down = down;
-                let read = self
-                    .passes
-                    .iter()
-                    .any(|pass| pass.pointed && pass.pipeline.is_some());
+                let read = self.shader.pointed && self.shader.pipeline.is_some();
                 self.dirty |= moved && read && !self.bypass;
                 return;
             }
@@ -1803,23 +1531,13 @@ impl State {
                     surface.configure(&self.device, &self.config);
                 }
             }
-            Command::Chain {
-                passes,
+            Command::Shader {
+                source,
                 id,
                 restart,
             } => {
-                let results = self.set_chain(passes, restart);
-                self.events.send(Event::Chain { id, results }).ok();
-            }
-            Command::Sequence { plan, id, restart } => {
-                let (problems, layout) = self.show_sequence(*plan, restart);
-                self.events
-                    .send(Event::Sequence {
-                        id,
-                        problems,
-                        layout,
-                    })
-                    .ok();
+                let result = self.set_shader(source, restart);
+                self.events.send(Event::Shader { id, result }).ok();
             }
             Command::Asset(path) => {
                 let result = self.load_asset(path.as_deref());
@@ -1834,15 +1552,7 @@ impl State {
                     .send(Event::Asset(result.map_err(|error| format!("{error:#}"))))
                     .ok();
             }
-            Command::Params { pass, params } => {
-                if let Some(Some(place)) = self.places.get(pass)
-                    && let Some(pass) = self.passes.get_mut(*place)
-                {
-                    let bytes = shader::pack_params(&params, 0.0);
-                    self.queue.write_buffer(&pass.params_buffer, 0, &bytes);
-                    pass.set = params;
-                }
-            }
+            Command::Params(params) => self.set_params(params),
             Command::StillSeconds(seconds) => self.still_seconds = seconds.max(1) as f32,
             Command::Paused(paused) => self.paused = paused,
             Command::Mouse { .. }
@@ -1861,13 +1571,6 @@ impl State {
                 self.time = 0.0;
                 self.frame = 0;
                 self.targets = None;
-                if let Some(Playback {
-                    source: Source::Sequence(reel),
-                    ..
-                }) = &mut self.playback
-                {
-                    reel.forget();
-                }
                 self.rewind_video();
             }
             Command::ExportFrame { path, size } => {
@@ -1895,154 +1598,90 @@ impl State {
         }
     }
 
-    /// Puts shaders in the place of the chain's, and returns for each the parameters it
-    /// declares with the values it has, or why it does not compile.
-    fn set_chain(
+    /// Draws the asset through another shader, or through an edit of the one there is, and
+    /// returns the parameters it declares, or why it does not compile. An edit that does not
+    /// leaves the last one that did on screen.
+    fn set_shader(
         &mut self,
-        passes: Vec<PassSource>,
+        source: Option<String>,
         restart: bool,
-    ) -> Vec<Result<Vec<Param>, CompileError>> {
-        // A pass keeps its place's last working shader while its source has an error.
-        // What the passes are tied to when they are drawn: their own earlier frames,
-        // and the pictures they name.
-        let shape_of = |passes: &[Pass]| {
-            passes
-                .iter()
-                .map(|pass| {
-                    let second = pass.second.as_ref();
-                    (
-                        pass.feedback,
-                        second.map(|second| (second.path.clone(), second.modified)),
-                    )
-                })
-                .collect::<Vec<_>>()
+    ) -> Result<Vec<Param>, CompileError> {
+        // What the targets are tied to: the shader's own earlier frames, and the picture it
+        // names.
+        let shape_of = |shader: &Shader| {
+            let second = shader.second.as_ref();
+            let second = second.map(|second| (second.path.clone(), second.modified));
+            (shader.feedback, second)
         };
-        let shape = shape_of(&self.passes);
-        let mut drawn = std::mem::take(&mut self.passes).into_iter();
-        let mut parked = std::mem::take(&mut self.parked).into_iter();
-        let mut previous = std::mem::take(&mut self.places)
-            .into_iter()
-            .map(|place| match place {
-                Some(_) => drawn.next(),
-                None => parked.next(),
-            });
-        let mut results = Vec::with_capacity(passes.len());
-        for PassSource {
-            source,
-            values,
-            off,
-        } in passes
-        {
-            let mut pass = previous
-                .next()
-                .flatten()
-                .unwrap_or_else(|| create_pass(&self.device));
-            let compiled = pass.pipeline.is_some() || pass.error.is_some();
-            let texture = shader::chosen_texture(&source, &values);
-            if !compiled || pass.source != source || pass.texture != texture {
-                self.compile(&mut pass, source, texture);
+        let shape = shape_of(&self.shader);
+        let result = match source {
+            Some(source) if self.shader.pipeline.is_some() && self.shader.source == source => {
+                shader::parse_params(&source)
             }
-            results.push(match &pass.error {
-                Some(error) => Err(error.clone()),
-                None => {
-                    let mut params = pass.params.clone();
-                    shader::set_values(&mut params, &values);
-                    self.queue.write_buffer(
-                        &pass.params_buffer,
-                        0,
-                        &shader::pack_params(&params, 0.0),
-                    );
-                    pass.set.clone_from(&params);
-                    Ok(params)
-                }
-            });
-            if off {
-                self.places.push(None);
-                self.parked.push(pass);
-            } else {
-                self.places.push(Some(self.passes.len()));
-                self.passes.push(pass);
+            Some(source) => self.compile(source).map(|shader| {
+                self.shader = shader;
+                self.shader.params.clone()
+            }),
+            None => {
+                self.shader = Shader::default();
+                Ok(Vec::new())
             }
+        };
+        match &result {
+            Ok(params) => self.set_params(params.clone()),
+            // What another shader drew would pass for this one's.
+            Err(_) if restart => self.shader = Shader::default(),
+            Err(_) => {}
         }
-        drop(previous);
-        if self.passes.is_empty() {
-            self.passes.push(create_pass(&self.device));
-        }
-        // What the shaders have drawn so far outlives an edit to them.
-        if restart || shape_of(&self.passes) != shape {
+        // What the shader has drawn so far outlives an edit to it.
+        if restart || shape_of(&self.shader) != shape {
             self.targets = None;
         }
         if restart {
             self.time = 0.0;
             self.frame = 0;
         }
-        results
+        result
     }
 
-    /// Compiles a pass's source, for it to read the second picture named by `texture`.
-    fn compile(&self, pass: &mut Pass, source: String, texture: Option<String>) {
-        let result = shader::compile(&source).and_then(|mut compiled| {
-            let second = match (&mut compiled.texture, &texture) {
-                (Some(declared), Some(name)) => {
-                    declared.name.clone_from(name);
-                    Some(self.load_second(pass.second.as_ref(), declared)?)
-                }
-                _ => None,
-            };
-            // A shader that reads its last frame back draws into its history.
-            let format = match compiled.feedback {
-                true => HISTORY_FORMAT,
-                false => self.config.format,
-            };
-            let pipeline =
-                create_pipeline(&self.device, &self.pipeline_layout, format, compiled.module)
-                    .map_err(|message| CompileError {
-                        message,
-                        line: None,
-                        range: None,
-                    })?;
-            Ok((
-                pipeline,
-                compiled.animated,
-                compiled.feedback,
-                compiled.blurs,
-                compiled.pointed,
-                compiled.listens,
-                compiled.positioned,
-                compiled.change,
-                second,
-                compiled.params,
-            ))
-        });
-        pass.source = source;
-        pass.texture = texture;
-        match result {
-            Ok((
-                pipeline,
-                animated,
-                feedback,
-                blurs,
-                pointed,
-                listens,
-                positioned,
-                change,
-                second,
-                params,
-            )) => {
-                pass.listens = listens;
-                pass.positioned = positioned;
-                pass.change = change;
-                pass.pipeline = Some(pipeline);
-                pass.animated = animated;
-                pass.feedback = feedback;
-                pass.blurs = blurs;
-                pass.pointed = pointed;
-                pass.second = second;
-                pass.params = params;
-                pass.error = None;
-            }
-            Err(error) => pass.error = Some(error),
-        }
+    fn set_params(&mut self, params: Vec<Param>) {
+        let bytes = shader::pack_params(&params, 0.0);
+        self.queue.write_buffer(&self.params_buffer, 0, &bytes);
+        self.shader.params = params;
+    }
+
+    fn compile(&self, source: String) -> Result<Shader, CompileError> {
+        let compiled = shader::compile(&source)?;
+        let second = match &compiled.texture {
+            Some(name) => Some(self.load_second(self.shader.second.as_ref(), name)?),
+            None => None,
+        };
+        // A shader that reads its last frame back draws into its history.
+        let format = match compiled.feedback {
+            true => HISTORY_FORMAT,
+            false => self.config.format,
+        };
+        let pipeline =
+            create_pipeline(&self.device, &self.pipeline_layout, format, compiled.module).map_err(
+                |message| CompileError {
+                    message,
+                    line: None,
+                    range: None,
+                },
+            )?;
+        Ok(Shader {
+            source,
+            pipeline: Some(pipeline),
+            animated: compiled.animated,
+            feedback: compiled.feedback,
+            blurs: compiled.blurs,
+            pointed: compiled.pointed,
+            listens: compiled.listens,
+            positioned: compiled.positioned,
+            change: compiled.change,
+            second,
+            params: compiled.params,
+        })
     }
 
     /// Reads the picture a shader names, unless `loaded` is that picture as the file is now.
@@ -2051,14 +1690,6 @@ impl State {
         loaded: Option<&Second>,
         name: &shader::TextureName,
     ) -> Result<Second, CompileError> {
-        if let Some(texture) = &self.stand_in {
-            return Ok(Second {
-                path: PathBuf::new(),
-                modified: None,
-                texture: texture.clone(),
-                moving: None,
-            });
-        }
         let path = self.assets_dir.join(&name.name);
         let modified = std::fs::metadata(&path)
             .and_then(|metadata| metadata.modified())
@@ -2106,9 +1737,9 @@ impl State {
         })
     }
 
-    /// Makes what the chain needs to draw an output of the given size.
+    /// Makes what is needed to draw an output of the given size.
     fn create_targets(&self, width: u32, height: u32) -> Targets {
-        let texture = |format: wgpu::TextureFormat| {
+        let texture = |format: wgpu::TextureFormat, mip_level_count: u32| {
             self.device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
                 size: wgpu::Extent3d {
@@ -2116,7 +1747,7 @@ impl State {
                     height,
                     depth_or_array_layers: 1,
                 },
-                mip_level_count: mip_level_count(width, height),
+                mip_level_count,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
@@ -2127,106 +1758,69 @@ impl State {
                 texture_binding_view_dimension: None,
             })
         };
-        let textures = match self.passes.len() {
-            0 | 1 => Vec::new(),
-            _ => vec![texture(self.config.format), texture(self.config.format)],
-        };
-        let history = self
-            .passes
-            .iter()
-            .map(|pass| {
-                pass.feedback
-                    .then(|| [texture(HISTORY_FORMAT), texture(HISTORY_FORMAT)])
-            })
-            .collect::<Vec<_>>();
-
-        // Where a pass's picture is, for the pass after it to read.
-        let drawn = |index: usize, turn: usize| match &history[index] {
-            Some(history) => &history[turn],
-            None => &textures[index % 2],
-        };
-        let bind_groups = [0, 1].map(|turn| {
-            self.passes
-                .iter()
-                .enumerate()
-                .map(|(index, pass)| {
-                    create_bind_group(
-                        &self.device,
-                        &self.bind_group_layout,
-                        &pass.uniform_buffer,
-                        &pass.params_buffer,
-                        match index {
-                            0 => &self.texture,
-                            _ => drawn(index - 1, turn),
-                        },
-                        match &history[index] {
-                            Some(history) => &history[1 - turn],
-                            None => &self.blank,
-                        },
-                        match &pass.second {
-                            Some(second) => &second.texture,
-                            None => &self.blank,
-                        },
-                        &self.sampler,
-                    )
-                })
-                .collect()
-        });
-        let copies = [0, 1].map(|turn| {
-            let last = self.passes.len().checked_sub(1)?;
-            let history = history[last].as_ref()?;
-            Some(create_bind_group(
+        let bind = |uniforms: &wgpu::Buffer,
+                    asset: &wgpu::Texture,
+                    previous: &wgpu::Texture,
+                    second: &wgpu::Texture,
+                    sampler: &wgpu::Sampler| {
+            create_bind_group(
                 &self.device,
                 &self.bind_group_layout,
-                &self.passes[last].uniform_buffer,
-                &self.passes[last].params_buffer,
-                &history[turn],
-                &self.blank,
-                &self.blank,
+                uniforms,
+                &self.params_buffer,
+                asset,
+                previous,
+                second,
+                sampler,
+            )
+        };
+        let history = self
+            .shader
+            .feedback
+            .then(|| [texture(HISTORY_FORMAT, 1), texture(HISTORY_FORMAT, 1)]);
+        let second = match &self.shader.second {
+            Some(second) => &second.texture,
+            None => &self.blank,
+        };
+        let bind_groups = [0, 1].map(|turn| {
+            let previous = history
+                .as_ref()
+                .map_or(&self.blank, |history| &history[1 - turn]);
+            bind(
+                &self.uniform_buffer,
+                &self.texture,
+                previous,
+                second,
                 &self.sampler,
-            ))
+            )
         });
-        let shown = texture(self.config.format);
-        let shows = create_bind_group(
-            &self.device,
-            &self.bind_group_layout,
-            &self.show_uniform_buffer,
-            &self.passes[0].params_buffer,
-            &shown,
-            &self.blank,
-            &self.texture,
-            &self.sampler,
-        );
-        let shows_pixels = create_bind_group(
-            &self.device,
-            &self.bind_group_layout,
-            &self.show_uniform_buffer,
-            &self.passes[0].params_buffer,
-            &shown,
-            &self.blank,
-            &self.texture,
-            &self.pixel_sampler,
-        );
-        let texture_mips = textures
-            .iter()
-            .map(|texture| self.create_mips(texture))
-            .collect();
-        let history_mips = history
-            .iter()
-            .map(|history| {
-                history
-                    .as_ref()
-                    .map(|[a, b]| [self.create_mips(a), self.create_mips(b)])
+        let copies = history.as_ref().map(|history| {
+            history.each_ref().map(|drawn| {
+                bind(
+                    &self.uniform_buffer,
+                    drawn,
+                    &self.blank,
+                    &self.blank,
+                    &self.sampler,
+                )
             })
-            .collect();
+        });
+        let shown = texture(self.config.format, mip_level_count(width, height));
+        let show = |sampler| {
+            bind(
+                &self.show_uniform_buffer,
+                &shown,
+                &self.blank,
+                &self.texture,
+                sampler,
+            )
+        };
+        let (shows, shows_pixels) = (show(&self.sampler), show(&self.pixel_sampler));
         let shown_mips = self.create_mips(&shown);
         Targets {
-            texture_mips,
-            history_mips,
             shown_mips,
             mipped: 0,
             size: (width, height),
-            textures,
             history,
             turn: 0,
             bind_groups,
@@ -2292,16 +1886,12 @@ impl State {
         }
     }
 
-    /// Draws the asset through the chain into `output`, which `targets` were made for.
-    /// `viewport` is where in the output the picture goes, or all of it.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_chain(
+    /// Draws the asset through the shader into `output`, which `targets` were made for.
+    fn draw_shader(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         targets: &mut Targets,
         output: &wgpu::TextureView,
-        viewport: Option<[f32; 4]>,
-        clear: wgpu::Color,
         time: f32,
         delta: f32,
         frame: u32,
@@ -2310,10 +1900,10 @@ impl State {
         // So does one of a second picture.
         let mut brought = Vec::new();
         let asset = (&self.texture, self.incoming.borrow_mut().take());
-        let seconds = self
+        let second = self
             .moving()
-            .map(|(_, texture, moving)| (texture, moving.borrow_mut().incoming.take()));
-        for (texture, incoming) in std::iter::once(asset).chain(seconds) {
+            .map(|(texture, moving)| (texture, moving.borrow_mut().incoming.take()));
+        for (texture, incoming) in std::iter::once(asset).chain(second) {
             let Some((frame, held)) = incoming else {
                 continue;
             };
@@ -2333,15 +1923,47 @@ impl State {
                 in_flight.pop_front();
             }
         }
+        let shader = &self.shader;
+        if shader.moves() {
+            let along = (self.place[0] / self.place[1].max(0.001)) as f32;
+            let bytes = shader::pack_params(&shader.params, along.clamp(0.0, 1.0));
+            self.queue.write_buffer(&self.params_buffer, 0, &bytes);
+        }
         let size = [targets.size.0 as f32, targets.size.1 as f32];
-        let turn = targets.turn;
-        // Showing the original is the first pass alone, drawing what it reads.
-        let count = if self.bypass { 1 } else { self.passes.len() };
-        let draw = |encoder: &mut wgpu::CommandEncoder,
-                    view: &wgpu::TextureView,
-                    to_output: bool,
-                    pipeline: &wgpu::RenderPipeline,
-                    bind_group: &wgpu::BindGroup| {
+        let second_size = shader.second.as_ref().map(|second| {
+            let texture = &second.texture;
+            [texture.width() as f32, texture.height() as f32]
+        });
+        self.queue.write_buffer(
+            &self.uniform_buffer,
+            0,
+            bytemuck::bytes_of(&Uniforms {
+                resolution: size,
+                asset_size: [self.texture.width() as f32, self.texture.height() as f32],
+                time,
+                delta,
+                frame,
+                mouse_down: f32::from(self.mouse_down),
+                level: self.level,
+                position: self.place[0] as f32,
+                length: self.place[1] as f32,
+                change: self.change(),
+                texture_fit: second_size.map_or([1.0; 2], |second| {
+                    shader::fit(&shader.params).spread(size, second)
+                }),
+                mouse: self.mouse,
+                texture_size: second_size.unwrap_or([1.0; 2]),
+            }),
+        );
+
+        // A blurred asset is read from its smaller copies, which last until it changes.
+        if shader.blurs && !self.bypass && !self.texture_mipped.replace(true) {
+            self.draw_mips(encoder, self.texture.format(), &self.texture_mips.0);
+        }
+        let mut draw = |view: &wgpu::TextureView,
+                        clear: wgpu::Color,
+                        pipeline: &wgpu::RenderPipeline,
+                        bind_group: &wgpu::BindGroup| {
             let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2349,10 +1971,7 @@ impl State {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(match to_output {
-                            true => clear,
-                            false => wgpu::Color::TRANSPARENT,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -2363,102 +1982,27 @@ impl State {
             });
             render.set_pipeline(pipeline);
             render.set_bind_group(0, bind_group, &[]);
-            if to_output && let Some([x, y, width, height]) = viewport {
-                render.set_viewport(x, y, width, height, 0.0, 1.0);
-            }
             render.draw(0..3, 0..1);
         };
-
-        for (index, pass) in self.passes.iter().take(count).enumerate() {
-            if pass.moves() {
-                let along = (self.place[0] / self.place[1].max(0.001)) as f32;
-                self.queue.write_buffer(
-                    &pass.params_buffer,
-                    0,
-                    &shader::pack_params(&pass.set, along.clamp(0.0, 1.0)),
-                );
+        let turn = targets.turn;
+        let reads = &targets.bind_groups[turn];
+        let pipeline = match &shader.pipeline {
+            Some(pipeline) if !self.bypass => pipeline,
+            _ => {
+                draw(output, wgpu::Color::BLACK, &self.passthrough, reads);
+                return;
             }
-            self.queue.write_buffer(
-                &pass.uniform_buffer,
-                0,
-                bytemuck::bytes_of(&Uniforms {
-                    resolution: size,
-                    // What the pass reads: the asset, or the pass before it.
-                    asset_size: match index {
-                        0 => [self.texture.width() as f32, self.texture.height() as f32],
-                        _ => size,
-                    },
-                    time,
-                    delta,
-                    frame,
-                    mouse_down: f32::from(self.mouse_down),
-                    level: self.level,
-                    position: self.place[0] as f32,
-                    length: self.place[1] as f32,
-                    change: self.change(pass),
-                    texture_fit: pass.second.as_ref().map_or([1.0; 2], |second| {
-                        shader::fit(&pass.set).spread(
-                            size,
-                            [
-                                second.texture.width() as f32,
-                                second.texture.height() as f32,
-                            ],
-                        )
-                    }),
-                    mouse: self.mouse,
-                    texture_size: pass.second.as_ref().map_or([1.0; 2], |second| {
-                        [
-                            second.texture.width() as f32,
-                            second.texture.height() as f32,
-                        ]
-                    }),
-                }),
-            );
-
-            // A pass that reads its input blurred needs the input's smaller copies.
-            if pass.blurs && pass.pipeline.is_some() && !self.bypass {
-                match index {
-                    // The asset's copies last until the asset changes.
-                    0 => {
-                        if !self.texture_mipped.replace(true) {
-                            self.draw_mips(encoder, self.texture.format(), &self.texture_mips.0);
-                        }
-                    }
-                    _ => {
-                        let (format, mips) = match &targets.history_mips[index - 1] {
-                            Some(history) => (HISTORY_FORMAT, &history[turn]),
-                            None => (self.config.format, &targets.texture_mips[(index - 1) % 2]),
-                        };
-                        self.draw_mips(encoder, format, &mips.0);
-                    }
-                }
+        };
+        match (&targets.history, &targets.copies) {
+            // It draws where it can read the picture back in the next frame.
+            (Some(history), Some(copies)) => {
+                let view = base_view(&history[turn]);
+                draw(&view, wgpu::Color::TRANSPARENT, pipeline, reads);
+                draw(output, wgpu::Color::BLACK, &self.passthrough, &copies[turn]);
             }
-
-            let last = index + 1 == count;
-            let pipeline = match &pass.pipeline {
-                Some(pipeline) if !self.bypass => pipeline,
-                _ => &self.passthrough,
-            };
-            let bind_group = &targets.bind_groups[turn][index];
-            match &targets.history[index] {
-                // The pass draws where it can read the picture back in the next frame.
-                Some(history) if !self.bypass => {
-                    let view = base_view(&history[turn]);
-                    draw(encoder, &view, false, pipeline, bind_group);
-                    if last && let Some(copy) = &targets.copies[turn] {
-                        draw(encoder, output, true, &self.passthrough, copy);
-                    }
-                }
-                _ if last => draw(encoder, output, true, pipeline, bind_group),
-                _ => {
-                    let view = base_view(&targets.textures[index % 2]);
-                    draw(encoder, &view, false, pipeline, bind_group);
-                }
-            }
+            _ => draw(output, wgpu::Color::BLACK, pipeline, reads),
         }
-        if !self.bypass {
-            targets.turn = 1 - turn;
-        }
+        targets.turn = 1 - turn;
     }
 
     fn export_frame(&mut self, path: &Path, size: Option<u32>) -> Result<()> {
@@ -2517,21 +2061,15 @@ impl State {
             Some(_) => self.trim,
             None => (None, None),
         };
-        let mut video = match (&self.playback, &self.video_path) {
-            (Some(playback), _) if let Source::Sequence(reel) = &playback.source => {
-                let mut again = reel.again(self)?;
-                again.set_range(range);
-                again.rewind();
-                Some(Source::Sequence(Box::new(again)))
-            }
-            (_, Some(source)) => Some(Source::Video(Video::open_range(source, range)?)),
-            _ => None,
+        let mut video = match &self.video_path {
+            Some(source) => Some(Video::open_range(source, range)?),
+            None => None,
         };
         let frame_rate = video
             .as_ref()
-            .map_or(STILL_FRAME_RATE, |video| video.frame_rate());
+            .map_or(STILL_FRAME_RATE, |video| video.frame_rate);
         let duration = video.as_ref().map_or(f64::from(seconds), |video| {
-            range.1.unwrap_or(video.duration()) - range.0.unwrap_or(0.0)
+            range.1.unwrap_or(video.duration) - range.0.unwrap_or(0.0)
         });
         let asset = (self.texture.width(), self.texture.height());
         // H.264 stores even sides.
@@ -2541,7 +2079,7 @@ impl State {
         };
         let (width, height) = fitted(export_size(asset, size));
         let target = self.create_export_target(width, height);
-        // At the asset's size the chain draws straight into the file's frames. At any other
+        // At the asset's size the shader draws straight into the file's frames. At any other
         // it draws at the asset's size, and the picture is then made smaller.
         let mut targets = match (width, height) == fitted(asset) {
             true => self.create_targets(width, height),
@@ -2575,13 +2113,13 @@ impl State {
                 }
                 let time = match &mut video {
                     Some(video) => {
-                        let Some(shot) = objc2::rc::autoreleasepool(|_| video.next_shot()) else {
+                        let Some(shown) = objc2::rc::autoreleasepool(|_| video.next_frame()) else {
                             break;
                         };
-                        objc2::rc::autoreleasepool(|_| self.show(video, &shot))?;
-                        self.level = self.level_at(shot.time());
-                        objc2::rc::autoreleasepool(|_| self.follow(shot.time()));
-                        shot.time() - *start.get_or_insert(shot.time())
+                        objc2::rc::autoreleasepool(|_| self.upload(&shown));
+                        self.level = self.level_at(shown.time);
+                        objc2::rc::autoreleasepool(|_| self.follow(shown.time));
+                        shown.time - *start.get_or_insert(shown.time)
                     }
                     None => {
                         let time = f64::from(index) / f64::from(frame_rate);
@@ -2696,7 +2234,7 @@ impl State {
         })
     }
 
-    /// Draws the asset through the chain into `target`, and returns its pixels as tightly
+    /// Draws the asset through the shader into `target`, and returns its pixels as tightly
     /// packed rows in the target's format.
     fn render_to(
         &mut self,
@@ -2712,23 +2250,14 @@ impl State {
 
         let view = target.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        // A file of another size than the chain draws at gets what the chain drew made
+        // A file of another size than the shader draws at gets what the shader drew made
         // smaller, the way the preview shows it.
         let scaled = targets.size != (width, height);
         let drawn = match scaled {
             true => base_view(&targets.shown),
             false => view.clone(),
         };
-        self.draw_chain(
-            &mut encoder,
-            targets,
-            &drawn,
-            None,
-            wgpu::Color::BLACK,
-            time,
-            delta,
-            frame,
-        );
+        self.draw_shader(&mut encoder, targets, &drawn, time, delta, frame);
         if scaled {
             targets.mipped = 0;
             self.show_picture(
@@ -2822,10 +2351,10 @@ impl State {
                 video_frame_rate: Some(video.frame_rate),
                 video_seconds: Some(video.duration),
             };
-            let next = video.next_frame().map(Shot::Decoded);
+            let next = video.next_frame();
             self.video_path = Some(path.to_path_buf());
             self.playback = Some(Playback {
-                source: Source::Video(video),
+                video,
                 next,
                 clock: first.time,
                 shown: first.time,
@@ -2866,101 +2395,6 @@ impl State {
         self.center = [0.5; 2];
     }
 
-    /// Opens a sequence and shows it, and returns what kept it from being. An edited one goes
-    /// on from where it was.
-    fn show_sequence(&mut self, plan: Plan, restart: bool) -> (Vec<Problem>, Option<Layout>) {
-        let mut playback = self.playback.take();
-        let old = match &mut playback {
-            Some(Playback {
-                source: Source::Sequence(reel),
-                shown,
-                ..
-            }) => Some((&mut **reel, *shown)),
-            _ => None,
-        };
-        let shown = old.as_ref().map(|(_, shown)| *shown);
-        let restart = restart || shown.is_none();
-        let mut reel = match Reel::open(self, plan, old.map(|(reel, _)| reel)) {
-            Ok(reel) => reel,
-            Err(refusal) => {
-                if restart {
-                    // Something else on screen would pass for the sequence.
-                    self.load_asset(None).ok();
-                    self.end_of_sound();
-                    let error = "The sequence cannot be played yet".to_string();
-                    self.events.send(Event::Asset(Err(error))).ok();
-                } else {
-                    self.playback = playback;
-                }
-                return (refusal.problems, refusal.layout);
-            }
-        };
-        let layout = reel.layout.clone();
-        let (width, height) = reel.size;
-        let duration = reel.duration();
-        let info = AssetInfo {
-            width,
-            height,
-            video_frame_rate: Some(reel.rate),
-            video_seconds: Some(duration),
-        };
-        // A kept part that is no longer all there is let go of.
-        let outside = |time: Option<f64>| time.is_some_and(|time| time >= duration);
-        if restart || outside(self.trim.0) || outside(self.trim.1) {
-            self.trim = (None, None);
-        }
-        reel.set_range(self.trim);
-        self.incoming.borrow_mut().take();
-        self.video_path = None;
-        self.end_of_sound();
-        self.set_texture_size(width, height, self.config.format);
-        self.playback = Some(Playback {
-            source: Source::Sequence(Box::new(reel)),
-            next: None,
-            clock: 0.0,
-            shown: 0.0,
-        });
-        self.reported_position = -1.0;
-        self.events.send(Event::Asset(Ok(info))).ok();
-        self.sought = Some(match (restart, shown) {
-            (false, Some(shown)) if shown < duration => shown,
-            _ => 0.0,
-        });
-        self.seek();
-        (Vec::new(), Some(layout))
-    }
-
-    /// Has the window play no sound, for an asset without any.
-    fn end_of_sound(&mut self) {
-        self.sound = Sound::Unread;
-        self.sounds = false;
-        self.cued = None;
-        self.events.send(Event::Sound(Cue::Source(None))).ok();
-    }
-
-    /// Puts a frame of `source` in the asset's place.
-    fn show(&mut self, source: &mut Source, shot: &Shot) -> Result<()> {
-        match (source, shot) {
-            (Source::Sequence(reel), Shot::Numbered(number, _)) => {
-                self.texture_mipped.set(false);
-                self.dirty = true;
-                reel.compose(*number, &self.texture)
-            }
-            (_, Shot::Decoded(frame)) => {
-                self.upload(frame);
-                Ok(())
-            }
-            (Source::Video(_), Shot::Numbered(..)) => unreachable!("a video has no such frame"),
-        }
-    }
-
-    /// The same for the preview, which goes on without a clip that cannot be read.
-    fn show_in_preview(&mut self, source: &mut Source, shot: &Shot) {
-        if let Err(error) = self.show(source, shot) {
-            eprintln!("{error:#}");
-        }
-    }
-
     fn upload(&mut self, frame: &Frame) {
         if frame.size() != (self.texture.width(), self.texture.height()) {
             return;
@@ -2971,7 +2405,7 @@ impl State {
     }
 
     /// Starts a frame on its way to a texture of its size. Returns what is left to copy when
-    /// the chain is next drawn.
+    /// the asset is next drawn.
     fn bring(&self, frame: &Frame, texture: &wgpu::Texture) -> Option<Adopted> {
         // The GPU reads the frame from where the decoder left it when it can. Copying it
         // through this process costs more than everything else a frame takes.
@@ -3053,9 +2487,9 @@ impl State {
         // Decoding stops short of catching up when the preview has fallen far behind.
         for _ in 0..4 {
             match playback.next.take() {
-                Some(frame) if frame.time() <= playback.clock => {
+                Some(frame) if frame.time <= playback.clock => {
                     newest = Some(frame);
-                    playback.next = playback.source.next_shot();
+                    playback.next = playback.video.next_frame();
                 }
                 Some(frame) => {
                     playback.next = Some(frame);
@@ -3063,26 +2497,26 @@ impl State {
                 }
                 None => {
                     // The end of the video: start over, a frame's time after the last frame.
-                    let interval = 1.0 / f64::from(playback.source.frame_rate().max(1.0));
-                    if playback.source.rewind().is_ok() {
-                        playback.next = playback.source.next_shot();
+                    let interval = 1.0 / f64::from(playback.video.frame_rate.max(1.0));
+                    if playback.video.rewind().is_ok() {
+                        playback.next = playback.video.next_frame();
                         playback.clock = playback
                             .next
                             .as_ref()
-                            .map_or(0.0, |frame| frame.time() - interval);
+                            .map_or(0.0, |frame| frame.time - interval);
                     }
                     break;
                 }
             }
         }
         if let Some(next) = &playback.next
-            && next.time() < playback.clock
+            && next.time < playback.clock
         {
-            playback.clock = next.time();
+            playback.clock = next.time;
         }
         if let Some(frame) = newest {
-            self.show_in_preview(&mut playback.source, &frame);
-            playback.shown = frame.time();
+            self.upload(&frame);
+            playback.shown = frame.time;
         }
         self.playback = Some(playback);
     }
@@ -3096,13 +2530,13 @@ impl State {
         let Some(mut playback) = self.playback.take() else {
             return false;
         };
-        if playback.source.seek(time.max(0.0)).is_ok()
-            && let Some(first) = playback.source.next_shot()
+        if playback.video.seek(time.max(0.0)).is_ok()
+            && let Some(first) = playback.video.next_frame()
         {
-            self.show_in_preview(&mut playback.source, &first);
-            playback.clock = first.time();
-            playback.shown = first.time();
-            playback.next = playback.source.next_shot();
+            self.upload(&first);
+            playback.clock = first.time;
+            playback.shown = first.time;
+            playback.next = playback.video.next_frame();
             self.dirty = true;
         }
         self.playback = Some(playback);
@@ -3136,9 +2570,9 @@ impl State {
             return;
         }
         // The line runs from the first frame's time to the last frame's.
-        let video = &playback.source;
-        let frame = 1.0 / f64::from(video.frame_rate().max(1.0));
-        let last = (video.duration() - frame).max(frame);
+        let video = &playback.video;
+        let frame = 1.0 / f64::from(video.frame_rate.max(1.0));
+        let last = (video.duration - frame).max(frame);
         let along = |time: f64| ((time / last).clamp(0.0, 1.0) as f32).to_string();
         let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
         let ground = format!(
@@ -3155,8 +2589,7 @@ impl State {
             ("inset", self.strip.inset.to_string()),
             ("scale", self.strip.scale.max(1.0).to_string()),
             ("ground", ground),
-        ]
-        .map(|(name, value)| (name.to_string(), value));
+        ];
         let mut params = self.timeline_params.clone();
         shader::set_values(&mut params, &values);
         self.queue.write_buffer(
@@ -3216,18 +2649,18 @@ impl State {
         let Some(mut playback) = self.playback.take() else {
             return;
         };
-        if playback.source.rewind().is_ok()
-            && let Some(first) = playback.source.next_shot()
+        if playback.video.rewind().is_ok()
+            && let Some(first) = playback.video.next_frame()
         {
-            self.show_in_preview(&mut playback.source, &first);
-            playback.clock = first.time();
-            playback.shown = first.time();
-            playback.next = playback.source.next_shot();
+            self.upload(&first);
+            playback.clock = first.time;
+            playback.shown = first.time;
+            playback.next = playback.video.next_frame();
         }
         self.playback = Some(playback);
     }
 
-    /// Draws the picture the chain made into the part `[x, y, width, height]` of `view`,
+    /// Draws the picture the shader made into the part `[x, y, width, height]` of `view`,
     /// which is `bounds` in size, over `clear`. `pixels` leaves its pixels unsmoothed.
     #[allow(clippy::too_many_arguments)]
     fn show_picture(
@@ -3303,8 +2736,8 @@ impl State {
         render.draw(0..3, 0..1);
     }
 
-    /// Draws a frame, and returns whether it reached the screen.
-    /// Puts the picture on screen, after drawing the asset through the chain again if `step`.
+    /// Puts the picture on screen, after drawing the asset through the shader again if `step`,
+    /// and returns whether it reached the screen.
     fn draw(&mut self, delta: f32, step: bool) -> bool {
         if self.config.width == 0 || self.config.height == 0 {
             self.dirty = false;
@@ -3324,7 +2757,7 @@ impl State {
             _ => return false,
         };
 
-        // The chain draws at the asset's own size, as an export does, so that the preview
+        // The shader draws at the asset's own size, as an export does, so that the preview
         // shows what an export would hold.
         let size = (self.texture.width(), self.texture.height());
         let mut targets = match self.targets.take() {
@@ -3334,16 +2767,8 @@ impl State {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         if step || !targets.drawn {
             let shown = base_view(&targets.shown);
-            self.draw_chain(
-                &mut encoder,
-                &mut targets,
-                &shown,
-                None,
-                wgpu::Color::BLACK,
-                self.time as f32,
-                delta,
-                self.frame,
-            );
+            let (time, frame) = (self.time as f32, self.frame);
+            self.draw_shader(&mut encoder, &mut targets, &shown, time, delta, frame);
             targets.drawn = true;
             targets.mipped = 0;
             self.frame = self.frame.wrapping_add(1);
@@ -3370,35 +2795,6 @@ impl State {
         self.queue.present(target);
         self.unpresented = false;
         true
-    }
-}
-
-fn create_pass(device: &wgpu::Device) -> Pass {
-    let buffer = |size: usize| {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: size as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    };
-    Pass {
-        source: String::new(),
-        pipeline: None,
-        animated: false,
-        pointed: false,
-        listens: false,
-        positioned: false,
-        change: None,
-        texture: None,
-        second: None,
-        feedback: false,
-        blurs: false,
-        params: Vec::new(),
-        set: Vec::new(),
-        error: None,
-        uniform_buffer: buffer(size_of::<Uniforms>()),
-        params_buffer: buffer(PARAMS_SIZE),
     }
 }
 

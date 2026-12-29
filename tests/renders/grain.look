@@ -1,6 +1,0 @@
-[grain]
-@texture = textures/noise.png
-amount = 0.18
-size = 1.5
-rate = 24
-colored = off

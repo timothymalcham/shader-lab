@@ -12,6 +12,7 @@ gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
 gpui-base = { version = "1.1.0", default-features = false, features = ["gpui-pre"] }
 gpui-component = { version = "1.1.0", features = ["tree-sitter"] }
+gpui-kit-assets = { version = "1.1.0", default-features = false, features = ["bundled", "gpui-pre"] }
 # The one `image` writes GIFs with, used directly to give every frame the same colors.
 gif = "0.14"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }

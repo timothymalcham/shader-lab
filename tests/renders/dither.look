@@ -1,6 +1,0 @@
-[dither]
-pixel = 3.5
-bias = -0.24
-invert = off
-dark = #121729
-light = #ede3c7
