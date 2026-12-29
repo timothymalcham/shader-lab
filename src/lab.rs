@@ -2063,7 +2063,7 @@ impl Lab {
             .child(
                 div()
                     .flex_none()
-                    .mx_5()
+                    .px_5()
                     .pt_3()
                     .pb_4()
                     .border_t_1()
