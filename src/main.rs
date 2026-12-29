@@ -10,6 +10,7 @@ mod sequence;
 mod session;
 mod shader;
 mod sound;
+mod strip;
 mod video;
 
 use gpui::{
@@ -78,6 +79,14 @@ fn main() {
             KeyBinding::new("space", lab::TogglePause, Some("Preview")),
             KeyBinding::new("right", lab::StepForward, Some("Preview")),
             KeyBinding::new("left", lab::StepBack, Some("Preview")),
+            // And these to the strip of clips.
+            KeyBinding::new("space", lab::TogglePause, Some("Strip")),
+            KeyBinding::new("right", lab::StepForward, Some("Strip")),
+            KeyBinding::new("left", lab::StepBack, Some("Strip")),
+            KeyBinding::new("backspace", lab::RemoveClip, Some("Strip")),
+            KeyBinding::new("delete", lab::RemoveClip, Some("Strip")),
+            KeyBinding::new("cmd-z", lab::UndoClip, Some("Strip")),
+            KeyBinding::new("cmd-shift-z", lab::RedoClip, Some("Strip")),
             KeyBinding::new("cmd-r", lab::Restart, Some("Lab")),
             KeyBinding::new("cmd-b", lab::ToggleOriginal, Some("Lab")),
             KeyBinding::new("cmd-shift-b", lab::ToggleSplit, Some("Lab")),

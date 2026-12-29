@@ -7,23 +7,25 @@ use crate::{
     render::{
         self, AssetInfo, Command, Cue, Event, Exported, PassSource, Pixel, Renderer, Strip, Trim,
     },
-    sequence::{self, Plan, Problem},
+    sequence::{self, Plan, Problem, edit},
     session::{self, Session},
     shader::{self, CompileError, Param, ParamKind},
+    strip::{Edge, Layout},
     video::Range,
 };
 use anyhow::{Context as _, Result};
 use gpui::{
-    Anchor, App, Context, DispatchPhase, Entity, ExternalPaths, FocusHandle, HoverListenerMode,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NativeView, PathPromptOptions,
-    PinchEvent, Pixels, Point, Rgba, ScrollEvent, SharedString, Stateful, Subscription, Task,
-    Window, actions, canvas, div, prelude::*, px,
+    Anchor, App, Bounds, Context, CursorStyle, DispatchPhase, DragMoveEvent, Entity, ExternalPaths,
+    FocusHandle, Focusable as _, HoverListenerMode, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, NativeView, PathPromptOptions, PinchEvent, Pixels, Point, Rgba, ScrollEvent,
+    SharedString, Stateful, Subscription, Task, Window, actions, canvas, div, prelude::*, px,
+    relative,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
-    input::{Editor, EditorState, Input, InputEvent, InputState, Position, TabSize},
+    input::{Editor, EditorState, Input, InputEvent, InputState, Position, Redo, TabSize, Undo},
     menu::{DropdownMenu as _, PopupMenuItem},
     resizable::{h_resizable, resizable_panel},
     slider::{Slider, SliderEvent, SliderState},
@@ -66,6 +68,9 @@ actions!(
         TrimStart,
         TrimEnd,
         TrimClear,
+        RemoveClip,
+        UndoClip,
+        RedoClip,
         Quit
     ]
 );
@@ -141,6 +146,62 @@ struct Track {
     width: Pixels,
 }
 
+/// A clip in the strip as it is written there.
+struct ClipLabel {
+    name: String,
+    /// The transition to the next clip.
+    change: Option<String>,
+}
+
+/// A clip of the strip that is held by the pointer.
+struct Hold {
+    index: usize,
+    /// The edge that is being moved. `None` moves the whole clip.
+    edge: Option<Edge>,
+    /// The sequence as it was when the clip was taken hold of, which every move goes by.
+    text: String,
+    layout: Layout,
+    /// Where the strip is in the window.
+    bounds: Bounds<Pixels>,
+    /// Where the pointer took hold.
+    grabbed_at: Point<Pixels>,
+    /// The gap the clip would be put in.
+    gap: Option<usize>,
+    /// The sequence with the edge where it is now.
+    trimmed: Option<String>,
+    /// Where the pointer has gone while the preview was busy with the last move.
+    waiting: Option<Pixels>,
+}
+
+/// A file from the list of assets on its way to the strip, and the name that goes with the
+/// pointer.
+#[derive(Clone)]
+struct AssetDrag {
+    path: PathBuf,
+    name: String,
+}
+
+impl Render for AssetDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .text_xs()
+            .child(self.name.clone())
+    }
+}
+
+/// How tall the strip of a sequence's clips is, in points.
+const STRIP_HEIGHT: f32 = 44.0;
+/// How far a clip has to be pulled before it leaves its place.
+const PULL: f32 = 4.0;
+
 /// How near the pointer has to be to an end of the kept part to take hold of it.
 const GRIP_REACH: f32 = 6.0;
 /// How much of the bottom of the preview a video's timeline takes, in points.
@@ -211,6 +272,20 @@ pub struct Lab {
     sequence_shown: bool,
     /// What keeps the newest version from being played.
     problems: Vec<Problem>,
+    /// Where the clips are in the version of the sequence that `layout_id` tells, for the strip.
+    layout: Option<Layout>,
+    layout_id: u64,
+    labels: Vec<ClipLabel>,
+    /// The clip of the strip that was last clicked.
+    clip: Option<usize>,
+    hold: Option<Hold>,
+    /// The gap that a file being dragged over the strip would go in.
+    drop_gap: Option<usize>,
+    /// What the strip changed while the editor had a shader's text, before and after, and what
+    /// of it was undone. The editor keeps the rest among its own changes.
+    strip_edits: Vec<(String, String)>,
+    strip_undone: Vec<(String, String)>,
+    strip_focus: FocusHandle,
 
     /// The shaders the asset is drawn through, in order. `shader` is the one at `pass`.
     chain: Vec<ChainPass>,
@@ -403,6 +478,15 @@ impl Lab {
             sequence_since: 0,
             sequence_shown: false,
             problems: Vec::new(),
+            layout: None,
+            layout_id: 0,
+            labels: Vec::new(),
+            clip: None,
+            hold: None,
+            drop_gap: None,
+            strip_edits: Vec::new(),
+            strip_undone: Vec::new(),
+            strip_focus: cx.focus_handle(),
             chain: Vec::new(),
             pass: 0,
             chain_error: None,
@@ -610,6 +694,7 @@ impl Lab {
         self.sequence = None;
         self.plan = None;
         self.problems.clear();
+        self.clear_strip();
         // The text of the sequence goes with it, and the shaders from before are back.
         if self.sequence_open {
             let (mut chain, mut pass, look) = self.set_aside.take().unwrap_or_default();
@@ -660,6 +745,7 @@ impl Lab {
         self.compile(String::new(), another);
         if another {
             self.plan = None;
+            self.clear_strip();
             self.sequence_shown = false;
             self.sequence_since = self.sequence_id;
         }
@@ -686,6 +772,10 @@ impl Lab {
                 // What the preview has to say of an earlier version is of no use now.
                 self.sequence_id += 1;
                 self.plan = None;
+                if edit::clips(text) == 0 {
+                    self.layout = None;
+                    self.labels.clear();
+                }
                 if !self.sequence_shown {
                     self.renderer.send(Command::Asset(None));
                 }
@@ -871,7 +961,11 @@ impl Lab {
                 });
                 self.mark(marks.collect(), cx);
             }
-            Event::Sequence { id, problems } => {
+            Event::Sequence {
+                id,
+                problems,
+                layout,
+            } => {
                 if self.sequence.is_none() || id <= self.sequence_since {
                     return;
                 }
@@ -879,11 +973,28 @@ impl Lab {
                 if id != self.sequence_id {
                     return;
                 }
+                if let (Some(layout), Some(plan)) = (layout, &self.plan) {
+                    let name = |path: &Path| self.library.asset_name(path);
+                    self.labels = plan
+                        .clips
+                        .iter()
+                        .map(|clip| ClipLabel {
+                            name: name(&clip.path),
+                            change: clip.change.as_ref().map(|change| change.shader.clone()),
+                        })
+                        .collect();
+                    self.clip = self.clip.filter(|clip| *clip < layout.places.len());
+                    self.layout = Some(layout);
+                    self.layout_id = id;
+                }
                 if !problems.is_empty() {
                     // The same text is worth another try, as when a file has come back.
                     self.plan = None;
                 }
                 self.tell_problems(problems, cx);
+                if let Some(x) = self.hold.as_mut().and_then(|hold| hold.waiting.take()) {
+                    self.trim_clip(x, cx);
+                }
             }
             Event::Asset(Ok(info)) => {
                 self.asset_info = Some(info);
@@ -2031,6 +2142,592 @@ impl Lab {
         )
     }
 
+    fn clear_strip(&mut self) {
+        self.layout = None;
+        self.labels.clear();
+        self.clip = None;
+        self.hold = None;
+        self.drop_gap = None;
+        self.strip_edits.clear();
+        self.strip_undone.clear();
+    }
+
+    /// Where the clips are, if that is known of the newest version of the sequence.
+    fn layout_now(&self) -> Option<&Layout> {
+        self.layout
+            .as_ref()
+            .filter(|_| self.layout_id == self.sequence_id)
+    }
+
+    /// The text of the sequence in the preview, saved or not.
+    fn sequence_text(&self, cx: &App) -> Option<String> {
+        let path = self.sequence.as_ref()?;
+        match self.sequence_open {
+            true => Some(self.editor.read(cx).value().to_string()),
+            false => std::fs::read_to_string(path).ok(),
+        }
+    }
+
+    /// Changes the text of the sequence from the strip, as one step to undo.
+    fn change_sequence(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(before) = self.sequence_text(cx) else {
+            return;
+        };
+        if before == text {
+            // The preview may have been shown something else on the way here.
+            self.show_sequence(&text, cx);
+            return;
+        }
+        if !self.sequence_open {
+            self.strip_edits.push((before.clone(), text.clone()));
+            self.strip_undone.clear();
+        }
+        self.put_sequence(&before, text, window, cx);
+    }
+
+    fn put_sequence(
+        &mut self,
+        before: &str,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sequence_open {
+            // Only what differs, so that the rest of the text stays where it is in view.
+            let (range, new) = difference(before, &text);
+            self.replace_in_source(range, new.to_string(), window, cx);
+        } else if let Some(path) = &self.sequence
+            && std::fs::write(path, &text).is_ok()
+        {
+            self.show_sequence(&text, cx);
+        }
+        cx.notify();
+    }
+
+    /// Takes back the last change to the sequence, or makes it again.
+    fn step_history(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.hold = None;
+        if self.sequence_open {
+            let editor = self.editor.read(cx).focus_handle(cx);
+            window.defer(cx, move |window, cx| match back {
+                true => editor.dispatch_action(&Undo, window, cx),
+                false => editor.dispatch_action(&Redo, window, cx),
+            });
+            return;
+        }
+        let edit = match back {
+            true => self.strip_edits.pop(),
+            false => self.strip_undone.pop(),
+        };
+        let (Some((before, after)), Some(now)) = (edit, self.sequence_text(cx)) else {
+            return;
+        };
+        let (from, to, other) = match back {
+            true => (&after, &before, &mut self.strip_undone),
+            false => (&before, &after, &mut self.strip_edits),
+        };
+        // The file was changed elsewhere since, and that is not to be lost.
+        if *from != now {
+            return;
+        }
+        other.push((before.clone(), after.clone()));
+        self.put_sequence(&now, to.clone(), window, cx);
+    }
+
+    /// Takes hold of the clip under the pointer, or of its edge.
+    fn grab_clip(
+        &mut self,
+        position: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.strip_focus.focus(window, cx);
+        self.clip = None;
+        self.hold = None;
+        cx.notify();
+        let (Some(layout), Some(text)) = (self.layout_now().cloned(), self.sequence_text(cx))
+        else {
+            return;
+        };
+        let in_frames = f64::from(layout.frames()) / f64::from(bounds.size.width.max(px(1.)));
+        let at = f64::from(position.x - bounds.origin.x) * in_frames;
+        let Some((index, edge)) = layout.at(at, f64::from(GRIP_REACH) * in_frames) else {
+            return;
+        };
+        self.clip = Some(index);
+        self.go_to(layout.time_at(index, edge.unwrap_or(Edge::Start)));
+        if self.sequence_open
+            && let Some(offset) = edit::place(&text, index)
+        {
+            self.editor.update(cx, |editor, cx| {
+                editor.set_cursor_position(self::position(&text, offset), window, cx);
+            });
+            self.strip_focus.focus(window, cx);
+        }
+        self.hold = Some(Hold {
+            index,
+            edge,
+            text,
+            layout,
+            bounds,
+            grabbed_at: position,
+            gap: None,
+            trimmed: None,
+            waiting: None,
+        });
+    }
+
+    fn go_to(&mut self, time: f64) {
+        self.position = time;
+        self.renderer.send(Command::Seek(time));
+    }
+
+    /// Follows the pointer with the clip that is held.
+    fn drag_clip(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(hold) = &mut self.hold else {
+            return;
+        };
+        if hold.edge.is_some() {
+            self.trim_clip(position.x, cx);
+            return;
+        }
+        let pulled = f32::from(position.x - hold.grabbed_at.x).abs();
+        if hold.gap.is_none() && pulled < PULL {
+            return;
+        }
+        let along = f64::from(position.x - hold.bounds.origin.x)
+            / f64::from(hold.bounds.size.width.max(px(1.)));
+        let gap = hold.layout.gap(along * f64::from(hold.layout.frames()));
+        if hold.gap != Some(gap) {
+            hold.gap = Some(gap);
+            cx.notify();
+        }
+    }
+
+    /// Moves the held edge to the pointer and shows the frame there. The text is left as it is
+    /// until the edge is let go of.
+    fn trim_clip(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let busy = self.layout_id != self.sequence_id;
+        let Some(hold) = &mut self.hold else {
+            return;
+        };
+        if busy {
+            hold.waiting = Some(x);
+            return;
+        }
+        let Some((text, time)) = hold.trim(x) else {
+            return;
+        };
+        if hold.trimmed.as_ref().unwrap_or(&hold.text) == &text {
+            return;
+        }
+        hold.trimmed = Some(text.clone());
+        self.show_sequence(&text, cx);
+        self.go_to(time);
+        cx.notify();
+    }
+
+    /// Writes down what became of the clip that is held.
+    fn release_clip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hold) = self.hold.take() else {
+            return;
+        };
+        cx.notify();
+        // Another version came from elsewhere in the meantime, and is not to be lost.
+        if self.sequence_text(cx).as_ref() != Some(&hold.text) {
+            return;
+        }
+        if hold.edge.is_some() {
+            let last = hold.waiting.and_then(|x| hold.trim(x));
+            if let Some((_, time)) = last {
+                self.go_to(time);
+            }
+            if let Some(text) = last.map(|(text, _)| text).or(hold.trimmed) {
+                self.change_sequence(text, window, cx);
+            }
+        } else if let Some(gap) = hold.gap
+            && edit::landing(hold.index, gap) != hold.index
+        {
+            self.clip = Some(edit::landing(hold.index, gap));
+            self.change_sequence(edit::shift(&hold.text, hold.index, gap), window, cx);
+        }
+    }
+
+    fn remove_clip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.layout_now().is_some()
+            && let (Some(index), Some(text)) = (self.clip.take(), self.sequence_text(cx))
+        {
+            self.hold = None;
+            self.change_sequence(edit::remove(&text, index), window, cx);
+        }
+    }
+
+    /// Follows files that are dragged over the strip.
+    fn drag_files(
+        &mut self,
+        position: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let gap = bounds.contains(&position).then(|| {
+            let along = f64::from(position.x - bounds.origin.x) / f64::from(bounds.size.width);
+            match self.layout_now() {
+                Some(layout) => Some(layout.gap(along * f64::from(layout.frames()))),
+                // One without clips has no layout, and one with errors has none that holds.
+                None => (edit::clips(&self.sequence_text(cx)?) == 0).then_some(0),
+            }
+        });
+        let gap = gap.flatten();
+        if self.drop_gap != gap {
+            self.drop_gap = gap;
+            cx.notify();
+        }
+    }
+
+    /// Puts files in the sequence where they were dropped.
+    fn drop_files(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(gap), Some(mut text)) = (self.drop_gap.take(), self.sequence_text(cx)) else {
+            return;
+        };
+        let paths = paths.iter().filter(|path| render::is_asset(path));
+        for (index, path) in paths.enumerate() {
+            let name = sequence::clip_name(path, &self.library);
+            text = edit::insert(&text, gap + index, &name);
+            self.clip = Some(gap + index);
+        }
+        self.strip_focus.focus(window, cx);
+        self.change_sequence(text, window, cx);
+    }
+
+    /// The clips of the sequence, under the timeline and as long as it.
+    fn render_strip(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.sequence.as_ref()?;
+        let theme = cx.theme();
+        let places = self
+            .layout
+            .as_ref()
+            .map_or(&[][..], |layout| &layout.places);
+        // While an edge is held the scale stays, and what is on its other side stays put.
+        let trimming = self.hold.as_ref().filter(|hold| hold.edge.is_some());
+        let frames = trimming
+            .map(|hold| &hold.layout)
+            .or(self.layout.as_ref())
+            .map_or(1, Layout::frames) as f32;
+        let moved = trimming
+            .filter(|hold| hold.edge == Some(Edge::Start))
+            .and_then(|hold| {
+                let (then, now) = (hold.layout.places.get(hold.index)?, places.get(hold.index)?);
+                Some(then.frames as f32 - now.frames as f32)
+            })
+            .unwrap_or(0.0);
+        let along = |frame: f32| relative((frame + moved) / frames);
+        let part = |of: u32, all: u32| relative(of as f32 / all.max(1) as f32);
+
+        let clips = places.iter().zip(&self.labels).enumerate();
+        let clips = clips
+            .map(|(index, (place, label))| {
+                let selected = self.clip == Some(index);
+                let before = index.checked_sub(1).map_or(0, |at| places[at].overlap);
+                let held = self.hold.as_ref().is_some_and(|hold| {
+                    hold.index == index && (hold.gap.is_some() || hold.trimmed.is_some())
+                });
+                let length = match (held, place.whole) {
+                    (true, Some(_)) => {
+                        format!("{:.2}–{:.2} s", place.from, place.from + place.seconds)
+                    }
+                    _ => format!("{:.2} s", place.seconds),
+                };
+                div()
+                    .absolute()
+                    .top_0()
+                    .h_full()
+                    .left(along(place.start as f32))
+                    .w(relative(place.frames as f32 / frames))
+                    .child(
+                        div()
+                            .size_full()
+                            .relative()
+                            .overflow_hidden()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(if selected {
+                                theme.ring
+                            } else {
+                                theme.background
+                            })
+                            .bg(if selected {
+                                theme.secondary_active
+                            } else {
+                                theme.secondary
+                            })
+                            .when(
+                                held && self.hold.as_ref().is_some_and(|h| h.gap.is_some()),
+                                |this| this.opacity(0.5),
+                            )
+                            // The name is where only this clip is on screen.
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(part(before, place.frames))
+                                    .right(part(place.overlap, place.frames))
+                                    .px(px(7.))
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .text_xs()
+                                    .child(div().truncate().child(label.name.clone()))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_color(theme.muted_foreground)
+                                            .child(length),
+                                    ),
+                            ),
+                    )
+            })
+            .collect::<Vec<_>>();
+
+        let changes = places
+            .iter()
+            .zip(&self.labels)
+            .enumerate()
+            .filter(|(_, (place, _))| place.overlap > 0)
+            .map(|(index, (place, label))| {
+                let name = label.change.clone().unwrap_or_default();
+                let tip = format!(
+                    "{name}, {:.2} s",
+                    f64::from(place.overlap)
+                        / f64::from(self.layout.as_ref().map_or(1.0, |l| l.rate))
+                );
+                div()
+                    .id(("change", index))
+                    .absolute()
+                    .top_0()
+                    .h_full()
+                    .left(along((place.start + place.frames - place.overlap) as f32))
+                    .w(relative(place.overlap as f32 / frames))
+                    .rounded(px(4.))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(theme.blue.opacity(0.35))
+                    .text_xs()
+                    .child(div().truncate().px(px(2.)).child(name))
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+            })
+            .collect::<Vec<_>>();
+
+        // Over everything, to show what can be pulled.
+        let light = theme.foreground.opacity(0.35);
+        let edges = places
+            .iter()
+            .enumerate()
+            .flat_map(|(index, place)| {
+                [
+                    (index * 2, place.start, 0.0),
+                    (index * 2 + 1, place.start + place.frames, -GRIP_REACH),
+                ]
+            })
+            .map(|(id, frame, shift)| {
+                div()
+                    .id(("edge", id))
+                    .absolute()
+                    .top_0()
+                    .h_full()
+                    .left(along(frame as f32))
+                    .ml(px(shift))
+                    .w(px(GRIP_REACH))
+                    .rounded(px(3.))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(move |style| style.bg(light))
+            })
+            .collect::<Vec<_>>();
+
+        let remove = self
+            .clip
+            .filter(|_| self.hold.is_none())
+            .and_then(|clip| places.get(clip))
+            .map(|place| {
+                div()
+                    .absolute()
+                    .top(px(1.))
+                    .left(along((place.start + place.frames - place.overlap) as f32))
+                    .ml(px(-28.))
+                    // It can be over the name of a short clip.
+                    .rounded(px(4.))
+                    .bg(theme.secondary_active)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new("remove-clip")
+                            .label("×")
+                            .ghost()
+                            .xsmall()
+                            .tooltip("Take the clip out")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.remove_clip(window, cx);
+                            })),
+                    )
+            });
+
+        let gap = self
+            .drop_gap
+            .or_else(|| {
+                let hold = self.hold.as_ref()?;
+                hold.gap
+                    .filter(|gap| edit::landing(hold.index, *gap) != hold.index)
+            })
+            .map(|gap| {
+                let at = self
+                    .layout
+                    .as_ref()
+                    .map_or(0.0, |layout| layout.gap_at(gap));
+                div()
+                    .absolute()
+                    .top(px(-3.))
+                    .bottom(px(-3.))
+                    .left(along(at as f32))
+                    .ml(px(-1.))
+                    .w(px(2.))
+                    .rounded(px(1.))
+                    .bg(theme.foreground)
+            });
+
+        // What is shown of a version with an error is an earlier one, which cannot be changed.
+        let stale = self.layout_now().is_none() && !self.problems.is_empty();
+        let empty = places.is_empty();
+        let cursor = self
+            .hold
+            .as_ref()
+            .and_then(|hold| match (hold.edge, hold.gap) {
+                (Some(_), _) => Some(CursorStyle::ResizeLeftRight),
+                (None, Some(_)) => Some(CursorStyle::ClosedHand),
+                (None, None) => None,
+            });
+        let lab = cx.entity();
+        let pointer = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                if let Some(cursor) = cursor {
+                    window.set_window_cursor_style(cursor);
+                }
+                window.on_mouse_event({
+                    let lab = lab.clone();
+                    move |event: &MouseDownEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble
+                            && event.button == MouseButton::Left
+                            && bounds.contains(&event.position)
+                        {
+                            cx.stop_propagation();
+                            lab.update(cx, |this, cx| {
+                                this.grab_clip(event.position, bounds, window, cx)
+                            });
+                        }
+                    }
+                });
+                // The pointer is followed wherever it goes in the window while it holds on.
+                window.on_mouse_event({
+                    let lab = lab.clone();
+                    move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble && lab.read(cx).hold.is_some() {
+                            cx.stop_propagation();
+                            lab.update(cx, |this, cx| match event.pressed_button {
+                                Some(MouseButton::Left) => this.drag_clip(event.position, cx),
+                                _ => this.release_clip(window, cx),
+                            });
+                        }
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && lab.read(cx).hold.is_some() {
+                        cx.stop_propagation();
+                        lab.update(cx, |this, cx| this.release_clip(window, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full();
+
+        Some(
+            div()
+                .id("strip")
+                .key_context("Strip")
+                .track_focus(&self.strip_focus)
+                .relative()
+                .flex_none()
+                .h(px(STRIP_HEIGHT))
+                .mx(px(12. + TIMELINE_INSET))
+                .mb_3()
+                .on_action(
+                    cx.listener(|this, _: &RemoveClip, window, cx| this.remove_clip(window, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &UndoClip, window, cx| {
+                        this.step_history(true, window, cx)
+                    }),
+                )
+                .on_action(cx.listener(|this, _: &RedoClip, window, cx| {
+                    this.step_history(false, window, cx)
+                }))
+                .on_drag_move(
+                    cx.listener(|this, event: &DragMoveEvent<AssetDrag>, _, cx| {
+                        this.drag_files(event.event.position, event.bounds, cx);
+                    }),
+                )
+                .on_drag_move(
+                    cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                        this.drag_files(event.event.position, event.bounds, cx);
+                    }),
+                )
+                .on_drop(cx.listener(|this, drag: &AssetDrag, window, cx| {
+                    this.drop_files(std::slice::from_ref(&drag.path), window, cx);
+                }))
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                    this.drop_files(paths.paths(), window, cx);
+                }))
+                .child(pointer)
+                .child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        // A clip that is made longer than there is room for ends out of sight.
+                        .when(trimming.is_some(), |this| this.overflow_hidden())
+                        .when(stale, |this| this.opacity(0.4))
+                        .when(!empty, |this| this.cursor(CursorStyle::OpenHand))
+                        .children(clips)
+                        .children(changes)
+                        .children(edges)
+                        .children(remove),
+                )
+                .when(empty, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_dashed()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Drag assets here"),
+                    )
+                })
+                .children(gap),
+        )
+    }
+
     /// Moves on to the next size an export can have.
     fn step_export_size(&mut self, cx: &mut Context<Self>) {
         const CHOICES: [Option<u32>; 5] = [None, Some(1080), Some(720), Some(480), Some(360)];
@@ -2070,11 +2767,22 @@ impl Lab {
             .enumerate()
             .map(|(index, (path, name))| {
                 let selected = self.sequence.is_none() && self.asset == path;
-                row(("asset", index), name, selected, cx).on_click(cx.listener(
-                    move |this, _, window, cx| {
+                // Only the strip of a sequence takes one.
+                let dragged = self
+                    .sequence
+                    .as_ref()
+                    .and(path.clone())
+                    .map(|path| AssetDrag {
+                        path,
+                        name: name.clone(),
+                    });
+                row(("asset", index), name, selected, cx)
+                    .when_some(dragged, |row, dragged| {
+                        row.on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_asset(path.clone(), window, cx);
-                    },
-                ))
+                    }))
             })
             .collect::<Vec<_>>();
 
@@ -2213,6 +2921,7 @@ impl Lab {
         });
 
         let timeline = self.render_timeline(cx);
+        let strip = self.render_strip(cx);
         let renderer = self.renderer.clone();
         let preview_size = self.preview_size.clone();
         let preview_origin = self.preview_origin.clone();
@@ -2349,6 +3058,7 @@ impl Lab {
                             )
                             .children(timeline),
                     )
+                    .children(strip)
                     .child(
                         div()
                             .h(px(36.))
@@ -3069,6 +3779,40 @@ impl Render for Lab {
     }
 }
 
+impl Hold {
+    /// The sequence with the held edge at `x`, and the time of the frame there.
+    fn trim(&self, x: Pixels) -> Option<(String, f64)> {
+        let edge = self.edge?;
+        let seconds = f64::from(self.layout.frames()) / f64::from(self.layout.rate);
+        let width = f64::from(self.bounds.size.width.max(px(1.)));
+        let by = f64::from(x - self.grabbed_at.x) / width * seconds;
+        let Some(cut) = self.layout.trim(self.index, edge, by) else {
+            return Some((self.text.clone(), self.layout.time_at(self.index, edge)));
+        };
+        let mut layout = self.layout.clone();
+        layout.places[self.index].frames =
+            ((cut.seconds * f64::from(layout.rate)).round() as u32).max(1);
+        Some((
+            edit::trim(&self.text, self.index, edge, cut),
+            layout.time_at(self.index, edge),
+        ))
+    }
+}
+
+/// The part of `before` that is something else in `after`, and what it is there.
+fn difference<'a>(before: &str, after: &'a str) -> (std::ops::Range<usize>, &'a str) {
+    let same = |pairs: &mut dyn Iterator<Item = (char, char)>| {
+        pairs
+            .take_while(|(a, b)| a == b)
+            .map(|(a, _)| a.len_utf8())
+            .sum::<usize>()
+    };
+    let start = same(&mut before.chars().zip(after.chars()));
+    let (old, new) = (&before[start..], &after[start..]);
+    let end = same(&mut old.chars().rev().zip(new.chars().rev()));
+    (start..before.len() - end, &new[..new.len() - end])
+}
+
 /// A parameter's color as the color picker takes it.
 fn hsla(color: [u8; 3]) -> gpui::Hsla {
     gpui::Rgba {
@@ -3171,4 +3915,22 @@ fn row(
         })
         .when(!selected, |this| this.hover(move |style| style.bg(hover)))
         .child(div().flex_1().min_w_0().truncate().child(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_differs_is_replaced() {
+        for (before, after, range, new) in [
+            ("from = 1\nto = 4", "from = 2\nto = 4", 7..8, "2"),
+            ("aa", "aaa", 2..2, "a"),
+            ("aaa", "aa", 2..3, ""),
+            ("é1", "è1", 0..2, "è"),
+            ("same", "same", 4..4, ""),
+        ] {
+            assert_eq!(difference(before, after), (range, new), "{before}");
+        }
+    }
 }

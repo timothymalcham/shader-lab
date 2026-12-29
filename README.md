@@ -92,6 +92,12 @@ agent, shows up in the app at once.
   the whole of it. A look, a shader or a clip that changes on disk changes in the sequence
   too. Click a shader or a look while a sequence is in the preview to draw it over all of
   the sequence; click the sequence again to be back at its text. A sequence is silent.
+- **The strip** under the preview of a sequence has its clips, as long as they are on the
+  timeline above. Drag a file onto it, from the Asset list or from the Finder, to add a clip.
+  Drag a clip to move it, or one of its edges to trim it, with the frame at the edge in the
+  preview. Click a clip to go to it, in the preview and in the text, and press its **×** or
+  Delete to take it out. Every one of these changes the text, and nothing in it but the lines
+  it has to. Command-Z takes it back.
 - **A video's sound plays with it** in the preview, and stays in step through pausing,
   going to another frame, loops and trims. It is silent while the video is paused or
   stepped through. **Sound** (⇧⌘M) switches it off, which the app remembers.
@@ -186,6 +192,8 @@ agent, shows up in the app at once.
 | `src/presets.rs` | The `.presets` file format. |
 | `src/looks.rs` | The `.look` file format. |
 | `src/sequence.rs` | The `.sequence` file format, and what is wrong with a file by line. |
+| `src/sequence/edit.rs` | What a change in the strip does to a sequence's text. |
+| `src/strip.rs` | Where the clips are along the strip, and what dragging them comes to. |
 | `src/session.rs` | The `.session` file, which holds what was open. |
 | `src/video.rs` | Video decoding and encoding, and copying a video's sound into an export. |
 | `src/sound.rs` | Plays a video's sound on the main thread, in step with the renderer's clock. |

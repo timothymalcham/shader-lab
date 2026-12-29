@@ -5,6 +5,7 @@ use crate::{
     gif::Gif,
     sequence::{Plan, Problem},
     shader::{self, CompileError, PARAMS_SIZE, Param, ParamKind},
+    strip::Layout,
     video::{self, Clip, Frame, Loudness, Range, Video, Writer},
 };
 use anyhow::{Context as _, Result};
@@ -200,6 +201,8 @@ pub enum Event {
     Sequence {
         id: u64,
         problems: Vec<Problem>,
+        /// Where its clips are, or would be if it could be played. `None` when that is not known.
+        layout: Option<Layout>,
     },
     /// Frames drawn per second, sent when it changes. Zero while nothing is animating.
     FrameRate(u32),
@@ -1787,8 +1790,14 @@ impl State {
                 self.events.send(Event::Chain { id, results }).ok();
             }
             Command::Sequence { plan, id, restart } => {
-                let problems = self.show_sequence(*plan, restart);
-                self.events.send(Event::Sequence { id, problems }).ok();
+                let (problems, layout) = self.show_sequence(*plan, restart);
+                self.events
+                    .send(Event::Sequence {
+                        id,
+                        problems,
+                        layout,
+                    })
+                    .ok();
             }
             Command::Asset(path) => {
                 let result = self.load_asset(path.as_deref());
@@ -2836,7 +2845,7 @@ impl State {
 
     /// Opens a sequence and shows it, and returns what kept it from being. An edited one goes
     /// on from where it was.
-    fn show_sequence(&mut self, plan: Plan, restart: bool) -> Vec<Problem> {
+    fn show_sequence(&mut self, plan: Plan, restart: bool) -> (Vec<Problem>, Option<Layout>) {
         let mut playback = self.playback.take();
         let old = match &mut playback {
             Some(Playback {
@@ -2850,7 +2859,7 @@ impl State {
         let restart = restart || shown.is_none();
         let mut reel = match Reel::open(self, plan, old.map(|(reel, _)| reel)) {
             Ok(reel) => reel,
-            Err(problems) => {
+            Err(refusal) => {
                 if restart {
                     // Something else on screen would pass for the sequence.
                     self.load_asset(None).ok();
@@ -2860,9 +2869,10 @@ impl State {
                 } else {
                     self.playback = playback;
                 }
-                return problems;
+                return (refusal.problems, refusal.layout);
             }
         };
+        let layout = reel.layout.clone();
         let (width, height) = reel.size;
         let duration = reel.duration();
         let info = AssetInfo {
@@ -2894,7 +2904,7 @@ impl State {
             _ => 0.0,
         });
         self.seek();
-        Vec::new()
+        (Vec::new(), Some(layout))
     }
 
     /// Has the window play no sound, for an asset without any.

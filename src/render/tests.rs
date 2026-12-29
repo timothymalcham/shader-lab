@@ -1910,7 +1910,7 @@ fn a_sequence_plays_its_clips_in_order() {
     let first = counting_video("sequence-first.mp4");
     let (mut state, _events) = headless();
     let two = plan(vec![clip(&first, 1.0, None), clip(&first, 0.2, Some(0.3))]);
-    assert_eq!(state.show_sequence(two, true), []);
+    assert_eq!(state.show_sequence(two, true).0, []);
     let wanted = (30..45).chain(6..15).collect::<Vec<_>>();
 
     let file = scratch("sequence.mp4");
@@ -1965,7 +1965,7 @@ fn a_transition_has_both_clips_in_it() {
     };
     // As long as the shader has it, and then as long as the sequence does.
     for (seconds, frames) in [(None, 12), (Some(0.2), 6)] {
-        assert_eq!(state.show_sequence(make(seconds), true), []);
+        assert_eq!(state.show_sequence(make(seconds), true).0, []);
         let playback = state.playback.as_ref().unwrap();
         assert_eq!(
             (playback.source.duration() * 30.0).round() as usize,
@@ -2011,7 +2011,7 @@ fn shade(uv: vec2f) -> vec4f {
         off: false,
     }];
     let sequence = plan(vec![clip(&video, 0.0, Some(1.0)), second]);
-    assert_eq!(state.show_sequence(sequence, true), []);
+    assert_eq!(state.show_sequence(sequence, true).0, []);
     for (time, along) in [(1.0, 0.0), (2.0, 0.5), (2.5, 0.75)] {
         state.handle(Command::Seek(time));
         state.seek();
@@ -2040,7 +2040,7 @@ fn clips_are_fitted_to_the_frame() {
         let mut wide = wide.clone();
         wide.fit = fit;
         let sequence = plan(vec![clip(&video, 0.0, Some(0.5)), wide]);
-        assert_eq!(state.show_sequence(sequence, true), []);
+        assert_eq!(state.show_sequence(sequence, true).0, []);
         assert_eq!((state.texture.width(), state.texture.height()), (64, 48));
         state.handle(Command::Seek(1.0));
         state.seek();
@@ -2061,7 +2061,7 @@ fn clips_are_fitted_to_the_frame() {
     let mut sized = plan(vec![clip(&video, 0.0, None)]);
     sized.size = Some((100, 50));
     sized.rate = Some(10.0);
-    assert_eq!(state.show_sequence(sized, true), []);
+    assert_eq!(state.show_sequence(sized, true).0, []);
     assert_eq!((state.texture.width(), state.texture.height()), (100, 50));
     // At a rate of its own, it shows the frame each of its frames falls on.
     let file = scratch("sequence-rate.mp4");
@@ -2080,7 +2080,7 @@ fn a_sequence_is_edited_while_it_plays() {
     let video = counting_video("sequence-edit.mp4");
     let (mut state, events) = headless();
     let first = plan(vec![clip(&video, 0.0, Some(1.0)), clip(&video, 0.5, None)]);
-    assert_eq!(state.show_sequence(first.clone(), true), []);
+    assert_eq!(state.show_sequence(first.clone(), true).0, []);
     state.handle(Command::Paused(true));
     state.handle(Command::Seek(0.5));
     state.seek();
@@ -2089,7 +2089,7 @@ fn a_sequence_is_edited_while_it_plays() {
     // The clips change places.
     let mut turned = first.clone();
     turned.clips.reverse();
-    assert_eq!(state.show_sequence(turned, false), []);
+    assert_eq!(state.show_sequence(turned, false).0, []);
     assert_eq!(counted(asset_pixel(&state)[1]), 30);
 
     let lines = |problems: Vec<Problem>| {
@@ -2118,12 +2118,12 @@ fn a_sequence_is_edited_while_it_plays() {
         broken(&|plan| plan.clips[0].change = leads(&only("r").source, None)),
     ];
     for (case, line) in cases.into_iter().zip([5, 5, 5, 5, 2, 2]) {
-        assert_eq!(lines(state.show_sequence(case, false)), [line]);
+        assert_eq!(lines(state.show_sequence(case, false).0), [line]);
         assert_eq!(counted(asset_pixel(&state)[1]), 30, "it stays as it was");
     }
     // One that is opened with an error does not leave another in its place.
     let case = broken(&|plan| plan.clips[1].from = 9.0);
-    assert_eq!(lines(state.show_sequence(case, true)), [5]);
+    assert_eq!(lines(state.show_sequence(case, true).0), [5]);
     assert!(state.playback.is_none());
     assert!(matches!(
         events
@@ -2132,6 +2132,61 @@ fn a_sequence_is_edited_while_it_plays() {
             .last(),
         Some(Event::Asset(Err(_)))
     ));
+    std::fs::remove_file(video).ok();
+}
+
+/// The strip in the window goes by where the preview has the clips, and however far an edge is
+/// pulled there, what comes of it can be played.
+#[test]
+fn a_trim_in_the_strip_can_be_played() {
+    use crate::strip::Edge;
+
+    let video = counting_video("sequence-strip.mp4");
+    let picture = root().join("tests/fixtures/picture.png");
+    let (mut state, _events) = headless();
+    let mut clips = vec![
+        clip(&video, 0.25, Some(1.0)),
+        clip(&picture, 0.0, Some(1.0)),
+        clip(&video, 0.0, None),
+    ];
+    clips[0].change = leads(BOTH, Some(0.4));
+    clips[1].change = leads(BOTH, Some(0.3));
+    let (problems, layout) = state.show_sequence(plan(clips.clone()), true);
+    assert_eq!(problems, []);
+    let layout = layout.unwrap();
+    let starts = layout
+        .places
+        .iter()
+        .map(|place| (place.start, place.frames, place.overlap));
+    assert_eq!(
+        starts.collect::<Vec<_>>(),
+        [(0, 30, 12), (18, 30, 9), (39, 45, 0)]
+    );
+    assert_eq!(layout.places[1].whole, None);
+
+    for index in 0..3 {
+        for edge in [Edge::Start, Edge::End] {
+            for by in [-20.0, -0.37, -0.02, 0.11, 0.5, 20.0] {
+                let Some(cut) = layout.trim(index, edge, by) else {
+                    continue;
+                };
+                let mut clips = clips.clone();
+                clips[index].from = cut.from;
+                clips[index].seconds = (!cut.to_the_end).then_some(cut.seconds);
+                let (problems, _) = state.show_sequence(plan(clips), false);
+                assert_eq!(problems, [], "clip {index}, {edge:?}, {by} s");
+            }
+        }
+    }
+
+    // One that cannot be played still tells where its clips are, for a drag to mend it.
+    clips[0].change = leads(BOTH, Some(3.0));
+    let (problems, layout) = state.show_sequence(plan(clips.clone()), false);
+    assert!(!problems.is_empty());
+    assert_eq!(layout.unwrap().places.len(), 3);
+    // One with a clip that is not there does not.
+    clips[2].path = scratch("nothing.mp4");
+    assert_eq!(state.show_sequence(plan(clips), false).1, None);
     std::fs::remove_file(video).ok();
 }
 
@@ -2150,7 +2205,7 @@ fn a_sequence_holds_only_the_clips_it_shows() {
             clip
         })
         .collect();
-    assert_eq!(state.show_sequence(plan(clips), true), []);
+    assert_eq!(state.show_sequence(plan(clips), true).0, []);
     let mut most = 0;
     for _ in 0..200 {
         state.advance_video(1.0 / 20.0);
@@ -2192,10 +2247,10 @@ fn sequence_hitches() {
         })
         .collect::<Vec<_>>();
     let opened = Instant::now();
-    assert_eq!(state.show_sequence(plan(clips.clone()), true), []);
+    assert_eq!(state.show_sequence(plan(clips.clone()), true).0, []);
     println!("opened in {:?}", opened.elapsed());
     let edited = Instant::now();
-    assert_eq!(state.show_sequence(plan(clips), false), []);
+    assert_eq!(state.show_sequence(plan(clips), false).0, []);
     println!("opened again after an edit in {:?}", edited.elapsed());
     let mut times = (0..190)
         .map(|frame| {
@@ -2231,7 +2286,7 @@ fn every_transition_can_lead_to_the_next_clip() {
         let mut before = clip(&picture, 0.0, Some(3.0));
         before.change = leads(&source.unwrap(), Some(1.0));
         let sequence = plan(vec![before, clip(&other, 0.0, Some(3.0))]);
-        assert_eq!(state.show_sequence(sequence, true), [], "{shader}");
+        assert_eq!(state.show_sequence(sequence, true).0, [], "{shader}");
         let mut frame = |number: u32| {
             state.handle(Command::Seek(f64::from(number) / 30.0));
             state.seek();

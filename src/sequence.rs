@@ -28,6 +28,8 @@
 //! Unlike the other files of the library, this one is written by hand, so that whatever
 //! cannot be read in it is told with its line.
 
+pub mod edit;
+
 use crate::{
     library::Library,
     looks,
@@ -403,10 +405,18 @@ fn parse_size(text: &str) -> Option<(u32, u32)> {
     Some((side(width)?, side(height)?))
 }
 
+/// The name a clip of a file goes by: its path in `assets/`, or the whole path elsewhere.
+pub fn clip_name(path: &Path, library: &Library) -> String {
+    path.strip_prefix(&library.assets_dir)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// What a new sequence starts as: the first few assets, one after another.
 pub fn template(library: &Library) -> String {
     let mut text = "\
-# The clips play in this order. Move a section to move its clip.
+# The clips play in this order. Drag them in the strip under the preview, or move a section.
 #
 # A clip is a file in assets/. A video has from and to, in seconds, and a still has seconds.
 # Both can have look (a look or a shader) and fit (fit, fill or stretch).

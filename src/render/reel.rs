@@ -7,6 +7,7 @@
 //! next one from shortly before it is, hold decoders and pictures.
 
 use super::*;
+use crate::strip::{Layout, Place};
 use crate::{
     sequence::{Change, Clip as ClipPlan, Plan, Problem},
     video::Facts,
@@ -16,8 +17,16 @@ use std::{collections::HashMap, thread::JoinHandle, time::SystemTime};
 /// How many seconds before a clip is on screen it is made ready.
 const AHEAD: f32 = 0.5;
 
+/// Why a sequence cannot be played.
+pub(super) struct Refusal {
+    pub(super) problems: Vec<Problem>,
+    /// Where its clips would be, if all of them can be read.
+    pub(super) layout: Option<Layout>,
+}
+
 pub(super) struct Reel {
     plan: Plan,
+    pub(super) layout: Layout,
     /// The size of the frame.
     pub(super) size: (u32, u32),
     /// Frames per second.
@@ -51,8 +60,6 @@ struct Part {
 
 struct Transition {
     state: State,
-    /// How many frames both clips are in.
-    frames: u32,
     /// How many seconds it takes where the sequence does not say.
     own: f64,
 }
@@ -78,11 +85,7 @@ enum Made {
 impl Reel {
     /// Opens a sequence on the GPU of `host`. The clips of `old` that are in it as they were
     /// are taken over, and nothing is taken from it if this one cannot be played.
-    pub(super) fn open(
-        host: &State,
-        plan: Plan,
-        old: Option<&mut Reel>,
-    ) -> Result<Self, Vec<Problem>> {
+    pub(super) fn open(host: &State, plan: Plan, old: Option<&mut Reel>) -> Result<Self, Refusal> {
         let mut problems = Vec::new();
         let mut tell = |line: usize, message: String| problems.push(Problem { line, message });
         let mut known = HashMap::new();
@@ -134,7 +137,7 @@ impl Reel {
                 }
                 _ => clip.seconds.unwrap_or(1.0),
             };
-            lengths.push(frames_in(length));
+            lengths.push((length, frames_in(length)));
         }
 
         let old_sides = old
@@ -216,8 +219,8 @@ impl Reel {
                     };
                     let seconds = change.seconds.unwrap_or(own);
                     let frames = frames_in(seconds);
-                    let after = lengths.get(index + 1).copied().unwrap_or(0);
-                    let shorter = lengths[index].min(after);
+                    let after = lengths.get(index + 1).map_or(0, |(_, frames)| *frames);
+                    let shorter = lengths[index].1.min(after);
                     if frames > shorter {
                         let shorter = f64::from(shorter) / f64::from(rate);
                         tell(
@@ -234,8 +237,8 @@ impl Reel {
         }
         for (index, pair) in made.windows(2).enumerate() {
             if let [(_, Some((_, before, _))), (_, Some((_, after, _)))] = pair
-                && before + after > lengths[index + 1]
-                && *before.max(after) <= lengths[index + 1]
+                && before + after > lengths[index + 1].1
+                && *before.max(after) <= lengths[index + 1].1
             {
                 tell(
                     plan.clips[index + 1].line,
@@ -244,9 +247,34 @@ impl Reel {
                 );
             }
         }
+        let mut layout = Layout {
+            rate,
+            places: Vec::new(),
+        };
+        let mut start = 0;
+        for ((clip, (seconds, frames)), (_, change)) in plan.clips.iter().zip(&lengths).zip(&made) {
+            let overlap = change.as_ref().map_or(0, |(_, frames, _)| *frames);
+            layout.places.push(Place {
+                start,
+                frames: *frames,
+                overlap,
+                from: clip.from,
+                seconds: *seconds,
+                whole: facts(clip)
+                    .filter(|_| is_video(&clip.path))
+                    .map(|facts| facts.seconds),
+            });
+            // One that does not fit is a problem, told above.
+            start += frames.saturating_sub(overlap);
+        }
         if !problems.is_empty() {
             problems.sort_by_key(|problem| problem.line);
-            return Err(problems);
+            let layout = plan
+                .clips
+                .iter()
+                .all(|clip| facts(clip).is_some())
+                .then_some(layout);
+            return Err(Refusal { problems, layout });
         }
 
         // From here on nothing can go wrong, and the old one is taken apart.
@@ -259,9 +287,9 @@ impl Reel {
             kept_changes.push(part.change.take());
             kept.push(Some(part));
         }
-        let mut start = 0;
         let mut parts: Vec<Part> = Vec::new();
-        for ((clip, frames), (state, change)) in plan.clips.iter().zip(lengths).zip(made) {
+        for ((clip, place), (state, change)) in plan.clips.iter().zip(&layout.places).zip(made) {
+            let Place { start, frames, .. } = *place;
             let once = "each is taken over once";
             let (mut state, picture) = match state {
                 Made::New(state) => (*state, Picture::Away),
@@ -279,9 +307,8 @@ impl Reel {
                     Made::Kept(at) => kept_changes[at].take().expect(once).state,
                 };
                 set_length(&mut state, seconds(frames));
-                Transition { state, frames, own }
+                Transition { state, own }
             });
-            let overlap = change.as_ref().map_or(0, |change| change.frames);
             parts.push(Part {
                 state,
                 picture,
@@ -291,11 +318,11 @@ impl Reel {
                 frames,
                 change,
             });
-            start += frames - overlap;
         }
         let frames = parts.last().map_or(1, |part| part.start + part.frames);
         Ok(Self {
             plan,
+            layout,
             size,
             rate,
             frames,
@@ -310,8 +337,8 @@ impl Reel {
 
     /// The same sequence with decoders of its own.
     pub(super) fn again(&self, host: &State) -> Result<Self> {
-        Self::open(host, self.plan.clone(), None).map_err(|problems| {
-            let problem = &problems[0];
+        Self::open(host, self.plan.clone(), None).map_err(|refusal| {
+            let problem = &refusal.problems[0];
             anyhow::anyhow!("line {}: {}", problem.line, problem.message)
         })
     }
