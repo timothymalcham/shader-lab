@@ -1,0 +1,64 @@
+tests/renders/mask.look
+  s_490e4a64191cd7::t_18aa4ba72f55bd 3-4
+src/shader.rs
+  s_490e4a64191cd7::t_18aa4ba72f55bd 760-763,831-865,867
+  s_490e4a64191cd7::t_54059992a9b1f8 99-100,178-200,204,209,217,284-285,290-309,336,378-383,433-476,486,496-497,505-510,512,544,551,583-584,591,866
+src/render.rs
+  s_490e4a64191cd7::t_54059992a9b1f8 56,59,346,408-409,434-435,440,442-443,551,1059-1061,1068-1070,1074-1075,1090,1095-1099,1104-1125,1136,1138-1142,1621,1660,1662,1664,1666,1743,1759,1765,1812-1816,2038,2111-2113,2785,2878,2995
+  s_490e4a64191cd7::t_b3ded5f6a40f94 3001
+tests/renders/fade.look
+  s_490e4a64191cd7::t_18aa4ba72f55bd 1-4
+shaders/mask.wgsl
+  s_490e4a64191cd7::t_54059992a9b1f8 4-5
+src/prelude.wgsl
+  s_490e4a64191cd7::t_54059992a9b1f8 29-30
+tests/renders/displace.look
+  s_490e4a64191cd7::t_18aa4ba72f55bd 3-4
+tests/renders/slow-zoom.look
+  s_490e4a64191cd7::t_18aa4ba72f55bd 1-8
+tests/renders/transition.look
+  s_490e4a64191cd7::t_18aa4ba72f55bd 3-4
+shaders/displace.wgsl
+  s_490e4a64191cd7::t_54059992a9b1f8 5-6
+shaders/transition.wgsl
+  s_490e4a64191cd7::t_54059992a9b1f8 3-4,6-7,10,47
+src/lab.rs
+  s_490e4a64191cd7::t_54059992a9b1f8 859,867-868,1165-1167,1223,2280-2285,2479-2481,2495-2499
+  s_490e4a64191cd7::t_ca7b238f40b194 2455
+tests/renders/blend.look
+  s_490e4a64191cd7::t_18aa4ba72f55bd 3-4
+"tests/renders/fade - out.look"
+  s_490e4a64191cd7::t_18aa4ba72f55bd 1-4
+"tests/renders/transition - dissolve.look"
+  s_490e4a64191cd7::t_18aa4ba72f55bd 3-4
+"tests/renders/transition - not yet.look"
+  s_490e4a64191cd7::t_18aa4ba72f55bd 3-4
+shaders/blend.wgsl
+  s_490e4a64191cd7::t_54059992a9b1f8 4-5
+src/render/tests.rs
+  s_490e4a64191cd7::t_18aa4ba72f55bd 27,99,1481-1643
+README.md
+  s_490e4a64191cd7::t_8e430dcf014d61 77-78
+shaders/README.md
+  s_490e4a64191cd7::t_b459a01818e221 172-173,178-217,259
+shaders/fade.wgsl
+  s_490e4a64191cd7::t_73d8f95e883c26 1-18
+shaders/slow-zoom.wgsl
+  s_490e4a64191cd7::t_11d72fe0c68d4e 1-26
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "970bcdce67fb2e2935ee92cdae7afc42aa20e1bc",
+  "prompts": {},
+  "sessions": {
+    "s_490e4a64191cd7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8800f54f-5cd4-47f7-9b87-5fb7f45a4559",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
