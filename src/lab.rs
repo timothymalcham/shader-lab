@@ -2269,7 +2269,7 @@ impl Lab {
                     .max_h(px(340.))
                     .overflow_y_scroll()
                     .flex_none()
-                    .mx_5()
+                    .px_5()
                     .pt_3()
                     .pb_4()
                     .flex()
