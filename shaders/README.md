@@ -45,6 +45,16 @@ It goes evenly from the one to the other over the part between In and Out, or ov
 of the video an export makes of an image. The shader needs nothing for it: `params.strength`
 is the value at the frame being drawn. Presets and looks hold both values too.
 
+Between the two there can be points, each with a value and how far along it is:
+
+```wgsl
+// @param strength 0->0.05@42.5%->0.05@60%->0 0 0.1
+```
+
+The **+** beside the slider adds one at the playhead. There are no spaces in it, the points are
+in order, and two at the same place make a jump. The places are of the part between In and Out,
+so moving either of those moves the points: set them first.
+
 A color is declared with `@color` and a hex value, and shows as a color picker:
 
 ```wgsl

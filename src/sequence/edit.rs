@@ -8,7 +8,7 @@
 
 use super::of_look;
 use crate::{
-    render,
+    render, shader,
     strip::{Cut, Edge, Spot},
 };
 use std::{ops::Range, path::Path};
@@ -295,7 +295,8 @@ pub fn stretch(text: &str, index: usize, seconds: f64) -> String {
 }
 
 /// Makes two clips of one, each with its look and the like, and a cut between them. The notes
-/// stay with the first, and what leads to the next clip goes with the second.
+/// stay with the first, and what leads to the next clip goes with the second. What the clip
+/// sets of its look to move goes on in the second from where it is.
 pub fn split(text: &str, index: usize, [first, second]: [Cut; 2]) -> String {
     let spot = Spot::Clip(index);
     let (Some(block), Some(start)) = (find(text, spot), place(text, spot)) else {
@@ -309,7 +310,50 @@ pub fn split(text: &str, index: usize, [first, second]: [Cut; 2]) -> String {
     let (before, after) = text.split_at(block.range.end);
     let text = format!("{before}\n\n{copy}{after}");
     let text = trim(&text, index + 1, Edge::Start, second);
-    trim(&text, index, Edge::End, first)
+    let text = trim(&text, index, Edge::End, first);
+    let at = first.seconds / (first.seconds + second.seconds).max(f64::EPSILON);
+    let text = each_value(&text, index + 1, |value| shader::cut_out(value, at..1.0));
+    each_value(&text, index, |value| shader::cut_out(value, 0.0..at))
+}
+
+/// Has the points of the values that a clip sets stay where they are in the picture when one
+/// of its edges was moved, and it is `now` seconds long and not `was`.
+pub fn hold_points(text: &str, index: usize, edge: Edge, was: f64, now: f64) -> String {
+    let left = now / was.max(f64::EPSILON);
+    let part = match edge {
+        Edge::Start => 1.0 - left..1.0,
+        Edge::End => 0.0..left,
+    };
+    each_value(text, index, |value| {
+        shader::trim_points(value, part.clone())
+    })
+}
+
+/// Changes what a clip sets of its look, where `change` has something else for it.
+fn each_value(text: &str, index: usize, change: impl Fn(&str) -> Option<String>) -> String {
+    let spot = Spot::Clip(index);
+    let names = find(text, spot)
+        .and_then(|block| text.get(block.body..block.range.end))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter_map(|line| Some(line.split_once('=')?.0.trim()))
+        .filter(|name| of_look(name).is_some());
+    let mut changed = text.to_string();
+    for name in names {
+        // A name that is there twice has its last line changed, and that once.
+        let (Some((_, old)), Some((_, now))) =
+            (setting(text, spot, name), setting(&changed, spot, name))
+        else {
+            continue;
+        };
+        if text[old.clone()] == changed[now]
+            && let Some(value) = change(&text[old])
+        {
+            changed = put(&changed, spot, name, &value);
+        }
+    }
+    changed
 }
 
 /// Writes where a clip starts and ends after one of its edges was moved.
@@ -665,6 +709,34 @@ seconds = 3
             split("[a.mp4]\nseconds = 3", 0, [cut(0.0, 1.0), cut(1.0, 2.0)]),
             "[a.mp4]\nseconds = 1\n\n[a.mp4]\nfrom = 1\nseconds = 2"
         );
+    }
+
+    #[test]
+    fn values_that_move_keep_to_the_picture() {
+        let text = "[a.mp4]\nto = 4\nlook = tv\n# crt.warp = 1->2\ncrt.warp = 0->1@50%->0\n\
+                    grain.amount = 0.2->0.4\ncrt.lines = 5\n\n[b.png]\n";
+        // A cut changes nothing that is seen.
+        assert_eq!(
+            split(text, 0, [cut(0.0, 1.0), cut(1.0, 3.0)]),
+            "[a.mp4]\nto = 1\nlook = tv\n# crt.warp = 1->2\ncrt.warp = 0->0.5\n\
+             grain.amount = 0.2->0.25\ncrt.lines = 5\n\n\
+             [a.mp4]\nfrom = 1\nto = 4\nlook = tv\ncrt.warp = 0.5->1@33.333%->0\n\
+             grain.amount = 0.25->0.4\ncrt.lines = 5\n\n[b.png]\n"
+        );
+        // A trim leaves the points on their frames, and the ends at the ends.
+        assert_eq!(
+            hold_points(text, 0, Edge::End, 4.0, 2.5),
+            text.replace("1@50%", "1@80%")
+        );
+        assert_eq!(
+            hold_points(text, 0, Edge::Start, 4.0, 3.0),
+            text.replace("1@50%", "1@33.333%")
+        );
+        assert_eq!(
+            hold_points(text, 0, Edge::End, 4.0, 1.0),
+            text.replace("1@50%->", "")
+        );
+        assert_eq!(hold_points(text, 1, Edge::End, 4.0, 1.0), text);
     }
 
     #[test]

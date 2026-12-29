@@ -49,6 +49,12 @@ agent, shows up in the app at once.
 - **Moving sliders.** The **→** beside a slider gives it a second one: the first is the value
   at the start of the video, and the second the value it has got to by the end. It works for
   every shader, and goes by the part of the video that is kept.
+- **Points on the way.** The **+** beside a slider adds a point at the playhead, so that an
+  effect can come and go at a moment: each point has a row under the slider with its time and
+  a slider of its own, and the value goes evenly from one to the next. Click the time to go to
+  the point, **⇥** to move it to the playhead, and **×** to remove it. It works for a video,
+  for a clip or a transition in a sequence, and for the look over a whole sequence. A picture
+  has no playhead, but goes through the points it finds when it is exported as a video.
 - **Chains** stack shaders, each reading the picture the one before it drew. The **+** beside
   a shader adds it after the one being edited, and a Chain list appears above the shaders:
   click a pass to edit it, **↑** moves it earlier, **×** removes it, and **●** switches it
@@ -114,7 +120,9 @@ agent, shows up in the app at once.
   over all of it. Click the bar for its sliders, which are saved in the sequence like those of
   a clip.
 - **Cut** makes two clips of the one in the preview, before the frame that is on screen: press
-  **C** or the button. Both have the look, which starts over with the second.
+  **C** or the button. Both have the look, whose clock starts over with the second, while the
+  sliders that the clip has moving go on from where they are. Trimming a clip leaves its
+  points on the frames they were on.
 - **A video's sound plays with it** in the preview, and stays in step through pausing,
   going to another frame, loops and trims. It is silent while the video is paused or
   stepped through. **Sound** (⇧⌘M) switches it off, which the app remembers.

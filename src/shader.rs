@@ -97,7 +97,15 @@ pub struct Param {
     pub fixed: bool,
 }
 
+/// What a number is at a place between the start of the video and its end.
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    /// From 0 at the start to 1 at the end.
+    pub at: f32,
+    pub value: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum ParamKind {
     /// `// @param name default min max`: an `f32` set with a slider. Also what `// @offset`
     /// and `// @speed` declare, which are for the app and not in `params`.
@@ -106,6 +114,9 @@ pub enum ParamKind {
         /// What it has become by the end of the video, for a number that moves. It is
         /// written behind the value, as in `0.2->1.5`.
         to: Option<f32>,
+        /// What it is on the way there, in order, as in `0->0.8@42.5%->0`. There are none for a
+        /// number that does not move.
+        between: Vec<Point>,
         min: f32,
         max: f32,
     },
@@ -167,65 +178,47 @@ impl ParamKind {
         10f32.powf((range / 100.0).log10().floor())
     }
 
-    /// The value as it is shown and written to the file.
+    /// The value as it is written to the file.
     pub fn text(&self) -> String {
-        match *self {
+        match self {
             Self::Color([r, g, b]) => format!("#{r:02x}{g:02x}{b:02x}"),
             Self::Toggle(true) => "on".to_string(),
             Self::Toggle(false) => "off".to_string(),
             Self::Fit(fit) => fit.text().to_string(),
             Self::Number {
                 value,
-                to: Some(to),
+                to,
+                between,
                 min,
                 max,
             } => {
-                let text = |value| {
-                    let to = None;
-                    Self::Number {
-                        value,
-                        to,
-                        min,
-                        max,
-                    }
-                    .text()
+                let text = |value| number_text(value, *min, *max);
+                let Some(to) = to else {
+                    return text(*value);
                 };
-                format!("{}->{}", text(value), text(to))
-            }
-            Self::Number {
-                value,
-                to: None,
-                min,
-                max,
-            } => {
-                // As many digits as the step calls for.
-                let decimals = (-Self::step(min, max).log10().floor()).clamp(0.0, 6.0) as usize;
-                let text = format!("{value:.decimals$}");
-                let text = match text.contains('.') {
-                    true => text.trim_end_matches('0').trim_end_matches('.'),
-                    false => text.as_str(),
-                };
-                // No "-0".
-                text.strip_prefix('-')
-                    .filter(|digits| digits.parse() == Ok(0.0f32))
-                    .unwrap_or(text)
-                    .to_string()
+                let between = between
+                    .iter()
+                    .map(|point| format!("{}@{}->", text(point.value), percent(point.at)))
+                    .collect::<String>();
+                format!("{}->{between}{}", text(*value), text(*to))
             }
         }
+    }
+
+    /// The value as it is shown beside its slider: what a number is on the way has sliders of
+    /// its own.
+    pub fn short_text(&self) -> String {
+        let mut kind = self.clone();
+        if let Self::Number { between, .. } = &mut kind {
+            between.clear();
+        }
+        kind.text()
     }
 
     /// This kind of parameter holding the value that `text` spells, if it spells one.
     pub fn with_text(&self, text: &str) -> Option<Self> {
         match *self {
-            Self::Number { min, max, .. } => {
-                let (value, to) = parse_number(text)?;
-                Some(Self::Number {
-                    value: value.clamp(min, max),
-                    to: to.map(|to| to.clamp(min, max)),
-                    min,
-                    max,
-                })
-            }
+            Self::Number { min, max, .. } => Some(Course::parse(text)?.within(min, max)),
             Self::Color(_) => parse_hex(text).map(Self::Color),
             Self::Toggle(_) => match text {
                 "on" => Some(Self::Toggle(true)),
@@ -236,9 +229,27 @@ impl ParamKind {
         }
     }
 
-    /// Whether the value is another at the end of the video than at its start.
+    /// Whether the value is not the same all through the video.
     pub fn moves(&self) -> bool {
-        matches!(*self, Self::Number { value, to: Some(to), .. } if to != value)
+        match self {
+            Self::Number {
+                value,
+                to: Some(to),
+                between,
+                ..
+            } => to != value || between.iter().any(|point| point.value != *value),
+            _ => false,
+        }
+    }
+
+    /// What a number is at a place in the video, from 0 at its start to 1 at its end.
+    pub fn number_at(&self, along: f32) -> Option<f32> {
+        match self {
+            Self::Number {
+                value, to, between, ..
+            } => Some(value_at(*value, between, *to, along)),
+            _ => None,
+        }
     }
 
     fn wgsl_type(&self) -> &'static str {
@@ -255,6 +266,158 @@ impl ParamKind {
             Self::Color(_) => (16, 12),
         }
     }
+}
+
+/// A number with as many digits as the step of its slider calls for.
+pub fn number_text(value: f32, min: f32, max: f32) -> String {
+    let decimals = (-ParamKind::step(min, max).log10().floor()).clamp(0.0, 6.0) as usize;
+    trimmed(format!("{value:.decimals$}"))
+}
+
+/// A place in the video as it is written: exact enough for a frame of a long one.
+pub fn percent(at: f32) -> String {
+    trimmed(format!("{:.3}", at * 100.0)) + "%"
+}
+
+/// A number without zeros at its end that say nothing, and without "-0".
+fn trimmed(text: String) -> String {
+    let text = match text.contains('.') {
+        true => text.trim_end_matches('0').trim_end_matches('.'),
+        false => text.as_str(),
+    };
+    text.strip_prefix('-')
+        .filter(|digits| digits.parse() == Ok(0.0f32))
+        .unwrap_or(text)
+        .to_string()
+}
+
+/// What a number is at a place in the video. It goes evenly from each point to the next, and
+/// at once where two are at the same place.
+fn value_at(value: f32, between: &[Point], to: Option<f32>, along: f32) -> f32 {
+    let Some(to) = to else {
+        return value;
+    };
+    let mut before = Point { at: 0.0, value };
+    let end = Point { at: 1.0, value: to };
+    for next in between.iter().chain([&end]) {
+        if along < next.at {
+            let part = (along - before.at) / (next.at - before.at);
+            return before.value + (next.value - before.value) * part.max(0.0);
+        }
+        before = *next;
+    }
+    to
+}
+
+/// How far apart two places in a video are that are written the same.
+const SAME_PLACE: f64 = 1e-5;
+
+/// What is written for a number: its value, or all it goes through when it moves.
+struct Course {
+    value: f32,
+    between: Vec<Point>,
+    to: Option<f32>,
+}
+
+impl Course {
+    fn parse(text: &str) -> Option<Self> {
+        let number = |text: &str| {
+            let value = text.trim().parse::<f32>().ok();
+            value.filter(|value| value.is_finite())
+        };
+        let mut parts = text.split("->").collect::<Vec<_>>().into_iter();
+        let value = number(parts.next()?)?;
+        let to = match parts.next_back() {
+            Some(to) => Some(number(to)?),
+            None => None,
+        };
+        let between = parts
+            .map(|part| {
+                let (value, at) = part.split_once('@')?;
+                let at = number(at.trim().strip_suffix('%')?)? / 100.0;
+                let value = number(value)?;
+                (0.0..=1.0).contains(&at).then_some(Point { at, value })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        between
+            .is_sorted_by(|one, next| one.at <= next.at)
+            .then_some(Self { value, between, to })
+    }
+
+    /// The number with a slider from `min` to `max`, which all of it is kept in.
+    fn within(self, min: f32, max: f32) -> ParamKind {
+        ParamKind::Number {
+            value: self.value.clamp(min, max),
+            to: self.to.map(|to| to.clamp(min, max)),
+            between: self
+                .between
+                .into_iter()
+                .map(|point| Point {
+                    value: point.value.clamp(min, max),
+                    ..point
+                })
+                .collect(),
+            min,
+            max,
+        }
+    }
+
+    fn text(&self) -> String {
+        let text = |value: f32| trimmed(format!("{value:.6}"));
+        let Some(to) = self.to else {
+            return text(self.value);
+        };
+        let between = self
+            .between
+            .iter()
+            .map(|point| format!("{}@{}->", text(point.value), percent(point.at)))
+            .collect::<String>();
+        format!("{}->{between}{}", text(self.value), text(to))
+    }
+
+    /// Has the points be where they were in the picture when only `part` of the video is left,
+    /// or when more is there. Those outside it are gone.
+    fn keep(&mut self, part: &std::ops::Range<f64>) {
+        let length = (part.end - part.start).max(f64::EPSILON);
+        for point in &mut self.between {
+            point.at = ((f64::from(point.at) - part.start) / length) as f32;
+        }
+        // One at an end would be in the way of the slider for that end.
+        let inside = SAME_PLACE / length..1.0 - SAME_PLACE / length;
+        self.between
+            .retain(|point| inside.contains(&f64::from(point.at)));
+    }
+}
+
+/// What is written for a number that moves over a video when only `part` of it is left, given
+/// from 0 at its start to 1 at its end, or when more is there. The points stay where they are
+/// in the picture, and the number goes from what it was at the start to what it was at the end.
+/// `None` for anything else, and when nothing is different.
+pub fn trim_points(text: &str, part: std::ops::Range<f64>) -> Option<String> {
+    let mut course = Course::parse(text)?;
+    if course.between.is_empty() {
+        return None;
+    }
+    course.keep(&part);
+    Some(course.text()).filter(|new| new != text)
+}
+
+/// What is written for a number that moves over a video for `part` of it to look as it did.
+/// `None` for anything else.
+pub fn cut_out(text: &str, part: std::ops::Range<f64>) -> Option<String> {
+    let mut course = Course::parse(text)?;
+    course.to?;
+    let at = |along: f64| value_at(course.value, &course.between, course.to, along as f32);
+    // A point right at the cut says what the number is there, to the digit.
+    let is_at = |along: f64| move |point: &&Point| (f64::from(point.at) - along).abs() < SAME_PLACE;
+    let points = &course.between;
+    let start = points.iter().rev().find(is_at(part.start));
+    let end = points.iter().find(is_at(part.end));
+    let start = start.map_or_else(|| at(part.start), |point| point.value);
+    let end = end.map_or_else(|| at(part.end), |point| point.value);
+    course.keep(&part);
+    (course.value, course.to) = (start, Some(end));
+    Some(course.text())
 }
 
 /// How many seconds after the asset, or after the shader's change, a second video starts.
@@ -313,9 +476,7 @@ pub fn pack_params(params: &[Param], along: f32) -> [u8; PARAMS_SIZE] {
     let mut bytes = [0; PARAMS_SIZE];
     for (param, offset) in packed(params) {
         let values = match param.kind {
-            ParamKind::Number { value, to, .. } => {
-                vec![to.map_or(value, |to| value + (to - value) * along)]
-            }
+            ParamKind::Number { .. } => Vec::from_iter(param.kind.number_at(along)),
             ParamKind::Toggle(on) => vec![f32::from(u8::from(on))],
             // Colors are gamma-encoded, like the asset's.
             ParamKind::Color(color) => color.map(|channel| f32::from(channel) / 255.0).to_vec(),
@@ -338,10 +499,11 @@ pub fn set_values(params: &mut [Param], values: &[(String, String)]) {
             .and_then(|(_, text)| param.kind.with_text(text))
         {
             param.kind = kind;
-            if let ParamKind::Number { to, .. } = &mut param.kind
+            if let ParamKind::Number { to, between, .. } = &mut param.kind
                 && param.fixed
             {
                 *to = None;
+                between.clear();
             }
         }
     }
@@ -647,28 +809,22 @@ pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
         };
         let (name, value, kind) = match (tag, tokens.as_slice()) {
             ("@param" | OFFSET | SPEED, &[name, value, min, max]) => {
-                let (Some((default, to)), Ok(min), Ok(max)) =
-                    (parse_number(value), min.parse::<f32>(), max.parse::<f32>())
+                let (Some(course), Ok(min), Ok(max)) =
+                    (Course::parse(value), min.parse::<f32>(), max.parse::<f32>())
                 else {
-                    return Err(error("the default, minimum and maximum must be numbers"));
+                    return Err(error(
+                        "the default, minimum and maximum must be numbers, and a default that \
+                         moves is like 0->1 or 0->0.8@42.5%->0",
+                    ));
                 };
                 if !(min < max) {
                     return Err(error("the minimum must be less than the maximum"));
                 }
                 let fixed = for_second || changes.contains(&name);
-                if fixed && to.is_some() {
+                if fixed && course.to.is_some() {
                     return Err(error("what says when something happens cannot move"));
                 }
-                (
-                    name,
-                    value,
-                    ParamKind::Number {
-                        value: default.clamp(min, max),
-                        to: to.map(|to| to.clamp(min, max)),
-                        min,
-                        max,
-                    },
-                )
+                (name, value, course.within(min, max))
             }
             ("@toggle", &[name, value]) => match value {
                 "on" => (name, value, ParamKind::Toggle(true)),
@@ -713,15 +869,6 @@ pub fn parse_params(source: &str) -> Result<Vec<Param>, CompileError> {
         });
     }
     Ok(params)
-}
-
-/// Reads a number, or two with an arrow between them for one that moves.
-fn parse_number(text: &str) -> Option<(f32, Option<f32>)> {
-    let number = |text: &str| text.parse::<f32>().ok().filter(|value| value.is_finite());
-    match text.split_once("->") {
-        Some((value, to)) => Some((number(value.trim())?, Some(number(to.trim())?))),
-        None => Some((number(text)?, None)),
-    }
 }
 
 fn parse_hex(text: &str) -> Option<[u8; 3]> {
@@ -838,6 +985,7 @@ mod tests {
             ParamKind::Number {
                 value: 0.25,
                 to: None,
+                between: Vec::new(),
                 min: 0.0,
                 max: 1.0
             }
@@ -865,6 +1013,7 @@ mod tests {
         let number = ParamKind::Number {
             value: 0.0,
             to: None,
+            between: Vec::new(),
             min: 0.0,
             max: 1.0,
         };
@@ -889,6 +1038,7 @@ mod tests {
             ParamKind::Number {
                 value,
                 to: None,
+                between: Vec::new(),
                 min,
                 max,
             }
@@ -1068,6 +1218,81 @@ mod tests {
         }
         let negative = parse_params("// @param x -0.5->-1 -1 1").unwrap();
         assert_eq!(negative[0].kind.text(), "-0.5->-1");
+    }
+
+    #[test]
+    fn a_number_goes_through_points() {
+        let source = "// @param level 0->0.8@25%->0.2@50%->1 0 1";
+        let mut params = parse_params(source).unwrap();
+        assert_eq!(params[0].kind.text(), "0->0.8@25%->0.2@50%->1");
+        assert_eq!(params[0].kind.short_text(), "0->1");
+        let along = |params: &[Param], along: f32| {
+            let bytes = pack_params(params, along);
+            let value = f32::from_ne_bytes(bytes[..4].try_into().unwrap());
+            (value * 1000.0).round() / 1000.0
+        };
+        let at = [0.0, 0.125, 0.25, 0.375, 0.5, 0.75, 1.0];
+        let values = [0.0, 0.4, 0.8, 0.5, 0.2, 0.6, 1.0];
+        assert_eq!(at.map(|at| along(&params, at)), values);
+
+        let mut set = |text: &str| {
+            set_values(&mut params, &[("level".to_string(), text.to_string())]);
+            (params[0].kind.text(), params[0].kind.moves())
+        };
+        // One that comes back to where it was moves all the same.
+        assert_eq!(
+            set("0.5->0.9@33.3333%->0.5"),
+            ("0.5->0.9@33.333%->0.5".into(), true)
+        );
+        assert_eq!(
+            set("0.5->0.5@10%->0.5"),
+            ("0.5->0.5@10%->0.5".into(), false)
+        );
+        assert_eq!(set("0->7@10%->0").0, "0->1@10%->0");
+        // Two at one place are a jump.
+        assert_eq!(set("0->0@50%->1@50%->1").0, "0->0@50%->1@50%->1");
+        assert_eq!([0.49, 0.5].map(|at| along(&params, at)), [0.0, 1.0]);
+        for wrong in [
+            "0->1->0",
+            "0->1@50->0",
+            "0->1@120%->0",
+            "0->1@60%->1@40%->0",
+            "0->1@50%",
+            "0@10%->1",
+        ] {
+            assert_eq!(params[0].kind.with_text(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn points_stay_where_they_are_in_the_picture() {
+        let trim = |text, part| trim_points(text, part);
+        let text = "0->1@50%->0.2@75%->0";
+        assert_eq!(
+            trim(text, 0.25..1.0).unwrap(),
+            "0->1@33.333%->0.2@66.667%->0"
+        );
+        assert_eq!(trim(text, 0.0..0.625).unwrap(), "0->1@80%->0");
+        assert_eq!(trim(text, -1.0..1.0).unwrap(), "0->1@75%->0.2@87.5%->0");
+        // What only has two ends goes from one to the other whatever the length is.
+        for other in ["0->1", "0.5", "on", "#ff0000", "textures/a->b.png"] {
+            assert_eq!(trim(other, 0.0..0.5), None);
+        }
+
+        let cut = |text, part| cut_out(text, part);
+        assert_eq!(cut(text, 0.0..0.25).unwrap(), "0->0.5");
+        assert_eq!(
+            cut(text, 0.25..1.0).unwrap(),
+            "0.5->1@33.333%->0.2@66.667%->0"
+        );
+        assert_eq!(cut("0->1", 0.5..1.0).unwrap(), "0.5->1");
+        // A cut at a point, which is written a little beside its frame.
+        let (text, frame) = ("0->0.51@36.667%->0.69@50%->0", 33.0 / 90.0);
+        assert_eq!(cut(text, 0.0..frame).unwrap(), "0->0.51");
+        assert_eq!(cut(text, frame..1.0).unwrap(), "0.51->0.69@21.053%->0");
+        assert_eq!(cut("0->0@50%->1@50%->1", 0.0..0.5).unwrap(), "0->0");
+        assert_eq!(cut("0->0@50%->1@50%->1", 0.5..1.0).unwrap(), "1->1");
+        assert_eq!(cut("0.5", 0.5..1.0), None);
     }
 
     #[test]

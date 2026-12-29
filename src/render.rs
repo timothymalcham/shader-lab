@@ -125,10 +125,21 @@ pub enum Command {
     /// Shows the frame of the video this many frames on from the one on screen, or back
     /// from it when that is below zero, though none outside the part that is kept.
     Step(i32),
-    /// Has the preview tell which frame is on screen, with an [`Event::Cut`].
-    Cut,
+    /// Has the preview tell which frame is on screen, with an [`Event::Now`].
+    Now(Ask),
     /// The room at the bottom of the preview where a video's timeline is drawn.
     Timeline(Strip),
+}
+
+/// What the time of the frame on screen is asked for, as the video may be playing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ask {
+    /// To cut a clip there.
+    Cut,
+    /// To have a parameter, counted among those shown, go through a point there.
+    AddPoint(usize),
+    /// To move a point of a parameter there.
+    MovePoint { param: usize, point: usize },
 }
 
 /// The measures of the timeline, in physical pixels.
@@ -224,8 +235,8 @@ pub enum Event {
     /// video plays, since each one has the window drawn again: it comes when the video
     /// stops, and at once when the video is gone through by hand.
     Position(f64),
-    /// The time of the frame that was on screen when a cut before it was asked for.
-    Cut(f64),
+    /// The time of the frame that was on screen when it was asked for.
+    Now(Ask, f64),
     /// What the sound of the video is to do. The window is not drawn again for it.
     Sound(Cue),
     /// What is under the pointer, or `None` when it is not over the picture. Sent when it
@@ -1720,10 +1731,10 @@ impl State {
                 self.sought = Some(time);
                 return;
             }
-            Command::Cut => {
+            Command::Now(ask) => {
                 if let Some(playback) = &self.playback {
                     let now = self.sought.unwrap_or(playback.shown);
-                    self.events.send(Event::Cut(now)).ok();
+                    self.events.send(Event::Now(ask, now)).ok();
                 }
                 return;
             }
@@ -1841,7 +1852,7 @@ impl State {
             | Command::Trim(..)
             | Command::Seek(..)
             | Command::Step(..)
-            | Command::Cut
+            | Command::Now(..)
             | Command::PointerLeft
             | Command::Timeline(..)
             | Command::Split(..) => {}

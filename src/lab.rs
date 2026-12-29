@@ -5,7 +5,8 @@ use crate::{
     looks::{self, Look},
     presets::{self, Preset},
     render::{
-        self, AssetInfo, Command, Cue, Event, Exported, PassSource, Pixel, Renderer, Strip, Trim,
+        self, Ask, AssetInfo, Command, Cue, Event, Exported, PassSource, Pixel, Renderer, Strip,
+        Trim,
     },
     sequence::{self, Plan, Problem, edit},
     session::{self, Session},
@@ -15,11 +16,11 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use gpui::{
-    Anchor, App, Bounds, Context, CursorStyle, DispatchPhase, DragMoveEvent, Entity, ExternalPaths,
-    FocusHandle, Focusable as _, HoverListenerMode, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, NativeView, PathPromptOptions, PinchEvent, Pixels, Point, Rgba, ScrollEvent,
-    SharedString, Stateful, Subscription, Task, Window, actions, canvas, div, prelude::*, px,
-    relative,
+    Anchor, AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase, DragMoveEvent, Entity,
+    ExternalPaths, FocusHandle, Focusable as _, HoverListenerMode, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, NativeView, PathPromptOptions, PinchEvent, Pixels, Point, Rgba,
+    ScrollEvent, SharedString, Stateful, Subscription, Task, Window, actions, canvas, div,
+    prelude::*, px, relative,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
@@ -269,9 +270,13 @@ enum Kind {
 
 /// What sets a parameter.
 enum Control {
-    /// A slider for a number, and one for what it has become by the end of the video, which is
-    /// shown for a number that moves.
-    Slider(Entity<SliderState>, Entity<SliderState>),
+    /// A slider for a number, one for what it has become by the end of the video, which is
+    /// shown for a number that moves, and one for each point it goes through on the way.
+    Slider {
+        start: Entity<SliderState>,
+        end: Entity<SliderState>,
+        between: Vec<Entity<SliderState>>,
+    },
     Color(Entity<ColorPickerState>),
     /// A switch has no state besides the parameter's value.
     Switch,
@@ -279,18 +284,38 @@ enum Control {
     Fit,
 }
 
+/// Which value of a number a slider sets.
+#[derive(Clone, Copy)]
+enum Part {
+    Start,
+    End,
+    /// That of a point between them.
+    Point(usize),
+}
+
 impl Control {
     /// Puts the control at a value of its parameter.
-    fn show(&self, kind: ParamKind, window: &mut Window, cx: &mut App) {
+    fn show(&self, kind: &ParamKind, window: &mut Window, cx: &mut App) {
         match (self, kind) {
-            (Self::Slider(from, end), ParamKind::Number { value, to, .. }) => {
-                from.update(cx, |slider, cx| slider.set_value(value, window, cx));
-                end.update(cx, |slider, cx| {
-                    slider.set_value(to.unwrap_or(value), window, cx);
-                });
+            (
+                Self::Slider {
+                    start,
+                    end,
+                    between: sliders,
+                },
+                ParamKind::Number {
+                    value, to, between, ..
+                },
+            ) => {
+                let points = sliders.iter().zip(between);
+                let points = points.map(|(slider, point)| (slider, point.value));
+                for (slider, value) in points.chain([(start, *value), (end, to.unwrap_or(*value))])
+                {
+                    slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
+                }
             }
             (Self::Color(picker), ParamKind::Color(color)) => {
-                picker.update(cx, |picker, cx| picker.set_value(hsla(color), window, cx));
+                picker.update(cx, |picker, cx| picker.set_value(hsla(*color), window, cx));
             }
             _ => {}
         }
@@ -1077,7 +1102,7 @@ impl Lab {
                     None => self.show_target(window, cx),
                 }
             }
-            Event::Cut(time) => self.cut_clip(time, window, cx),
+            Event::Now(ask, time) => self.answer(ask, time, window, cx),
             Event::Asset(Ok(info)) => {
                 self.asset_info = Some(info);
                 // A sequence comes again with every change to it, and stays where it is.
@@ -1124,15 +1149,18 @@ impl Lab {
         let same_controls = self.params.len() == params.len()
             && self.params.iter().zip(&params).all(|((old, _), new)| {
                 old.name == new.name
-                    && match (old.kind, new.kind) {
+                    && match (&old.kind, &new.kind) {
                         (
-                            ParamKind::Number { min, max, .. },
+                            ParamKind::Number {
+                                min, max, between, ..
+                            },
                             ParamKind::Number {
                                 min: new_min,
                                 max: new_max,
+                                between: new_between,
                                 ..
                             },
-                        ) => (min, max) == (new_min, new_max),
+                        ) => (min, max, between.len()) == (new_min, new_max, new_between.len()),
                         (ParamKind::Color(_), ParamKind::Color(_)) => true,
                         (ParamKind::Toggle(_), ParamKind::Toggle(_)) => true,
                         (ParamKind::Fit(_), ParamKind::Fit(_)) => true,
@@ -1142,7 +1170,7 @@ impl Lab {
         if same_controls {
             for ((old, control), new) in self.params.iter_mut().zip(params) {
                 if old.kind != new.kind {
-                    control.show(new.kind, window, cx);
+                    control.show(&new.kind, window, cx);
                 }
                 *old = new;
             }
@@ -1154,14 +1182,16 @@ impl Lab {
             .into_iter()
             .enumerate()
             .map(|(index, param)| {
-                let control = match param.kind {
+                let control = match &param.kind {
                     ParamKind::Number {
                         value,
                         to,
+                        between,
                         min,
                         max,
                     } => {
-                        let mut slider = |value: f32, at_end: bool| {
+                        let (min, max) = (*min, *max);
+                        let mut slider = |value: f32, part: Part| {
                             let slider = cx.new(|_| {
                                 SliderState::new()
                                     .min(min)
@@ -1174,22 +1204,31 @@ impl Lab {
                                 window,
                                 move |this, _, event: &SliderEvent, window, cx| match event {
                                     SliderEvent::Change(value) => {
-                                        this.set_number(index, at_end, value.end(), cx)
+                                        this.set_number(index, part, value.end(), cx)
                                     }
                                     // The text is only edited once the drag is over.
                                     SliderEvent::Release(value) => {
-                                        this.set_number(index, at_end, value.end(), cx);
+                                        this.set_number(index, part, value.end(), cx);
                                         this.write_param(index, window, cx);
                                     }
                                 },
                             ));
                             slider
                         };
-                        Control::Slider(slider(value, false), slider(to.unwrap_or(value), true))
+                        Control::Slider {
+                            start: slider(*value, Part::Start),
+                            end: slider(to.unwrap_or(*value), Part::End),
+                            between: between
+                                .iter()
+                                .enumerate()
+                                .map(|(at, point)| slider(point.value, Part::Point(at)))
+                                .collect(),
+                        }
                     }
                     ParamKind::Color(color) => {
-                        let picker = cx
-                            .new(|cx| ColorPickerState::new(window, cx).default_value(hsla(color)));
+                        let picker = cx.new(|cx| {
+                            ColorPickerState::new(window, cx).default_value(hsla(*color))
+                        });
                         // The picker is drawn by this view, so opening it has to redraw it.
                         self._param_subscriptions
                             .push(cx.observe(&picker, |_, _, cx| cx.notify()));
@@ -1218,36 +1257,191 @@ impl Lab {
             .collect();
     }
 
-    /// Sets a number, or with `at_end` what it has become by the end of the video.
-    fn set_number(&mut self, index: usize, at_end: bool, new: f32, cx: &mut Context<Self>) {
+    /// Sets one of the values that a number has over the video.
+    fn set_number(&mut self, index: usize, part: Part, new: f32, cx: &mut Context<Self>) {
         let Some((param, _)) = self.params.get(index) else {
             return;
         };
-        let mut kind = param.kind;
-        if let ParamKind::Number { value, to, .. } = &mut kind {
-            match at_end {
-                true => *to = Some(new),
-                false => *value = new,
+        let mut kind = param.kind.clone();
+        if let ParamKind::Number {
+            value, to, between, ..
+        } = &mut kind
+        {
+            match part {
+                Part::Start => *value = new,
+                Part::End => *to = Some(new),
+                Part::Point(at) => {
+                    if let Some(point) = between.get_mut(at) {
+                        point.value = new;
+                    }
+                }
             }
             self.set_kind(index, kind, cx);
         }
     }
 
-    /// Has a number move over the video, at first to where it is already, or stay as it starts.
-    fn toggle_moving(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((param, control)) = self.params.get(index) else {
+    /// Changes which values a number has over the video, and with them its sliders.
+    fn change_course(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut f32, &mut Vec<shader::Point>, &mut Option<f32>),
+    ) {
+        let Some((param, _)) = self.params.get(index) else {
             return;
         };
-        let mut kind = param.kind;
-        if let ParamKind::Number { value, to, .. } = &mut kind {
+        let mut kind = param.kind.clone();
+        let ParamKind::Number {
+            value, to, between, ..
+        } = &mut kind
+        else {
+            return;
+        };
+        change(value, between, to);
+        // As it will be read back, so that this is not taken for another value then.
+        let kind = kind.with_text(&kind.text()).unwrap_or(kind);
+        if !self.set_kind(index, kind, cx) {
+            return;
+        }
+        let params = self.params.drain(..).map(|(param, _)| param).collect();
+        self.set_params(params, window, cx);
+        self.write_param(index, window, cx);
+    }
+
+    /// Has a number move over the video, at first to where it is already, or stay as it starts.
+    fn toggle_moving(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_course(index, window, cx, |value, between, to| {
+            between.clear();
             *to = match to {
                 Some(_) => None,
                 None => Some(*value),
             };
-            control.show(kind, window, cx);
-            self.set_kind(index, kind, cx);
-            self.write_param(index, window, cx);
+        });
+    }
+
+    /// The part of the video, or of the sequence, that the numbers of the sliders move over:
+    /// when it starts and how long it is, in seconds. `None` over a picture, which has no
+    /// playhead to put a point at.
+    fn span(&self) -> Option<(f64, f64)> {
+        let clip = match self.spot.filter(|_| self.sequence_open) {
+            Some(Spot::Clip(index)) => {
+                let place = self.layout.as_ref()?.places.get(index)?;
+                Some((place.start, place.frames))
+            }
+            Some(Spot::Change(index)) => {
+                let (start, end) = self.layout.as_ref()?.change(index)?;
+                Some((start, end - start))
+            }
+            Some(Spot::Whole) | None => None,
+        };
+        if let Some((start, frames)) = clip {
+            let rate = f64::from(self.layout.as_ref()?.rate);
+            return Some((f64::from(start) / rate, f64::from(frames.max(1)) / rate));
         }
+        let start = self.trim.0.unwrap_or(0.0);
+        let end = self.trim.1.or(self.asset_info?.video_seconds)?;
+        (end > start).then_some((start, end - start))
+    }
+
+    /// How many seconds a frame of the video is on screen.
+    fn frame_seconds(&self) -> f64 {
+        let rate = self.asset_info.and_then(|info| info.video_frame_rate);
+        1.0 / f64::from(rate.unwrap_or(30.0).max(1.0))
+    }
+
+    /// The time of a point, which is that of a frame.
+    fn time_of(&self, point: shader::Point) -> Option<f64> {
+        let ((start, length), frame) = (self.span()?, self.frame_seconds());
+        Some(((start + f64::from(point.at) * length) / frame).round() * frame)
+    }
+
+    /// Does what the time of the frame on screen was asked for.
+    fn answer(&mut self, ask: Ask, time: f64, window: &mut Window, cx: &mut Context<Self>) {
+        let (index, moved) = match ask {
+            Ask::Cut => return self.cut_clip(time, window, cx),
+            Ask::AddPoint(param) => (param, None),
+            Ask::MovePoint { param, point } => (param, Some(point)),
+        };
+        // The clips may be changing places right now.
+        if self.sequence_open && self.layout_now().is_none() {
+            return;
+        }
+        let Some((start, length)) = self.span() else {
+            return;
+        };
+        let Some(ParamKind::Number { between, .. }) =
+            self.params.get(index).map(|(param, _)| &param.kind)
+        else {
+            return;
+        };
+        let near = self.frame_seconds() / 2.0;
+        let taken = between.iter().enumerate().any(|(at, point)| {
+            Some(at) != moved
+                && self
+                    .time_of(*point)
+                    .is_some_and(|there| (there - time).abs() < near)
+        });
+        let since = time - start;
+        let note = match () {
+            _ if since < -near || since > length + near => {
+                Some(match self.spot.filter(|_| self.sequence_open) {
+                    Some(Spot::Clip(_)) => "The playhead is not in this clip",
+                    Some(Spot::Change(_)) => "The playhead is not in this transition",
+                    _ => "The playhead is not between In and Out",
+                })
+            }
+            _ if since < near => Some("The first slider is for the start"),
+            _ if since > length - near => Some("The second slider is for the end"),
+            _ if taken => Some("There is a point here already"),
+            _ => None,
+        };
+        if let Some(note) = note {
+            self.tell_note(note, cx);
+            return;
+        }
+        let at = (since / length) as f32;
+        let now = self.params[index].0.kind.number_at(at);
+        self.change_course(index, window, cx, |value, between, to| {
+            // One that is added changes nothing until its slider does.
+            let mut point = shader::Point {
+                at,
+                value: now.unwrap_or(*value),
+            };
+            if let Some(moved) = moved.filter(|moved| *moved < between.len()) {
+                point.value = between.remove(moved).value;
+            }
+            to.get_or_insert(*value);
+            let place = between.partition_point(|other| other.at <= at);
+            between.insert(place, point);
+        });
+    }
+
+    fn remove_point(
+        &mut self,
+        index: usize,
+        point: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_course(index, window, cx, |_, between, _| {
+            if point < between.len() {
+                between.remove(point);
+            }
+        });
+    }
+
+    /// Stops the video at a point.
+    fn go_to_point(&mut self, point: shader::Point, cx: &mut Context<Self>) {
+        let Some(time) = self.time_of(point) else {
+            return;
+        };
+        if !self.paused {
+            self.paused = true;
+            self.renderer.send(Command::Paused(true));
+        }
+        self.go_to(time);
+        cx.notify();
     }
 
     /// Shows a parameter's new value in the preview, without touching the shader's text.
@@ -1531,8 +1725,8 @@ impl Lab {
                     shader::set_values(&mut defaults, values);
                     defaults
                         .iter()
-                        .map(|param| param.kind)
-                        .eq(pass.params().iter().map(|param| param.kind))
+                        .map(|param| &param.kind)
+                        .eq(pass.params().iter().map(|param| &param.kind))
                         && shader::chosen_texture(&pass.source, values) == pass.texture()
                 }
             })
@@ -1620,7 +1814,8 @@ impl Lab {
             preset
                 .value(&param.name)
                 .and_then(|text| param.kind.with_text(text))
-                == Some(param.kind)
+                .as_ref()
+                == Some(&param.kind)
         })
     }
 
@@ -1637,7 +1832,7 @@ impl Lab {
             else {
                 continue;
             };
-            control.show(kind, window, cx);
+            control.show(&kind, window, cx);
             self.set_kind(index, kind, cx);
             self.write_param(index, window, cx);
         }
@@ -2329,6 +2524,106 @@ impl Lab {
             .w_full()
             .h(px(TIMELINE_HEIGHT)),
         )
+    }
+
+    /// A row for each point that a number goes through, under the number's own.
+    fn render_points(&self, index: usize, cx: &Context<Self>) -> Vec<AnyElement> {
+        let Some((param, Control::Slider { between, .. })) = self.params.get(index) else {
+            return Vec::new();
+        };
+        let ParamKind::Number {
+            between: points,
+            min,
+            max,
+            ..
+        } = &param.kind
+        else {
+            return Vec::new();
+        };
+        let near = self.frame_seconds() / 2.0;
+        let id = |name: &str, at: usize| SharedString::from(format!("{name}-{index}-{at}"));
+        between
+            .iter()
+            .zip(points)
+            .enumerate()
+            .map(|(at, (slider, point))| {
+                let point = *point;
+                let time = self.time_of(point);
+                let place = match time {
+                    Some(time) => format!("{time:.2} s"),
+                    None => shader::percent(point.at),
+                };
+                div()
+                    .h(px(22.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div().w(px(120.)).flex_none().flex().justify_end().child(
+                            Button::new(id("point", at))
+                                .label(place)
+                                .ghost()
+                                .xsmall()
+                                // Where the video is while it plays is not known here.
+                                .selected(
+                                    self.paused
+                                        && time.is_some_and(|time| {
+                                            (time - self.position).abs() < near
+                                        }),
+                                )
+                                .disabled(time.is_none())
+                                .tooltip("Go to this point")
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.go_to_point(point, cx)),
+                                ),
+                        ),
+                    )
+                    .child(div().flex_1().child(Slider::new(slider)))
+                    .child(
+                        div()
+                            .w(px(52.))
+                            .flex_none()
+                            .flex()
+                            .gap_1()
+                            .when(time.is_some(), |this| {
+                                this.child(
+                                    Button::new(id("move-point", at))
+                                        .label("⇥")
+                                        .ghost()
+                                        .xsmall()
+                                        .tooltip("Move this point to the playhead")
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.renderer.send(Command::Now(Ask::MovePoint {
+                                                param: index,
+                                                point: at,
+                                            }));
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new(id("remove-point", at))
+                                    .label("×")
+                                    .ghost()
+                                    .xsmall()
+                                    .tooltip("Remove this point")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.remove_point(index, at, window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(64.))
+                            .flex_none()
+                            .flex()
+                            .justify_end()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(shader::number_text(point.value, *min, *max)),
+                    )
+                    .into_any_element()
+            })
+            .collect()
     }
 
     /// The transition that is selected in the strip, as the newest version of the sequence has
@@ -3745,7 +4040,7 @@ impl Lab {
                                         .xsmall()
                                         .tooltip("Cut the clip in two at the frame on screen (C)")
                                         .on_click(cx.listener(|this, _, _, _| {
-                                            this.renderer.send(Command::Cut);
+                                            this.renderer.send(Command::Now(Ask::Cut));
                                         })),
                                 )
                             })
@@ -4100,6 +4395,7 @@ impl Lab {
                 ))
             });
         let look_title = self.render_look_title(cx);
+        let has_playhead = self.span().is_some();
         let edited_look = self
             .looks
             .iter()
@@ -4227,9 +4523,9 @@ impl Lab {
                                         shader::FIT => has_second,
                                         _ => true,
                                     },
-                                ).map(
+                                ).flat_map(
                                     |(index, (param, control))| {
-                                        div()
+                                        let row = div()
                                             .h(px(22.))
                                             .flex_none()
                                             .flex()
@@ -4249,8 +4545,8 @@ impl Lab {
                                                     }),
                                             )
                                             .child(match control {
-                                                Control::Slider(from, end) => {
-                                                    let ParamKind::Number { to, .. } = param.kind else {
+                                                Control::Slider { start, end, .. } => {
+                                                    let ParamKind::Number { to, .. } = &param.kind else {
                                                         unreachable!("a slider sets a number");
                                                     };
                                                     let slider = |slider| {
@@ -4261,12 +4557,12 @@ impl Lab {
                                                         .flex()
                                                         .items_center()
                                                         .gap_3()
-                                                        .child(slider(from))
+                                                        .child(slider(start))
                                                         .when(to.is_some(), |this| {
                                                             this.child(slider(end))
                                                         })
                                                         // The sliders of the rest end where these do.
-                                                        .child(div().w(px(24.)).flex_none().when(
+                                                        .child(div().w(px(52.)).flex_none().flex().gap_1().when(
                                                             !param.fixed,
                                                             |this| {
                                                                 this.child(
@@ -4287,20 +4583,37 @@ impl Lab {
                                                                             },
                                                                         )),
                                                                 )
+                                                                .when(has_playhead, |this| {
+                                                                    this.child(
+                                                                        Button::new(("add-point", index))
+                                                                            .label("+")
+                                                                            .ghost()
+                                                                            .xsmall()
+                                                                            .tooltip("Add a point at the playhead")
+                                                                            .on_click(cx.listener(
+                                                                                move |this, _, _, _| {
+                                                                                    this.renderer.send(Command::Now(
+                                                                                        Ask::AddPoint(index),
+                                                                                    ));
+                                                                                },
+                                                                            )),
+                                                                    )
+                                                                })
                                                             },
                                                         ))
                                                 }
                                                 Control::Fit => div().flex_1().flex().gap_1().children(
                                                     shader::Fit::ALL.into_iter().map(|fit| {
                                                         let kind = ParamKind::Fit(fit);
+                                                        let shown = param.kind == kind;
                                                         Button::new(fit.text())
                                                             .label(fit.text())
                                                             .ghost()
                                                             .xsmall()
-                                                            .selected(param.kind == kind)
+                                                            .selected(shown)
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
-                                                                    if this.set_kind(index, kind, cx) {
+                                                                    if this.set_kind(index, kind.clone(), cx) {
                                                                         this.write_param(index, window, cx);
                                                                     }
                                                                 },
@@ -4337,9 +4650,12 @@ impl Lab {
                                                     .font_family(theme.mono_font_family.clone())
                                                     // The buttons say it themselves.
                                                     .when(!matches!(control, Control::Fit), |this| {
-                                                        this.child(param.kind.text())
+                                                        this.child(param.kind.short_text())
                                                     }),
-                                            )
+                                            );
+                                        std::iter::once(row.into_any_element())
+                                            .chain(self.render_points(index, cx))
+                                            .collect::<Vec<_>>()
                                     },
                                 )),
                         )
@@ -4439,7 +4755,7 @@ impl Render for Lab {
             .on_action(cx.listener(|this, _: &StepBack, _, cx| this.step(-1, cx)))
             .on_action(cx.listener(|this, _: &CutClip, _, _| {
                 if this.sequence.is_some() {
-                    this.renderer.send(Command::Cut);
+                    this.renderer.send(Command::Now(Ask::Cut));
                 }
             }))
             .on_action(cx.listener(|this, _: &Restart, _, _| {
@@ -4509,8 +4825,12 @@ impl Hold {
         let mut layout = self.layout.clone();
         layout.places[index].frames =
             ((cut.seconds * f64::from(layout.rate)).round() as u32).max(1);
+        let rate = f64::from(layout.rate);
+        let seconds = |layout: &Layout| f64::from(layout.places[index].frames) / rate;
+        let (was, now) = (seconds(&self.layout), seconds(&layout));
+        let text = edit::trim(&self.text, index, edge, cut);
         Some((
-            edit::trim(&self.text, index, edge, cut),
+            edit::hold_points(&text, index, edge, was, now),
             layout.time_at(index, edge),
         ))
     }

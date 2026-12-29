@@ -80,9 +80,10 @@ crt.curvature = 0.1->0.4
 Before the dot is the shader as `shaders/` lists it, also where the look is a shader by
 itself. If a look has the same shader more than once, the second goes by `crt 2` and the third
 by `crt 3`. After it is the name of a parameter, with a value as the shader's file spells it;
-`0.1->0.4` goes from one to the other over the clip. `@texture` is the second picture, and
-`@fit`, `@offset` and `@speed` are how it is shown. What has no line is as the look has it, and
-follows the look when that changes.
+`0.1->0.4` goes from one to the other over the clip, and `0->0.4@50%->0` goes up until halfway
+through it and back down, with as many such points as you like. `@texture` is the second
+picture, and `@fit`, `@offset` and `@speed` are how it is shown. What has no line is as the
+look has it, and follows the look when that changes.
 
 If a look and a shader have the same name, `look = crt` is the look and `look = crt.wgsl` the
 shader.

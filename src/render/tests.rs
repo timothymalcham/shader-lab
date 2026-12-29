@@ -2443,6 +2443,58 @@ fn shade(uv: vec2f) -> vec4f {
     }
 }
 
+/// A number goes through its points in a clip, over all of a sequence and in a file, each by
+/// the part that it is over.
+#[test]
+fn points_are_gone_through_in_a_sequence() {
+    let picture = root().join("tests/fixtures/picture.png");
+    let source = |channel: &str| {
+        format!(
+            "// @param hit 0 0 1\n\
+             fn shade(uv: vec2f) -> vec4f {{\n\
+                 return vec4f(src(uv).rgb * {channel} + vec3f(params.hit) * (1.0 - {channel}), 1.0);\n\
+             }}"
+        )
+    };
+    let hit = |text: &str| vec![("hit".to_string(), text.to_string())];
+    let mut second = clip(&picture, 0.0, Some(1.0));
+    second.passes = vec![PassSource {
+        source: source("vec3f(0.0)"),
+        values: hit("0->1@50%->0.5@80%->0"),
+        off: false,
+    }];
+    let sequence = plan(vec![clip(&picture, 0.0, Some(1.0)), second]);
+    // Green and blue are the clip's, and red is of the whole.
+    let sequence = over_all(
+        sequence,
+        &source("vec3f(0.0, 1.0, 1.0)"),
+        &[("hit", "1->0@50%->1@75%->1")],
+    );
+    let (mut state, _events) = headless();
+    assert_eq!(state.show_sequence(sequence, true).0, []);
+    let mut at = |time: f64| {
+        state.handle(Command::Seek(time));
+        state.seek();
+        let [red, green, _] = asset_pixel(&state);
+        [red, green].map(|channel| (f32::from(channel) / 25.5).round() as u32)
+    };
+    assert_eq!(at(0.5)[0], 5);
+    assert_eq!(at(1.0), [0, 0]);
+    assert_eq!(at(1.3), [6, 6]);
+    assert_eq!(at(1.5), [10, 10]);
+    assert_eq!(at(1.8), [10, 5]);
+
+    let path = scratch("sequence-points.mp4");
+    std::fs::remove_file(&path).ok();
+    state.export_video(&path, 5.0, None).unwrap().unwrap();
+    let grays = grays(&path);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(grays.len(), 60);
+    // The hit is in the middle of the second clip, and gone again by its end.
+    assert!(grays[45] > 240 && grays[31] < 60, "{grays:?}");
+    assert!(grays[59] < grays[54] && grays[54] < grays[45], "{grays:?}");
+}
+
 /// A file holds what clips are set to and the look over all of them, as the preview does.
 #[test]
 fn an_exported_sequence_has_every_look() {
