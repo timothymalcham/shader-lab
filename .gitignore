@@ -2,3 +2,4 @@ target
 .DS_Store
 exports
 .session
+.originals

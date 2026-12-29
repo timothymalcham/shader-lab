@@ -84,6 +84,10 @@ agent, shows up in the app at once.
 - **The pointer** reaches shaders as `u.mouse`, and the mouse button as `u.mouse_down`, so an
   effect can be steered by hand in the preview. The preview is drawn again only when the
   pointer moves.
+- **Reset.** A control that you have moved has **reset** beside it, which puts back the value
+  the shader was written with; **reset all**, above them, does so for every one. A value you
+  type in the code, or that an agent writes, is the one that later resets go back to. The app
+  remembers them in `.originals`, which git ignores.
 - **Presets** keep named sets of a shader's parameter values. Type a name above the sliders
   and press Save, click a preset to apply it, and Delete removes the one that is applied.
   They live in a `.presets` file beside the shader.
@@ -175,6 +179,7 @@ developed in the wrong chemicals, and a cold one for what the lab gives a shader
 | `src/shader.rs` | Compiles a shader file with naga and reports errors by line. |
 | `src/prelude.wgsl` | The WGSL appended to every shader. |
 | `src/presets.rs` | The `.presets` file format. |
+| `src/originals.rs` | The `.originals` file: what values were before the controls changed them. |
 | `src/session.rs` | The `.session` file, which holds what was open. |
 | `src/video.rs` | Video decoding and encoding, and copying a video's sound into an export. |
 | `src/sound.rs` | Plays a video's sound on the main thread, in step with the renderer's clock. |

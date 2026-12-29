@@ -3,6 +3,7 @@
 use crate::{
     ink::{self, BLACK, Fader, LINE, LINE_HEIGHT, QUIET, SMALL_SIZE, TEXT, TEXT_SIZE, Word, small},
     library::{self, Library},
+    originals::Originals,
     picker::{Choice, Picked, Picker},
     presets::{self, Preset},
     render::{self, Ask, AssetInfo, Command, Cue, Event, Exported, Pixel, Renderer, Strip, Trim},
@@ -74,6 +75,7 @@ const ROW_HEIGHT: f32 = 28.0;
 const NAME_WIDTH: f32 = 132.0;
 const MARKS_WIDTH: f32 = 46.0;
 const VALUE_WIDTH: f32 = 64.0;
+const RESET_WIDTH: f32 = 42.0;
 /// How tall the bar at the top of either side is, in points.
 const BAR_HEIGHT: f32 = 76.0;
 
@@ -213,6 +215,8 @@ pub struct Lab {
     params: Vec<(Param, Control)>,
     /// The saved sets of parameter values of the shader on screen.
     presets: Vec<Preset>,
+    /// What the controls have changed was before.
+    originals: Originals,
     /// Where the name of a preset to save is typed.
     preset_name: Entity<InputState>,
     /// Where what is open is kept for the next time the app starts.
@@ -388,6 +392,7 @@ impl Lab {
             error: None,
             params: Vec::new(),
             presets: Vec::new(),
+            originals: Originals::load(root),
             preset_name,
             session_path: session::path(root),
             session: String::new(),
@@ -585,6 +590,7 @@ impl Lab {
                 self.error = match result {
                     Ok(params) => {
                         self.set_params(params, window, cx);
+                        self.compare_originals(cx);
                         None
                     }
                     Err(error) => Some(error),
@@ -951,21 +957,88 @@ impl Lab {
         let Some((param, _)) = self.params.get(index) else {
             return;
         };
+        let (name, text) = (param.name.clone(), param.kind.text());
+        self.write_value(&name, text, window, cx);
+    }
+
+    fn write_value(
+        &mut self,
+        name: &str,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let source = self.editor.read(cx).value().to_string();
         // The text may have been edited since the sliders were made.
-        let Some(declared) = shader::parse_params(&source).ok().and_then(|params| {
-            params
-                .into_iter()
-                .find(|declared| declared.name == param.name)
-        }) else {
+        let Some(declared) = shader::parse_params(&source)
+            .ok()
+            .and_then(|params| params.into_iter().find(|declared| declared.name == name))
+        else {
             return;
         };
-        let text = param.kind.text();
-        if source[declared.value_range.clone()] == text {
+        let old = &source[declared.value_range.clone()];
+        if old == text {
             return;
         }
-
+        if let Some(shader) = &self.shader {
+            let shader = self.library.shader_name(shader);
+            self.originals.changed(&shader, name, old, &text);
+        }
         self.replace_in_source(declared.value_range, text, window, cx);
+    }
+
+    /// Has the values that were typed in the editor, or written by an agent, be the originals.
+    fn compare_originals(&mut self, cx: &App) {
+        let Some(shader) = &self.shader else {
+            return;
+        };
+        let source = self.editor.read(cx).value();
+        if let Ok(params) = shader::parse_params(&source) {
+            let values = params
+                .iter()
+                .map(|param| (param.name.as_str(), &source[param.value_range.clone()]));
+            self.originals
+                .compare(&self.library.shader_name(shader), values);
+        }
+    }
+
+    /// The value a parameter had before its control changed it, if it has another now.
+    fn original(&self, param: &Param) -> Option<&str> {
+        let shader = self.library.shader_name(self.shader.as_ref()?);
+        let text = self.originals.get(&shader, &param.name)?;
+        (param.kind.with_text(text)? != param.kind).then_some(text)
+    }
+
+    /// Puts one parameter back to what it was before its control changed it, or all of them.
+    fn reset(&mut self, only: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let params = self.params.iter().enumerate();
+        let values = params
+            .filter(|(index, _)| only.is_none_or(|only| only == *index))
+            .filter_map(|(index, (param, _))| Some((index, self.original(param)?.to_string())))
+            .collect();
+        self.give_values(values, window, cx);
+    }
+
+    /// Gives parameters other values, spelled as in the shader's text.
+    fn give_values(
+        &mut self,
+        values: Vec<(usize, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (index, text) in &values {
+            if let Some(kind) = self.params[*index].0.kind.with_text(text) {
+                self.set_kind(*index, kind, cx);
+            }
+        }
+        // The controls are made again, as a number can have other points now.
+        let params = self.params.drain(..).map(|(param, _)| param).collect();
+        self.set_params(params, window, cx);
+        for (index, text) in values {
+            let name = self.params[index].0.name.clone();
+            self.write_value(&name, text, window, cx);
+        }
+        cx.notify();
     }
 
     /// Has the shader read another second picture: a path in `assets/`.
@@ -1105,19 +1178,14 @@ impl Lab {
         let Some(preset) = self.presets.get(index).cloned() else {
             return;
         };
-        for index in 0..self.params.len() {
-            let (param, control) = &self.params[index];
-            let Some(kind) = preset
-                .value(&param.name)
-                .and_then(|text| param.kind.with_text(text))
-            else {
-                continue;
-            };
-            control.show(&kind, window, cx);
-            self.set_kind(index, kind, cx);
-            self.write_param(index, window, cx);
-        }
-        cx.notify();
+        let params = self.params.iter().enumerate();
+        let values = params
+            .filter_map(|(index, (param, _))| {
+                let kind = param.kind.with_text(preset.value(&param.name)?)?;
+                Some((index, kind.text()))
+            })
+            .collect();
+        self.give_values(values, window, cx);
     }
 
     /// Saves the parameters as they are under the name typed, replacing a preset of that name.
@@ -1207,6 +1275,16 @@ impl Lab {
                                 this.apply_preset(index, window, cx);
                             }))
                     })),
+            )
+            .child(
+                Word::new("reset-all", "reset all")
+                    .disabled(
+                        self.params
+                            .iter()
+                            .all(|(param, _)| self.original(param).is_none()),
+                    )
+                    .tooltip("Undo everything the controls below have changed")
+                    .on_click(cx.listener(|this, _, window, cx| this.reset(None, window, cx))),
             )
             .when_some(active, |this, index| {
                 this.child(
@@ -1766,6 +1844,7 @@ impl Lab {
                                     })),
                             ),
                     )
+                    .child(div().w(px(RESET_WIDTH)).flex_none())
                     .child(
                         small()
                             .w(px(VALUE_WIDTH))
@@ -2413,16 +2492,27 @@ impl Lab {
                         .child(name.to_string()),
                 )
                 .child(control)
-                .when_some(value, |this, value| {
-                    this.child(
-                        small()
-                            .min_w(px(VALUE_WIDTH))
-                            .flex_none()
-                            .flex()
-                            .justify_end()
-                            .child(value),
-                    )
-                });
+                // There is room for it always, so that nothing moves when it comes.
+                .child(small().w(px(RESET_WIDTH)).flex_none().when_some(
+                    self.original(param),
+                    |this, original| {
+                        this.child(
+                            Word::new(("reset", index), "reset")
+                                .tooltip(format!("Back to {original}"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.reset(Some(index), window, cx);
+                                })),
+                        )
+                    },
+                ))
+                .child(
+                    small()
+                        .min_w(px(VALUE_WIDTH))
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .children(value),
+                );
             rows.push(row.into_any_element());
             rows.extend(self.render_points(index, cx));
         }

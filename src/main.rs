@@ -4,6 +4,7 @@ mod gif;
 mod ink;
 mod lab;
 mod library;
+mod originals;
 mod picker;
 mod presets;
 mod render;
