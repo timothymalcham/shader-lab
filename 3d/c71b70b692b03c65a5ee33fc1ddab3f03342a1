@@ -1,0 +1,27 @@
+shaders/crest-lines.wgsl
+  s_0cfc01b5a6ce14::t_3a9560955bb357 140,152-157,159
+  s_0cfc01b5a6ce14::t_142a3988b64331 53-54,63-65,67,122,149
+  s_0cfc01b5a6ce14::t_4cd05839d234a2 21-22,33,111,135,137,141,158,164
+  s_0cfc01b5a6ce14::t_009c0a84b62b56 88,142-145
+  s_0cfc01b5a6ce14::t_5437cae3665a74 7-9,18,27,133
+  s_0cfc01b5a6ce14::t_b91bffa09e67c5 23-24,26,39-45,48,50-51,55,76,84,89,103-104,124-132,134,138-139,150-151,160-161,163,166-168
+  s_0cfc01b5a6ce14::t_70340e61b1b882 34,106-107,112-121,123
+  s_0cfc01b5a6ce14::t_b577181fa040c4 12,16,25,91-102,136,146-148,162
+  s_0cfc01b5a6ce14::t_41a7c9c5d21328 52
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3dc71b70b692b03c65a5ee33fc1ddab3f03342a1",
+  "prompts": {},
+  "sessions": {
+    "s_0cfc01b5a6ce14": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "dc56c585-8714-4d50-890d-ba361358c36d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
