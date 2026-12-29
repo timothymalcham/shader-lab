@@ -2260,10 +2260,11 @@ impl Lab {
         if self.sequence_open
             && let Some(offset) = edit::place(&text, index)
         {
+            // Not `set_cursor_position`, which gives the editor the focus: its cursor would go on
+            // blinking once that is taken back.
             self.editor.update(cx, |editor, cx| {
-                editor.set_cursor_position(self::position(&text, offset), window, cx);
+                editor.set_selected_range(offset..offset, cx);
             });
-            self.strip_focus.focus(window, cx);
         }
         self.hold = Some(Hold {
             index,
