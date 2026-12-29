@@ -5,6 +5,8 @@
 //! ```text
 //! size = 1920x1080
 //! rate = 30
+//! look = grain
+//! grain.amount = 0.1
 //!
 //! [ocean.mp4]
 //! from = 1.5
@@ -31,7 +33,9 @@
 //! which are both on screen while it lasts. Clips without one between them follow with a cut.
 //!
 //! A line like `crt.curvature` sets a parameter of one shader of a clip's look, for that clip
-//! alone. The second time a shader is in a look, it goes by `crt 2`.
+//! alone. The second time a shader is in a look, it goes by `crt 2`. A look above the first
+//! section is of the whole sequence: the finished frame is drawn through it, transitions and
+//! all.
 //!
 //! Unlike the other files of the library, this one is written by hand, so that whatever
 //! cannot be read in it is told with its line.
@@ -76,6 +80,10 @@ pub struct Plan {
     pub size: Option<(u32, u32)>,
     /// Frames per second. `None` is what the first video in it has.
     pub rate: Option<f32>,
+    /// The shaders the finished frame is drawn through, clips and transitions alike.
+    pub passes: Vec<PassSource>,
+    /// Where they are from.
+    pub look: Option<Look>,
     /// There is always at least one.
     pub clips: Vec<Clip>,
 }
@@ -95,16 +103,19 @@ pub struct Clip {
     /// The shaders it is drawn through, at its own size.
     pub passes: Vec<PassSource>,
     /// Where they are from.
-    pub look: Option<ClipLook>,
+    pub look: Option<Look>,
     /// What leads from it to the clip after it. `None` is a cut.
     pub change: Option<Change>,
 }
 
-/// The look of a clip, or the shader it has instead, by the name in the file.
+/// The look of a clip or of the whole sequence, or the shader it has instead.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ClipLook {
+pub struct Look {
+    /// The line that names it.
+    pub line: usize,
+    /// As it is in the file.
     pub name: String,
-    /// One for each of the clip's passes.
+    /// One for each of the passes.
     pub passes: Vec<LookPass>,
 }
 
@@ -112,11 +123,18 @@ pub struct ClipLook {
 pub struct LookPass {
     /// What the pass goes by in lines that set it, before the dot.
     pub key: String,
-    /// What the look sets it to, without the clip's own lines.
+    /// What the look sets it to, without the sequence's own lines.
     pub saved: Vec<(String, String)>,
 }
 
-/// A pass of a look as it is put together for a clip.
+/// A look that a line names, with its passes as they are put together.
+struct Named<'a> {
+    line: usize,
+    name: &'a str,
+    /// There are none if it cannot be read.
+    passes: Vec<Dressed>,
+}
+
 struct Dressed {
     key: String,
     source: String,
@@ -125,7 +143,7 @@ struct Dressed {
     own: Vec<(String, String)>,
 }
 
-/// What a line that sets the shader of a clip's look starts with, and what of it it sets.
+/// What a line that sets a shader of a look starts with, and what of it it sets.
 pub fn of_look(name: &str) -> Option<(&str, &str)> {
     name.rsplit_once('.')
 }
@@ -162,6 +180,8 @@ pub fn read(text: &str, library: &Library) -> Result<Plan, Vec<Problem>> {
     let mut tell = |line: usize, message: String| problems.push(Problem { line, message });
 
     let (mut size, mut rate) = (None, None);
+    let mut look = None;
+    let mut own = Vec::new();
     for Setting { line, name, value } in head {
         match name {
             "size" => match parse_size(value) {
@@ -178,12 +198,12 @@ pub fn read(text: &str, library: &Library) -> Result<Plan, Vec<Problem>> {
                     "the rate is a number of frames a second, from 1 to 120".to_string(),
                 ),
             },
-            _ => tell(
-                line,
-                format!("there is no “{name}” for a whole sequence: it has size and rate"),
-            ),
+            "look" => look = Some(name_look(line, value, library, &mut tell)),
+            _ => own.push(Setting { line, name, value }),
         }
     }
+    let what = "a whole sequence: it has size, rate and look";
+    let (passes, look) = wear(look, own, what, &mut tell);
 
     let mut clips: Vec<Clip> = Vec::new();
     // The transition that waits for the clip after it.
@@ -225,7 +245,13 @@ pub fn read(text: &str, library: &Library) -> Result<Plan, Vec<Problem>> {
         });
     }
     if problems.is_empty() {
-        Ok(Plan { size, rate, clips })
+        Ok(Plan {
+            size,
+            rate,
+            passes,
+            look,
+            clips,
+        })
     } else {
         problems.sort_by_key(|problem| problem.line);
         Err(problems)
@@ -311,13 +337,7 @@ fn read_clip(section: Section, library: &Library, tell: &mut impl FnMut(usize, S
                 },
                 _ => tell(line, format!("“{value}” is not a number of seconds")),
             },
-            "look" => match read_look(value, library) {
-                Ok(passes) => look = Some((value, passes)),
-                Err(message) => {
-                    tell(line, message);
-                    look = Some((value, Vec::new()));
-                }
-            },
+            "look" => look = Some(name_look(line, value, library, tell)),
             "fit" => match Fit::parse(value) {
                 Some(fit) => clip.fit = fit,
                 None => tell(line, "fit is fill, fit or stretch".to_string()),
@@ -325,35 +345,11 @@ fn read_clip(section: Section, library: &Library, tell: &mut impl FnMut(usize, S
             _ => own.push(Setting { line, name, value }),
         }
     }
-    for Setting { line, name, value } in own {
-        if let Err(message) = set_look(look.as_mut(), name, value, video) {
-            tell(line, message);
-        }
-    }
-    if let Some((name, passes)) = look {
-        let (mut sources, mut kept) = (Vec::new(), Vec::new());
-        for pass in passes.into_iter().filter(|pass| !pass.off) {
-            let mut values = pass.own;
-            let set = |name: &String| values.iter().any(|(own, _)| own == name);
-            let rest = pass.saved.iter().filter(|(name, _)| !set(name));
-            let rest = rest.cloned().collect::<Vec<_>>();
-            values.extend(rest);
-            sources.push(PassSource {
-                source: pass.source,
-                values,
-                off: false,
-            });
-            kept.push(LookPass {
-                key: pass.key,
-                saved: pass.saved,
-            });
-        }
-        clip.passes = sources;
-        clip.look = Some(ClipLook {
-            name: name.to_string(),
-            passes: kept,
-        });
-    }
+    let what = match video {
+        true => "a clip: it has from, to, look and fit",
+        false => "a still: it has seconds, look and fit",
+    };
+    (clip.passes, clip.look) = wear(look, own, what, tell);
     match (to, seconds) {
         (Some(_), Some((line, _))) => tell(
             line,
@@ -369,35 +365,83 @@ fn read_clip(section: Section, library: &Library, tell: &mut impl FnMut(usize, S
     clip
 }
 
-/// Sets what a line of a clip names of its look, or says why it cannot.
-fn set_look(
-    look: Option<&mut (&str, Vec<Dressed>)>,
-    name: &str,
-    value: &str,
-    video: bool,
-) -> Result<(), String> {
+/// Reads the look that a line names.
+fn name_look<'a>(
+    line: usize,
+    name: &'a str,
+    library: &Library,
+    tell: &mut impl FnMut(usize, String),
+) -> Named<'a> {
+    let passes = read_look(name, library).unwrap_or_else(|message| {
+        tell(line, message);
+        Vec::new()
+    });
+    Named { line, name, passes }
+}
+
+/// Sets a look to what the lines `own` have for it. They are of `what`, for telling what is
+/// wrong with them.
+fn wear(
+    mut look: Option<Named>,
+    own: Vec<Setting>,
+    what: &str,
+    tell: &mut impl FnMut(usize, String),
+) -> (Vec<PassSource>, Option<Look>) {
+    for Setting { line, name, value } in own {
+        if let Err(message) = set_look(look.as_mut(), name, value, what) {
+            tell(line, message);
+        }
+    }
+    let Some(Named { line, name, passes }) = look else {
+        return (Vec::new(), None);
+    };
+    let (mut sources, mut kept) = (Vec::new(), Vec::new());
+    for pass in passes.into_iter().filter(|pass| !pass.off) {
+        let mut values = pass.own;
+        let set = |name: &String| values.iter().any(|(own, _)| own == name);
+        let rest = pass.saved.iter().filter(|(name, _)| !set(name));
+        let rest = rest.cloned().collect::<Vec<_>>();
+        values.extend(rest);
+        sources.push(PassSource {
+            source: pass.source,
+            values,
+            off: false,
+        });
+        kept.push(LookPass {
+            key: pass.key,
+            saved: pass.saved,
+        });
+    }
+    let look = Look {
+        line,
+        name: name.to_string(),
+        passes: kept,
+    };
+    (sources, Some(look))
+}
+
+/// Sets what a line names of a look, or says why it cannot.
+fn set_look(look: Option<&mut Named>, name: &str, value: &str, what: &str) -> Result<(), String> {
     let has = |pass: &Dressed, name: &str| {
         let params = shader::parse_params(&pass.source).unwrap_or_default();
         params.into_iter().find(|param| param.name == name)
     };
     let Some((key, param)) = of_look(name) else {
         // It may be meant for the look.
-        let pass = look.and_then(|(_, passes)| {
-            let mut passes = passes.iter();
+        let pass = look.and_then(|look| {
+            let mut passes = look.passes.iter();
             passes.find(|pass| has(pass, name).is_some())
         });
-        return Err(match (pass, video) {
-            (Some(pass), _) => format!("to set “{name}” of the look, write {}.{name}", pass.key),
-            (None, true) => {
-                format!("there is no “{name}” for a clip: it has from, to, look and fit")
-            }
-            (None, false) => {
-                format!("there is no “{name}” for a still: it has seconds, look and fit")
-            }
+        return Err(match pass {
+            Some(pass) => format!("to set “{name}” of the look, write {}.{name}", pass.key),
+            None => format!("there is no “{name}” for {what}"),
         });
     };
-    let Some((look, passes)) = look else {
-        return Err(format!("the clip has no look for “{name}” to set"));
+    let Some(Named {
+        name: look, passes, ..
+    }) = look
+    else {
+        return Err(format!("there is no look here for “{name}” to set"));
     };
     if passes.is_empty() {
         // The look itself is what is wrong.
@@ -705,6 +749,38 @@ look = dark
             let plan = read(&format!("[b.png]\nlook = {name}"), &library).unwrap();
             assert_eq!(plan.clips[0].look.as_ref().unwrap().passes[0].key, key);
         }
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn the_whole_sequence_has_a_look_too() {
+        let (root, library) = library("sequence-whole");
+        let text = "\
+rate = 24
+dim.by = 0.7
+look = dark
+
+[a.mp4]
+look = dim
+";
+        let plan = read(text, &library).unwrap();
+        let look = plan.look.as_ref().unwrap();
+        assert_eq!((look.line, look.name.as_str()), (3, "dark"));
+        assert_eq!((look.passes.len(), plan.passes.len()), (2, 2));
+        let own = ("by".to_string(), "0.7".to_string());
+        assert_eq!(plan.passes[0].values, [own]);
+        assert_eq!(plan.clips[0].passes[0].values, [], "the clip's is its own");
+        assert_eq!(read("[a.mp4]", &library).unwrap().look, None);
+
+        let lines = |text: &str| {
+            let problems = read(text, &library).unwrap_err();
+            problems
+                .iter()
+                .map(|problem| problem.line)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lines("look = none\nhue = 1\n[a.mp4]"), [1, 2]);
+        assert_eq!(lines("dim.by = 1\n[a.mp4]\nlook = dim"), [1]);
         std::fs::remove_dir_all(root).ok();
     }
 

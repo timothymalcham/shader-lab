@@ -7,6 +7,8 @@ order they play, and becomes one video.
 # Lines like this one are notes.
 size = 1920x1080
 rate = 30
+look = grain
+grain.amount = 0.1
 
 [ocean.mp4]
 from = 1.5
@@ -27,17 +29,24 @@ To change the order, move a section, or swap the names of two.
 
 The strip under the preview in the app does the same by dragging: it adds, moves, trims and
 takes out clips, cuts them in two, gives them looks, puts transitions between them and sets
-those, and writes that here. A clip moves with its own lines and the notes right above it.
+those, gives all of it a look, and writes that here. A clip moves with its own lines and the notes right above it.
 Transitions stay in their places, and lead between the clips that are there now.
 
 ## The whole sequence
 
-Two lines can come before the first section. Both can be left out.
+These lines can come before the first section. All of them can be left out.
 
 | Line | What it is | Without it |
 | --- | --- | --- |
 | `size` | The frame, width by height in pixels | The size of the first clip, so that it changes when another is first |
 | `rate` | Frames a second, from 1 to 120 | The rate of the first video in it, or 30 |
+| `look` | A look from `looks/`, or a shader by itself, over everything | The clips and transitions as they are |
+
+The look draws the finished frame, at the frame's size: after the clips have been through
+their own looks and been fitted, and after the transitions. Its clock is the sequence's, and
+the place that `fade` goes by is that in the whole sequence, or in the part of it between In
+and Out. Lines with a dot set it, just as they do [for a clip](#setting-the-look-for-one-clip):
+`grain.amount = 0.1`.
 
 ## Clips
 

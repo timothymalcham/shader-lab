@@ -203,7 +203,7 @@ impl Render for ChangeDrag {
     }
 }
 
-/// A look, or a shader by itself, on its way to a clip in the strip.
+/// A look, or a shader by itself, on its way to a clip in the strip or to all of it.
 #[derive(Clone)]
 struct LookDrag {
     name: String,
@@ -218,7 +218,7 @@ impl Render for LookDrag {
 }
 
 /// What the sliders under the text of a sequence set: a transition, or a shader of the look of
-/// a clip.
+/// a clip or of the whole sequence.
 struct Target<'a> {
     spot: Spot,
     /// What the names of its lines start with.
@@ -247,6 +247,8 @@ fn dragged(name: &str, cx: &App) -> gpui::Div {
 const NOTE_TIME: Duration = Duration::from_secs(3);
 /// How tall the strip of a sequence's clips is, in points.
 const STRIP_HEIGHT: f32 = 44.0;
+/// How tall the bar under it is that has the look of the whole sequence.
+const WHOLE_HEIGHT: f32 = 20.0;
 /// How far a clip has to be pulled before it leaves its place.
 const PULL: f32 = 4.0;
 
@@ -325,10 +327,13 @@ pub struct Lab {
     layout_id: u64,
     labels: Vec<ClipLabel>,
     /// The clip or the transition of the strip that was last clicked. The sliders under the
-    /// text of a sequence are those of the transition, or of the clip's look.
+    /// text of a sequence are those of the transition, or of the clip's look, or of the look
+    /// over all of it.
     spot: Option<Spot>,
     /// The shader of that look that has its sliders shown.
     look_pass: usize,
+    /// The look of the whole sequence, as the labels are of the clips.
+    whole_look: Option<String>,
     hold: Option<Hold>,
     /// The gap that a file or a shader being dragged over the strip would go in.
     drop_gap: Option<usize>,
@@ -541,6 +546,7 @@ impl Lab {
             labels: Vec::new(),
             spot: None,
             look_pass: 0,
+            whole_look: None,
             hold: None,
             drop_gap: None,
             drop_clip: None,
@@ -839,6 +845,7 @@ impl Lab {
                 if edit::clips(text) == 0 {
                     self.layout = None;
                     self.labels.clear();
+                    self.whole_look = None;
                 }
                 if !self.sequence_shown {
                     self.renderer.send(Command::Asset(None));
@@ -1048,7 +1055,9 @@ impl Lab {
                             change: clip.change.as_ref().map(|change| change.shader.clone()),
                         })
                         .collect();
+                    self.whole_look = plan.look.as_ref().map(|look| look.name.clone());
                     self.spot = self.spot.filter(|spot| match spot {
+                        Spot::Whole => plan.look.is_some(),
                         Spot::Clip(index) => *index < layout.places.len(),
                         Spot::Change(index) => layout.change(*index).is_some(),
                     });
@@ -1322,12 +1331,12 @@ impl Lab {
     /// shader's file.
     fn set_texture(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.sequence_open {
-            if let (Some((index, _, look)), Some(text)) =
+            if let (Some((spot, _, look)), Some(text)) =
                 (self.selected_pass(), self.sequence_text(cx))
                 && self.second().as_ref() != Some(&name)
             {
                 let line = format!("{}.{}", look.key, shader::TEXTURE);
-                let text = edit::put(&text, Spot::Clip(index), &line, &name);
+                let text = edit::put(&text, spot, &line, &name);
                 self.change_sequence(text, window, cx);
             }
             return;
@@ -1749,13 +1758,13 @@ impl Lab {
             )
     }
 
-    /// What the sliders of the selected clip's look are of, and what to do with it.
+    /// What the sliders of the selected look are of, and what to do with it.
     fn render_look_title(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
-        let (index, clip, look) = self.selected_look().filter(|_| self.sequence_open)?;
+        let (spot, drawn, look) = self.selected_look().filter(|_| self.sequence_open)?;
         let shown = self.look_pass.min(look.passes.len().saturating_sub(1));
-        // Lines of the clip's own add to what the look has, or stand in for it.
+        // Lines of the sequence's own add to what the look has, or stand in for it.
         let is_set = |at: usize| {
-            let (pass, look) = (clip.passes.get(at), look.passes.get(at));
+            let (pass, look) = (drawn.get(at), look.passes.get(at));
             pass.zip(look)
                 .is_some_and(|(pass, look)| pass.values != look.saved)
         };
@@ -1774,8 +1783,11 @@ impl Lab {
                 }),
             )
         });
-        let name = self.labels.get(index).map(|label| label.name.as_str());
-        let title = format!("{} on {}", look.name, name.unwrap_or("the clip"));
+        let label = match spot {
+            Spot::Clip(index) => self.labels.get(index).map(|label| label.name.as_str()),
+            _ => Some("the whole sequence"),
+        };
+        let title = format!("{} on {}", look.name, label.unwrap_or("the clip"));
         Some(
             div()
                 .flex_none()
@@ -1813,9 +1825,13 @@ impl Lab {
                                 .label("Take off")
                                 .ghost()
                                 .xsmall()
-                                .tooltip("Show the clip as it is")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.dress_clip(index, None, window, cx);
+                                .tooltip(match spot {
+                                    Spot::Clip(_) => "Show the clip as it is",
+                                    _ => "Show the sequence as it is",
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| match spot {
+                                    Spot::Clip(index) => this.dress_clip(index, None, window, cx),
+                                    _ => this.dress_whole(None, window, cx),
                                 })),
                         ),
                 )
@@ -2325,20 +2341,26 @@ impl Lab {
         Some((index, clip.change.as_ref()?))
     }
 
-    /// The look of the clip that is selected in the strip, with what it is drawn through.
-    fn selected_look(&self) -> Option<(usize, &sequence::Clip, &sequence::ClipLook)> {
-        let Some(Spot::Clip(index)) = self.spot else {
-            return None;
+    /// The look that is selected, of a clip in the strip or of the whole sequence, with the
+    /// shaders it comes to there.
+    fn selected_look(&self) -> Option<(Spot, &[PassSource], &sequence::Look)> {
+        let (spot, plan) = (self.spot?, self.plan.as_ref()?);
+        let (passes, look) = match spot {
+            Spot::Clip(index) => {
+                let clip = plan.clips.get(index)?;
+                (&clip.passes, &clip.look)
+            }
+            Spot::Whole => (&plan.passes, &plan.look),
+            Spot::Change(_) => return None,
         };
-        let clip = self.plan.as_ref()?.clips.get(index)?;
-        Some((index, clip, clip.look.as_ref()?))
+        Some((spot, passes, look.as_ref()?))
     }
 
-    /// The shader of the selected clip's look whose sliders are shown.
-    fn selected_pass(&self) -> Option<(usize, &PassSource, &sequence::LookPass)> {
-        let (index, clip, look) = self.selected_look()?;
+    /// The shader of the selected look whose sliders are shown.
+    fn selected_pass(&self) -> Option<(Spot, &PassSource, &sequence::LookPass)> {
+        let (spot, passes, look) = self.selected_look()?;
         let at = self.look_pass.min(look.passes.len().checked_sub(1)?);
-        Some((index, clip.passes.get(at)?, look.passes.get(at)?))
+        Some((spot, passes.get(at)?, look.passes.get(at)?))
     }
 
     fn target(&self) -> Option<Target<'_>> {
@@ -2350,11 +2372,11 @@ impl Lab {
                 values: &change.values,
             });
         }
-        let (index, pass, look) = self.selected_pass()?;
+        let (spot, pass, look) = self.selected_pass()?;
         let mut params = shader::parse_params(&pass.source).unwrap_or_default();
         shader::set_values(&mut params, &look.saved);
         Some(Target {
-            spot: Spot::Clip(index),
+            spot,
             prefix: format!("{}.", look.key),
             params,
             values: &pass.values,
@@ -2415,13 +2437,13 @@ impl Lab {
         cx.notify();
     }
 
-    /// Has the selected clip draw through the look as it is saved again.
+    /// Has the selected look be as it is saved again.
     fn reset_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some((index, _, look)), Some(text)) = (self.selected_pass(), self.sequence_text(cx))
+        let (Some((spot, _, look)), Some(text)) = (self.selected_pass(), self.sequence_text(cx))
         else {
             return;
         };
-        let text = edit::undress(&text, index, &look.key);
+        let text = edit::undress(&text, spot, &look.key);
         self.change_sequence(text, window, cx);
     }
 
@@ -2463,7 +2485,7 @@ impl Lab {
         self.spot = Some(Spot::Clip(index));
         self.look_pass = 0;
         self.strip_focus.focus(window, cx);
-        let text = edit::dress(&text, index, look);
+        let text = edit::dress(&text, Spot::Clip(index), look);
         self.change_sequence(text.clone(), window, cx);
         self.show_in_text(&text, Spot::Clip(index), cx);
         if !there {
@@ -2473,9 +2495,42 @@ impl Lab {
         cx.notify();
     }
 
+    /// Gives the whole sequence a look, or with `None` takes the one it has.
+    fn dress_whole(&mut self, look: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(_), Some(text)) = (self.layout_now(), self.sequence_text(cx)) else {
+            return;
+        };
+        self.spot = look.map(|_| Spot::Whole);
+        self.look_pass = 0;
+        self.strip_focus.focus(window, cx);
+        let text = edit::dress(&text, Spot::Whole, look);
+        self.change_sequence(text.clone(), window, cx);
+        self.show_in_text(&text, Spot::Whole, cx);
+        self.show_target(window, cx);
+        cx.notify();
+    }
+
+    /// Selects the look of the whole sequence, for its sliders.
+    fn select_whole(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.strip_focus.focus(window, cx);
+        if self.whole_look.is_none() {
+            return;
+        }
+        if self.spot != Some(Spot::Whole) {
+            self.look_pass = 0;
+        }
+        self.spot = Some(Spot::Whole);
+        if let Some(text) = self.sequence_text(cx) {
+            self.show_in_text(&text, Spot::Whole, cx);
+        }
+        self.show_target(window, cx);
+        cx.notify();
+    }
+
     fn clear_strip(&mut self) {
         self.layout = None;
         self.labels.clear();
+        self.whole_look = None;
         self.spot = None;
         self.look_pass = 0;
         self.hold = None;
@@ -2588,6 +2643,7 @@ impl Lab {
                 self.go_to(match spot {
                     Spot::Clip(index) => layout.time_at(index, edge.unwrap_or(Edge::Start)),
                     Spot::Change(index) => layout.halfway(index),
+                    Spot::Whole => self.position,
                 });
                 self.show_in_text(&text, spot, cx);
                 self.hold = Some(Hold {
@@ -2638,7 +2694,7 @@ impl Lab {
             return;
         }
         // A transition is between the clips it is between.
-        if matches!(hold.spot, Spot::Change(_)) {
+        if !matches!(hold.spot, Spot::Clip(_)) {
             return;
         }
         let pulled = f32::from(position.x - hold.grabbed_at.x).abs();
@@ -2749,6 +2805,7 @@ impl Lab {
             let text = match spot {
                 Spot::Clip(index) => edit::remove(&text, index),
                 Spot::Change(index) => edit::join(&text, index),
+                Spot::Whole => edit::dress(&text, Spot::Whole, None),
             };
             self.change_sequence(text, window, cx);
             self.show_target(window, cx);
@@ -2945,6 +3002,7 @@ impl Lab {
         let range = |spot: Spot| match spot {
             Spot::Clip(index) => layout?.own(index),
             Spot::Change(index) => layout?.change(index),
+            Spot::Whole => None,
         };
         let changes = self
             .labels
@@ -3036,7 +3094,7 @@ impl Lab {
                             .xsmall()
                             .tooltip(match spot {
                                 Spot::Clip(_) => "Take the clip out",
-                                Spot::Change(_) => "Take the transition out",
+                                _ => "Take the transition out",
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 cx.stop_propagation();
@@ -3126,14 +3184,85 @@ impl Lab {
         .absolute()
         .size_full();
 
+        let clips = div()
+            .id("clips")
+            .relative()
+            .flex_none()
+            .h(px(STRIP_HEIGHT))
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<AssetDrag>, _, cx| {
+                    this.drag_files(event.event.position, event.bounds, cx);
+                }),
+            )
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    this.drag_files(event.event.position, event.bounds, cx);
+                }),
+            )
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<ChangeDrag>, _, cx| {
+                    this.drag_change(event.event.position, event.bounds, cx);
+                }),
+            )
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<LookDrag>, _, cx| {
+                this.drag_look(event.event.position, event.bounds, cx);
+            }))
+            .on_drop(cx.listener(|this, drag: &LookDrag, window, cx| {
+                if let Some(index) = this.drop_clip.take() {
+                    this.dress_clip(index, Some(&drag.look), window, cx);
+                }
+            }))
+            .on_drop(cx.listener(|this, drag: &ChangeDrag, window, cx| {
+                this.drop_change(drag, window, cx);
+            }))
+            .on_drop(cx.listener(|this, drag: &AssetDrag, window, cx| {
+                this.drop_files(std::slice::from_ref(&drag.path), window, cx);
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.drop_files(paths.paths(), window, cx);
+            }))
+            .child(pointer)
+            .child(
+                div()
+                    .absolute()
+                    .size_full()
+                    // A clip that is made longer than there is room for ends out of sight.
+                    .when(trimming.is_some(), |this| this.overflow_hidden())
+                    .when(stale, |this| this.opacity(0.4))
+                    .when(!empty, |this| this.cursor(CursorStyle::OpenHand))
+                    .children(clips)
+                    .children(changes)
+                    .children(edges)
+                    .children(remove),
+            )
+            .when(empty, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_dashed()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Drag assets here"),
+                )
+            })
+            .children(gap);
+        let whole = (!empty).then(|| self.render_whole(stale, cx));
         Some(
             div()
                 .id("strip")
                 .key_context("Strip")
                 .track_focus(&self.strip_focus)
-                .relative()
                 .flex_none()
-                .h(px(STRIP_HEIGHT))
+                .flex()
+                .flex_col()
+                .gap_1()
                 .mx(px(12. + TIMELINE_INSET))
                 .mb_3()
                 .on_action(
@@ -3147,71 +3276,67 @@ impl Lab {
                 .on_action(cx.listener(|this, _: &RedoClip, window, cx| {
                     this.step_history(false, window, cx)
                 }))
-                .on_drag_move(
-                    cx.listener(|this, event: &DragMoveEvent<AssetDrag>, _, cx| {
-                        this.drag_files(event.event.position, event.bounds, cx);
-                    }),
-                )
-                .on_drag_move(
-                    cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
-                        this.drag_files(event.event.position, event.bounds, cx);
-                    }),
-                )
-                .on_drag_move(
-                    cx.listener(|this, event: &DragMoveEvent<ChangeDrag>, _, cx| {
-                        this.drag_change(event.event.position, event.bounds, cx);
-                    }),
-                )
-                .on_drag_move(cx.listener(|this, event: &DragMoveEvent<LookDrag>, _, cx| {
-                    this.drag_look(event.event.position, event.bounds, cx);
-                }))
-                .on_drop(cx.listener(|this, drag: &LookDrag, window, cx| {
-                    if let Some(index) = this.drop_clip.take() {
-                        this.dress_clip(index, Some(&drag.look), window, cx);
-                    }
-                }))
-                .on_drop(cx.listener(|this, drag: &ChangeDrag, window, cx| {
-                    this.drop_change(drag, window, cx);
-                }))
-                .on_drop(cx.listener(|this, drag: &AssetDrag, window, cx| {
-                    this.drop_files(std::slice::from_ref(&drag.path), window, cx);
-                }))
-                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                    this.drop_files(paths.paths(), window, cx);
-                }))
-                .child(pointer)
+                .child(clips)
+                .children(whole),
+        )
+    }
+
+    /// The look of the whole sequence, as long as the strip above it, or the place to drop one.
+    fn render_whole(&self, stale: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let selected = self.spot == Some(Spot::Whole);
+        let (ring, active) = (theme.ring, theme.secondary_active);
+        let bar = div()
+            .id("whole")
+            .relative()
+            .flex_none()
+            .h(px(WHOLE_HEIGHT))
+            .px(px(7.))
+            .flex()
+            .items_center()
+            .rounded(px(4.))
+            .border_1()
+            .text_xs()
+            .when(stale, |this| this.opacity(0.4))
+            .drag_over::<LookDrag>(move |style, _, _, _| style.border_color(ring).bg(active))
+            .on_drop(cx.listener(|this, drag: &LookDrag, window, cx| {
+                this.dress_whole(Some(&drag.look), window, cx);
+            }));
+        let Some(look) = self.whole_look.clone() else {
+            return bar
+                .border_dashed()
+                .border_color(theme.border)
+                .text_color(theme.muted_foreground)
                 .child(
                     div()
-                        .absolute()
-                        .size_full()
-                        // A clip that is made longer than there is room for ends out of sight.
-                        .when(trimming.is_some(), |this| this.overflow_hidden())
-                        .when(stale, |this| this.opacity(0.4))
-                        .when(!empty, |this| this.cursor(CursorStyle::OpenHand))
-                        .children(clips)
-                        .children(changes)
-                        .children(edges)
-                        .children(remove),
+                        .truncate()
+                        .child("Drag a look here for the whole sequence"),
+                );
+        };
+        bar.border_color(if selected { ring } else { theme.background })
+            .bg(if selected { active } else { theme.secondary })
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, window, cx| this.select_whole(window, cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("{look} on the whole sequence")),
+            )
+            .when(selected, |this| {
+                this.child(
+                    Button::new("remove-whole")
+                        .label("×")
+                        .ghost()
+                        .xsmall()
+                        .tooltip("Take the look off")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.dress_whole(None, window, cx);
+                        })),
                 )
-                .when(empty, |this| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_dashed()
-                            .border_color(theme.border)
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Drag assets here"),
-                    )
-                })
-                .children(gap),
-        )
+            })
     }
 
     /// Moves on to the next size an export can have.
@@ -3844,7 +3969,7 @@ impl Lab {
                     .when_some(look, |row, look| {
                         row.on_drag(look, |look, _, _, cx| cx.new(|_| look.clone()))
                             .tooltip(|window, cx| {
-                                let tip = "Drag it onto a clip to draw the clip through it";
+                                let tip = "Drag it onto a clip, or under the strip for the whole sequence";
                                 gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
                             })
                     })
@@ -3891,7 +4016,7 @@ impl Lab {
                     .when_some(drag, |row, look| {
                         row.on_drag(look, |look, _, _, cx| cx.new(|_| look.clone()))
                             .tooltip(|window, cx| {
-                                let tip = "Drag it onto a clip to draw the clip through it";
+                                let tip = "Drag it onto a clip, or under the strip for the whole sequence";
                                 gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
                             })
                     })
@@ -4152,6 +4277,7 @@ impl Lab {
                                                                         .selected(to.is_some())
                                                                         .tooltip(match (self.sequence_open, self.spot) {
                                                                             (true, Some(Spot::Change(_))) => "Go from one value to another over the transition",
+                                                                            (true, Some(Spot::Whole)) => "Go from one value to another over the sequence",
                                                                             (true, _) => "Go from one value to another over the clip",
                                                                             _ => "Go from one value to another over the video",
                                                                         })
@@ -4366,6 +4492,7 @@ impl Hold {
         let by = f64::from(x - self.grabbed_at.x) / width * seconds;
         let index = match self.spot {
             Spot::Clip(index) => index,
+            Spot::Whole => return None,
             Spot::Change(index) => {
                 return Some(match self.layout.stretch(index, edge, by) {
                     Some(seconds) => (

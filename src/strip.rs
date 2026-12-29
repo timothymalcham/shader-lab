@@ -35,6 +35,8 @@ pub enum Spot {
     Clip(usize),
     /// A transition, counted by the clip before it.
     Change(usize),
+    /// What is of all of it, over the clips.
+    Whole,
 }
 
 /// What of its file a clip shows after a trim.

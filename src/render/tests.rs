@@ -1888,6 +1888,8 @@ fn plan(clips: Vec<crate::sequence::Clip>) -> Plan {
     Plan {
         size: None,
         rate: None,
+        passes: Vec::new(),
+        look: None,
         clips,
     }
 }
@@ -2312,6 +2314,165 @@ fn clips_set_a_look_for_themselves() {
         [153, 255, 128]
     );
     assert!(compiled(&state)[1] == before[1]);
+}
+
+/// Has a sequence drawn through one shader over all of it.
+fn over_all(mut plan: Plan, source: &str, values: &[(&str, &str)]) -> Plan {
+    let own = |(name, value): &(&str, &str)| (name.to_string(), value.to_string());
+    plan.passes = vec![PassSource {
+        source: source.to_string(),
+        values: values.iter().map(own).collect(),
+        off: false,
+    }];
+    plan.look = Some(crate::sequence::Look {
+        line: 7,
+        name: "all".to_string(),
+        passes: Vec::new(),
+    });
+    plan
+}
+
+/// How bright the middle of each frame of a file is.
+fn grays(path: &Path) -> Vec<u8> {
+    let mut video = Video::open(path).unwrap();
+    std::iter::from_fn(|| video.next_frame())
+        .map(|frame| {
+            let (_, height) = frame.size();
+            let middle = |bytes: &[u8], stride: usize| bytes[height as usize / 2 * stride + 128];
+            frame
+                .with_bytes(|bytes, stride| middle(bytes, stride as usize))
+                .unwrap()
+        })
+        .collect()
+}
+
+/// A look over the whole sequence draws the finished frame, whether that is a clip with a look
+/// of its own or a transition, and setting it compiles nothing.
+#[test]
+fn a_look_is_drawn_over_the_whole_sequence() {
+    let video = counting_video("sequence-whole.mp4");
+    let (mut state, _events) = headless();
+    let make = || {
+        let mut before = clip(&video, 0.0, Some(1.0));
+        before.passes = vec![only("r")];
+        before.change = leads(BOTH, Some(0.4));
+        let mut after = clip(&video, 0.5, Some(1.0));
+        after.passes = vec![only("g")];
+        plan(vec![before, after])
+    };
+    let source = "// @param least 0 0 1
+fn shade(uv: vec2f) -> vec4f {
+    let color = src(uv);
+    return vec4f(color.g, color.r, max(color.b, params.least), 1.0);
+}";
+    let shown = |state: &mut State| {
+        [0, 10, 17, 18, 24, 29, 30, 40].map(|frame| {
+            state.handle(Command::Seek(f64::from(frame) / 30.0));
+            state.seek();
+            asset_pixel(state)
+        })
+    };
+    let compiled = |state: &State| match &state.playback.as_ref().unwrap().source {
+        Source::Sequence(reel) => reel.pipelines(),
+        Source::Video(_) => panic!("it is a sequence"),
+    };
+    assert_eq!(state.show_sequence(make(), true).0, []);
+    let plain = shown(&mut state);
+    assert_eq!(compiled(&state).len(), 2);
+
+    let least = |least| over_all(make(), source, &[("least", least)]);
+    assert_eq!(state.show_sequence(least("0"), false).0, []);
+    let swapped = plain.map(|[red, green, blue]| [green, red, blue]);
+    assert_eq!(shown(&mut state), swapped);
+    let before = compiled(&state);
+    assert_eq!(state.show_sequence(least("0.8"), false).0, []);
+    let lit = swapped.map(|[red, green, blue]| [red, green, blue.max(204)]);
+    assert_eq!(shown(&mut state), lit);
+    assert!(compiled(&state) == before);
+
+    // One that does not compile is told on its line, and what is on screen stays.
+    let broken = over_all(make(), "fn shade(uv: vec2f) -> vec4f { return 1; }", &[]);
+    let problems = state.show_sequence(broken, false).0;
+    assert_eq!((problems.len(), problems[0].line), (1, 7));
+    assert_eq!(shown(&mut state), lit);
+    // Without one, everything is as it was.
+    assert_eq!(state.show_sequence(make(), false).0, []);
+    assert_eq!(shown(&mut state), plain);
+    std::fs::remove_file(video).ok();
+}
+
+/// A look over the whole sequence goes by the sequence's time, or that of the part that is
+/// kept, and what builds on its own output starts over with it.
+#[test]
+fn a_look_over_all_goes_by_the_sequence() {
+    let picture = root().join("tests/fixtures/picture.png");
+    let two = || {
+        plan(vec![
+            clip(&picture, 0.0, Some(1.0)),
+            clip(&picture, 0.0, Some(1.0)),
+        ])
+    };
+    let (mut state, _events) = headless();
+    let source = "// @param grows 0->1 0 1
+fn shade(uv: vec2f) -> vec4f {
+    return vec4f(u.position / u.length, params.grows, u.time / 2.0, 1.0);
+}";
+    let place = over_all(two(), source, &[]);
+    assert_eq!(state.show_sequence(place, true).0, []);
+    let at = |state: &mut State, time: f64| {
+        state.handle(Command::Seek(time));
+        state.seek();
+        asset_pixel(state).map(|channel| (f32::from(channel) / 25.5).round() as u32)
+    };
+    assert_eq!(at(&mut state, 0.4), [2, 2, 2]);
+    assert_eq!(at(&mut state, 1.6), [8, 8, 8]);
+    state.handle(Command::Trim(Trim::Set((Some(1.0), None))));
+    assert_eq!(at(&mut state, 1.6), [6, 6, 8]);
+    state.handle(Command::Trim(Trim::Set((None, None))));
+
+    let steps = "fn shade(uv: vec2f) -> vec4f {
+    return vec4f(prev(uv).rgb + 4.0 / 255.0, 1.0);
+}";
+    assert_eq!(state.show_sequence(over_all(two(), steps, &[]), true).0, []);
+    for _ in 0..2 {
+        for frame in 0..5 {
+            state.handle(Command::Seek(f64::from(frame) / 30.0));
+            state.seek();
+            assert_eq!(asset_pixel(&state)[0], 4 * (frame as u8 + 1));
+        }
+    }
+}
+
+/// A file holds what clips are set to and the look over all of them, as the preview does.
+#[test]
+fn an_exported_sequence_has_every_look() {
+    let picture = root().join("tests/fixtures/picture.png");
+    let (mut state, _events) = headless();
+    let clips = ["0.4", "0.8"].map(|tint| {
+        let mut clip = clip(&picture, 0.0, Some(0.2));
+        clip.passes = vec![PassSource {
+            source: "// @param tint 0 0 1\n\
+                     fn shade(uv: vec2f) -> vec4f { return vec4f(vec3f(params.tint), 1.0); }"
+                .to_string(),
+            values: vec![("tint".to_string(), tint.to_string())],
+            off: false,
+        }];
+        clip
+    });
+    let half = "// @param by 1 0 1\n\
+                fn shade(uv: vec2f) -> vec4f { return vec4f(src(uv).rgb * params.by, 1.0); }";
+    let sequence = over_all(plan(clips.to_vec()), half, &[("by", "0.5")]);
+    assert_eq!(state.show_sequence(sequence, true).0, []);
+    let file = scratch("sequence-looks.mp4");
+    std::fs::remove_file(&file).ok();
+    state.export_video(&file, 5.0, None).unwrap().unwrap();
+    let shown = grays(&file);
+    assert_eq!(shown.len(), 12);
+    for (frame, gray) in shown.into_iter().enumerate() {
+        let wanted = if frame < 6 { 51 } else { 102 };
+        assert!(gray.abs_diff(wanted) <= 3, "{gray} in frame {frame}");
+    }
+    std::fs::remove_file(&file).ok();
 }
 
 /// However many clips there are, only those on screen and the one that is next are held, and

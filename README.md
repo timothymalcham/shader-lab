@@ -109,6 +109,10 @@ agent, shows up in the app at once.
   the shader stay as they are everywhere else. A look of several shaders has a button for
   each, with a **•** on those the clip sets. **Reset** goes back to the look's own values,
   and **Take off** shows the clip as it is.
+- **A look over the whole sequence** goes on the bar under the strip: drop a look or a shader
+  there. It draws the finished frame, transitions included, so that grain or a grade is one
+  over all of it. Click the bar for its sliders, which are saved in the sequence like those of
+  a clip.
 - **Cut** makes two clips of the one in the preview, before the frame that is on screen: press
   **C** or the button. Both have the look, which starts over with the second.
 - **A video's sound plays with it** in the preview, and stays in step through pausing,

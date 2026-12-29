@@ -1,6 +1,7 @@
 //! A sequence being played. Each clip is a [`State`] of its own on the preview's GPU, so that
 //! its look draws just what it draws over the clip alone, and so is each transition, with the
-//! clip before it as its asset and the clip after it as its second picture.
+//! clip before it as its asset and the clip after it as its second picture. A look over all of
+//! it is one more, with the finished frame as its asset.
 //!
 //! Everything goes by whole frames of the sequence, counted from zero, so that the preview
 //! and an export show the same clips at the same places. Only the clips on screen, and the
@@ -36,6 +37,8 @@ pub(super) struct Reel {
     parts: Vec<Part>,
     /// Where the two clips of a transition are drawn for it to read. All of them take turns.
     sides: Option<[wgpu::Texture; 2]>,
+    /// What the finished frame is drawn through. Its asset is where the clips are drawn then.
+    whole: Option<State>,
     /// What is known of the files, so that an edit does not have them all opened again.
     known: HashMap<(PathBuf, Option<SystemTime>), Facts>,
     /// The frame that is read next.
@@ -83,17 +86,20 @@ fn is_same(one: &ClipPlan, other: &ClipPlan) -> bool {
 
 /// Whether two clips differ at most in what the shaders of their looks are set to.
 fn is_set_apart(one: &ClipPlan, other: &ClipPlan) -> bool {
-    let shaders = |clip: &ClipPlan| {
-        let passes = clip.passes.iter();
-        passes
-            .map(|pass| {
-                // Another second picture has to be read, which can fail.
-                let texture = shader::chosen_texture(&pass.source, &pass.values);
-                (pass.source.clone(), texture, pass.off)
-            })
-            .collect::<Vec<_>>()
-    };
-    (&one.path, one.modified) == (&other.path, other.modified) && shaders(one) == shaders(other)
+    (&one.path, one.modified) == (&other.path, other.modified)
+        && shaders(&one.passes) == shaders(&other.passes)
+}
+
+/// What of a look has to be compiled or read again when it changes. Another second picture has
+/// to be, and that can fail.
+fn shaders(passes: &[PassSource]) -> Vec<(&str, Option<String>, bool)> {
+    passes
+        .iter()
+        .map(|pass| {
+            let texture = shader::chosen_texture(&pass.source, &pass.values);
+            (pass.source.as_str(), texture, pass.off)
+        })
+        .collect()
 }
 
 /// A state for the new reel: one to go on using from the old, or a new one.
@@ -272,6 +278,28 @@ impl Reel {
                 );
             }
         }
+        let whole = plan.look.as_ref().filter(|_| !plan.passes.is_empty());
+        let whole = whole.map(|look| {
+            let kept = old.as_ref().is_some_and(|old| {
+                old.whole.is_some()
+                    && old.size == size
+                    && shaders(&old.plan.passes) == shaders(&plan.passes)
+            });
+            // The one there is stays as it is until nothing can go wrong any more.
+            (!kept).then(|| {
+                let mut state = host.sibling();
+                state.set_texture_size(size.0, size.1, host.config.format);
+                for result in state.set_chain(plan.passes.clone(), true) {
+                    if let Err(error) = result {
+                        tell(
+                            look.line,
+                            format!("the look has an error: {}", first(&error)),
+                        );
+                    }
+                }
+                state
+            })
+        });
         let mut layout = Layout {
             rate,
             places: Vec::new(),
@@ -303,6 +331,14 @@ impl Reel {
         }
 
         // From here on nothing can go wrong, and the old one is taken apart.
+        let mut old = old;
+        let whole = whole.and_then(|new| {
+            new.or_else(|| {
+                let mut state = old.as_mut()?.whole.take()?;
+                state.set_chain(plan.passes.clone(), false);
+                Some(state)
+            })
+        });
         let (mut kept, mut kept_changes) = (Vec::new(), Vec::new());
         for mut part in old
             .map(|old| std::mem::take(&mut old.parts))
@@ -359,6 +395,7 @@ impl Reel {
             frames,
             parts,
             sides,
+            whole,
             known,
             next: 0,
             range: (None, None),
@@ -427,6 +464,9 @@ impl Reel {
         for part in &mut self.parts {
             part.state.targets = None;
         }
+        if let Some(whole) = &mut self.whole {
+            whole.targets = None;
+        }
     }
 
     /// Draws a frame of the sequence into `output`, which is as large as its frame. A clip
@@ -455,6 +495,9 @@ impl Reel {
         }
 
         let rate = f64::from(self.rate);
+        let finished = output;
+        let output = self.whole.as_ref().map_or(output, |whole| &whole.texture);
+        let output = &output.clone();
         let index = self
             .parts
             .iter()
@@ -483,14 +526,36 @@ impl Reel {
             }
             _ => after.draw(frame, rate, output, self.size),
         }
+        let duration = self.duration();
+        if let Some(whole) = &mut self.whole {
+            // Like a chain over a video, it goes by the part of it that is kept.
+            let start = self.range.0.unwrap_or(0.0);
+            whole.part = Some((start, self.range.1.unwrap_or(duration) - start));
+            whole.texture_mipped.set(false);
+            if frame == first && whole.feeds_back() {
+                whole.targets = None;
+            }
+            draw(
+                whole,
+                frame,
+                rate,
+                0.0,
+                finished,
+                self.size,
+                shader::Fit::Stretch,
+            );
+        }
         result
     }
 
-    /// The compiled shader each clip is drawn through first.
+    /// The compiled shader each clip is drawn through first, and then the whole sequence.
     #[cfg(test)]
     pub(super) fn pipelines(&self) -> Vec<Option<wgpu::RenderPipeline>> {
-        let first = |part: &Part| part.state.passes[0].pipeline.clone();
-        self.parts.iter().map(first).collect()
+        let states = self.parts.iter().map(|part| &part.state);
+        states
+            .chain(&self.whole)
+            .map(|state| state.passes[0].pipeline.clone())
+            .collect()
     }
 
     /// How many clips hold a picture.
