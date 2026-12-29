@@ -71,7 +71,8 @@ agent, shows up in the app at once.
   take a step for each frame of the video, or 30 times a second over an image, as an export
   does. Export PNG saves the picture they have built; Export MP4 builds it afresh.
 - **A second picture** can be read by a shader that names one in `assets/` on a
-  `// @texture` line: a lookup table (`lut`), noise (`grain`), or another asset (`blend`).
+  `// @texture` line: a lookup table (`lut`), noise (`grain`), or another asset (`blend`,
+  `transition`, `displace`, `mask`).
   It can be a video, which plays in step with the asset's own through pausing, stepping,
   scrubbing, trims and exports.
 - **A video's sound plays with it** in the preview, and stays in step through pausing,

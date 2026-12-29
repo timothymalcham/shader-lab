@@ -1,0 +1,6 @@
+[transition]
+hold = 0.6
+seconds = 1
+angle = 20
+softness = 0.15
+dissolve = off

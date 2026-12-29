@@ -1,0 +1,4 @@
+[displace]
+strength = 0.25
+detail = 0.03
+split = 0.15

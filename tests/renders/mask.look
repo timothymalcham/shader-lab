@@ -1,0 +1,5 @@
+[mask]
+threshold = 0.5
+softness = 0.1
+background = #0b0b0f
+invert = off

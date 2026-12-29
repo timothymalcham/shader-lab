@@ -157,7 +157,9 @@ fn shade(uv: vec2f) -> vec4f {
 - `assets/textures/` holds pictures made for this: `noise.png`, 256 pixels square with
   different noise in each channel, and `teal-orange.png`, a color lookup table (see `lut`
   for how a table is read and how to make another).
-- Any image or video in `assets/` can be named, and changing the name swaps it (see `blend`).
+- Any image or video in `assets/` can be named, and changing the name swaps it. `blend`
+  lays it over the asset, `transition` goes from one to the other, `displace` bends the
+  asset by it, and `mask` shows the asset where it is bright.
 - A video plays in step with the asset. Three seconds into the asset's video it is three
   seconds into the second one, however the preview got there and whatever part is kept or
   exported. A second video that is shorter starts over at its end, and both start over
