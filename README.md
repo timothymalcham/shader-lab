@@ -73,7 +73,7 @@ agent, shows up in the app at once.
 - **A second picture** can be read by a shader that names one in `assets/` on a
   `// @texture` line: a lookup table (`lut`), noise (`grain`), or another asset (`blend`,
   `transition`, `displace`, `mask`).
-  It can be a video, which plays in step with the asset's own through pausing, stepping,
+  A menu above the shader's sliders picks which. It can be a video, which plays in step with the asset's own through pausing, stepping,
   scrubbing, trims and exports.
 - **A video's sound plays with it** in the preview, and stays in step through pausing,
   going to another frame, loops and trims. It is silent while the video is paused or

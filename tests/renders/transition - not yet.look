@@ -1,0 +1,7 @@
+[transition]
+@texture = test-pattern.png
+moment = 1
+seconds = 1
+angle = 0
+softness = 0.15
+dissolve = off

@@ -1,8 +1,8 @@
-// Goes from the asset to a second picture and back, over and over: a wipe across the frame,
-// or a dissolve in patches. Any picture or video in assets/ can be the second: change the name
-// on the texture line.
+// Goes from the asset to a second picture once: a wipe across the frame, or a dissolve in
+// patches. `moment` is when, from the start of the video at 0 to its end at 1, and it moves
+// with a trim. Any picture or video in assets/ can be the second.
 // @texture test-pattern.png
-// @param hold 1.5 0 10
+// @param moment 0.5 0 1
 // @param seconds 1 0.1 5
 // @param angle 0 0 360
 // @param softness 0.15 0 1
@@ -38,19 +38,15 @@ fn order(uv: vec2f) -> f32 {
 }
 
 fn shade(uv: vec2f) -> vec4f {
-    // Hold the asset, change, hold the second, change back.
-    let leg = params.hold + params.seconds;
-    let t = u.time % (2.0 * leg);
-    let progress = saturate((t % leg - params.hold) / params.seconds);
+    // At 0 the change starts with the video, and at 1 it is over when the video is.
+    let start = params.moment * max(u.length - params.seconds, 0.0);
+    let progress = saturate((u.position - start) / params.seconds);
 
     // The edge starts and ends wholly outside the picture, however soft it is.
     let soft = max(params.softness, 0.002);
-    var second = saturate((progress * (1.0 + soft) - order(uv)) / soft);
-    if t >= leg {
-        second = 1.0 - second;
-    }
-    let from_asset = src(uv);
-    let to = tex(uv);
-    let mixed = mix(to_linear(from_asset.rgb), to_linear(to.rgb), second * to.a);
-    return vec4f(to_srgb(mixed), from_asset.a);
+    let second = saturate((progress * (1.0 + soft) - order(uv)) / soft);
+    let before = src(uv);
+    let after = tex(uv);
+    let mixed = mix(to_linear(before.rgb), to_linear(after.rgb), second * after.a);
+    return vec4f(to_srgb(mixed), before.a);
 }

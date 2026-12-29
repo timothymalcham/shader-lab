@@ -1,6 +1,7 @@
 [transition]
-hold = 0.6
-seconds = 1
+@texture = test-pattern.png
+moment = 0
+seconds = 2
 angle = 20
 softness = 0.15
 dissolve = off

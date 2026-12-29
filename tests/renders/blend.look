@@ -1,4 +1,5 @@
 [blend]
+@texture = test-pattern.png
 amount = 0.5
 multiply = off
 screen = off

@@ -60,6 +60,8 @@ pub enum Command {
     },
     /// `None` shows the built-in test card.
     Asset(Option<PathBuf>),
+    /// How many seconds long the video is that an export makes of a picture.
+    StillSeconds(u32),
     Paused(bool),
     /// Where the pointer is in the preview, in physical pixels from its top left corner, and
     /// whether the mouse button is held down.
@@ -339,6 +341,8 @@ struct Uniforms {
     mouse: [f32; 2],
     texture_size: [f32; 2],
     level: f32,
+    position: f32,
+    length: f32,
     /// The struct is as long in a shader as a whole number of its widest members.
     _padding: f32,
 }
@@ -424,6 +428,10 @@ struct Pass {
     pointed: bool,
     /// Whether the shader reads how loud the asset's sound is.
     listens: bool,
+    /// Whether the shader reads where in the video it is.
+    positioned: bool,
+    /// The second picture to read, which may be another than the source names.
+    texture: Option<String>,
     /// The picture the shader reads beside what it is drawn over.
     second: Option<Second>,
     params: Vec<Param>,
@@ -532,6 +540,11 @@ struct State {
     cued: Option<(f64, Instant)>,
     /// What shaders are told of how loud the sound is at the frame being drawn.
     level: f32,
+    /// What they are told of where the frame is: its position in the part of the video that
+    /// is kept, and the length of that part.
+    place: [f32; 2],
+    /// How many seconds long the video is that an export makes of a picture.
+    still_seconds: f32,
 
     /// Where the pictures are that shaders name with `// @texture`.
     assets_dir: PathBuf,
@@ -828,6 +841,8 @@ impl State {
             sounds: false,
             cued: None,
             level: 0.0,
+            place: [0.0; 2],
+            still_seconds: 5.0,
             assets_dir,
             zoom: None,
             center: [0.5; 2],
@@ -989,7 +1004,11 @@ impl State {
             && self
                 .passes
                 .iter()
-                .any(|pass| pass.animated && pass.pipeline.is_some())
+                .any(|pass| {
+                    // Over a video, the place in it changes only when the frame does.
+                    let moves = pass.animated || pass.positioned && self.playback.is_none();
+                    moves && pass.pipeline.is_some()
+                })
     }
 
     /// How far apart the steps of a chain with feedback are over an asset that is not a
@@ -1058,9 +1077,35 @@ impl State {
         }
     }
 
-    /// Brings the second pictures that are videos to a time.
+    /// Where a time is in the part of the video that is kept, and how long that part is.
+    /// Over a picture, that is the video an export would make of it, over and over.
+    fn place_in_part(&self, time: f64) -> [f32; 2] {
+        match &self.playback {
+            Some(playback) => {
+                let start = self.trim.0.unwrap_or(0.0);
+                let length = self.trim.1.unwrap_or(playback.video.duration) - start;
+                [
+                    (time - start).clamp(0.0, length.max(0.0)) as f32,
+                    length as f32,
+                ]
+            }
+            None => [
+                (time % f64::from(self.still_seconds)) as f32,
+                self.still_seconds,
+            ],
+        }
+    }
+
+    /// Brings everything that goes by the asset's place in time to a time: what shaders are
+    /// told of it, and the second pictures that are videos.
     fn follow(&mut self, time: f64) {
-        let mut changed = false;
+        let place = self.place_in_part(time);
+        let mut changed = place != self.place
+            && self
+                .passes
+                .iter()
+                .any(|pass| pass.positioned && pass.pipeline.is_some());
+        self.place = place;
         for (texture, moving) in self.moving() {
             let mut moving = moving.borrow_mut();
             if let Some(frame) = moving.clip.go_to(time)
@@ -1528,8 +1573,9 @@ impl State {
                         .flatten()
                         .unwrap_or_else(|| create_pass(&self.device));
                     let compiled = pass.pipeline.is_some() || pass.error.is_some();
-                    if !compiled || pass.source != source {
-                        self.compile(&mut pass, source);
+                    let texture = shader::chosen_texture(&source, &values);
+                    if !compiled || pass.source != source || pass.texture != texture {
+                        self.compile(&mut pass, source, texture);
                     }
                     results.push(match &pass.error {
                         Some(error) => Err(error.clone()),
@@ -1586,6 +1632,7 @@ impl State {
                     self.queue.write_buffer(&pass.params_buffer, 0, &bytes);
                 }
             }
+            Command::StillSeconds(seconds) => self.still_seconds = seconds.max(1) as f32,
             Command::Paused(paused) => self.paused = paused,
             Command::Mouse { .. }
             | Command::Zoom { .. }
@@ -1629,11 +1676,15 @@ impl State {
         }
     }
 
-    fn compile(&self, pass: &mut Pass, source: String) {
-        let result = shader::compile(&source).and_then(|compiled| {
-            let second = match &compiled.texture {
-                Some(name) => Some(self.load_second(pass.second.as_ref(), name)?),
-                None => None,
+    /// Compiles a pass's source, for it to read the second picture named by `texture`.
+    fn compile(&self, pass: &mut Pass, source: String, texture: Option<String>) {
+        let result = shader::compile(&source).and_then(|mut compiled| {
+            let second = match (&mut compiled.texture, &texture) {
+                (Some(declared), Some(name)) => {
+                    declared.name.clone_from(name);
+                    Some(self.load_second(pass.second.as_ref(), declared)?)
+                }
+                _ => None,
             };
             // A shader that reads its last frame back draws into its history.
             let format = match compiled.feedback {
@@ -1654,14 +1705,27 @@ impl State {
                 compiled.blurs,
                 compiled.pointed,
                 compiled.listens,
+                compiled.positioned,
                 second,
                 compiled.params,
             ))
         });
         pass.source = source;
+        pass.texture = texture;
         match result {
-            Ok((pipeline, animated, feedback, blurs, pointed, listens, second, params)) => {
+            Ok((
+                pipeline,
+                animated,
+                feedback,
+                blurs,
+                pointed,
+                listens,
+                positioned,
+                second,
+                params,
+            )) => {
                 pass.listens = listens;
+                pass.positioned = positioned;
                 pass.pipeline = Some(pipeline);
                 pass.animated = animated;
                 pass.feedback = feedback;
@@ -2003,6 +2067,8 @@ impl State {
                     frame,
                     mouse_down: f32::from(self.mouse_down),
                     level: self.level,
+                    position: self.place[0],
+                    length: self.place[1],
                     _padding: 0.0,
                     mouse: self.mouse,
                     texture_size: pass.second.as_ref().map_or([1.0; 2], |second| {
@@ -2100,6 +2166,7 @@ impl State {
         size: Option<u32>,
     ) -> Result<Option<Exported>> {
         self.cancel_export.store(false, Ordering::Relaxed);
+        self.still_seconds = seconds;
         let gif = path
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"));
@@ -2672,6 +2739,8 @@ impl State {
                 frame: 0,
                 mouse_down: 0.0,
                 level: 0.0,
+                position: 0.0,
+                length: 0.0,
                 _padding: 0.0,
                 mouse: [0.5; 2],
                 texture_size: [1.0; 2],
@@ -2763,6 +2832,8 @@ impl State {
                 frame: 0,
                 mouse_down: 0.0,
                 level: 0.0,
+                position: 0.0,
+                length: 0.0,
                 _padding: 0.0,
                 mouse: [(left - x) / width, (top - y) / height],
                 texture_size: [(right - left) / width, (bottom - top) / height],
@@ -2879,6 +2950,8 @@ fn create_pass(device: &wgpu::Device) -> Pass {
         animated: false,
         pointed: false,
         listens: false,
+        positioned: false,
+        texture: None,
         second: None,
         feedback: false,
         blurs: false,

@@ -13,7 +13,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use gpui::{
-    App, Context, DispatchPhase, Entity, ExternalPaths, FocusHandle, HoverListenerMode,
+    Anchor, App, Context, DispatchPhase, Entity, ExternalPaths, FocusHandle, HoverListenerMode,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NativeView, PathPromptOptions,
     PinchEvent, Pixels, Point, Rgba, ScrollEvent, SharedString, Stateful, Subscription, Task,
     Window, actions, canvas, div, prelude::*, px,
@@ -23,6 +23,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
     input::{Editor, EditorState, Input, InputEvent, InputState, Position, TabSize},
+    menu::{DropdownMenu as _, PopupMenuItem},
     resizable::{h_resizable, resizable_panel},
     slider::{Slider, SliderEvent, SliderState},
     switch::Switch,
@@ -100,6 +101,11 @@ impl ChainPass {
             shader::set_values(&mut params, values);
         }
         params
+    }
+
+    /// The path in `assets/` of the second picture this pass reads, if its shader reads one.
+    fn texture(&self) -> Option<String> {
+        shader::chosen_texture(&self.source, self.values.as_deref().unwrap_or_default())
     }
 }
 
@@ -848,12 +854,7 @@ impl Lab {
         match self.chain.get_mut(self.pass) {
             // A pass of a look keeps the value to itself.
             Some(pass) if pass.values.is_some() => {
-                pass.values = Some(
-                    params
-                        .iter()
-                        .map(|param| (param.name.clone(), param.kind.text()))
-                        .collect(),
-                );
+                pass.values = Some(shader::values_of(&params, pass.texture()));
                 self.renderer.send(Command::Params {
                     pass: self.pass,
                     bytes,
@@ -895,7 +896,37 @@ impl Lab {
             return;
         }
 
-        let range = declared.value_range;
+        self.replace_in_source(declared.value_range, text, window, cx);
+    }
+
+    /// Has the selected pass read another second picture: a path in `assets/`. Like the value
+    /// of a parameter, it goes into the look when the pass is of one, and otherwise into the
+    /// shader's file.
+    fn set_texture(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.editor.read(cx).value().to_string();
+        let Some(pass) = self.chain.get_mut(self.pass) else {
+            return;
+        };
+        if pass.texture().as_ref() == Some(&name) {
+            return;
+        }
+        if pass.values.is_some() {
+            pass.values = Some(shader::values_of(&pass.params(), Some(name)));
+            self.compile(source, false);
+            cx.notify();
+        } else if let Ok(Some(declared)) = shader::parse_texture(&source) {
+            self.replace_in_source(declared.name_range, name, window, cx);
+        }
+    }
+
+    /// Replaces a part of the shader's text, which shows and saves it.
+    fn replace_in_source(
+        &mut self,
+        range: std::ops::Range<usize>,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.editor.update(cx, |editor, cx| {
             // The edit goes through the selection, which is then put back where it was.
             let selection = editor.selected_range();
@@ -928,12 +959,7 @@ impl Lab {
             .map(|pass| looks::Pass {
                 shader: self.library.shader_name(&pass.path),
                 off: pass.off,
-                values: Some(
-                    pass.params()
-                        .into_iter()
-                        .map(|param| (param.name, param.kind.text()))
-                        .collect(),
-                ),
+                values: Some(shader::values_of(&pass.params(), pass.texture())),
             })
             .collect()
     }
@@ -1006,6 +1032,7 @@ impl Lab {
         self.select_asset(asset, cx);
         if let Some(seconds) = session.still_seconds.filter(|seconds| *seconds > 0) {
             self.still_seconds = seconds;
+            self.renderer.send(Command::StillSeconds(seconds));
         }
         self.export_size = session.export_size.filter(|size| *size > 0);
         self.muted = session.muted;
@@ -1050,14 +1077,14 @@ impl Lab {
         look.passes.len() == self.chain.len()
             && look.passes.iter().zip(&self.chain).all(|(saved, pass)| {
                 saved.shader == self.library.shader_name(&pass.path) && saved.off == pass.off && {
+                    let values = saved.values.as_deref().unwrap_or_default();
                     let mut defaults = shader::parse_params(&pass.source).unwrap_or_default();
-                    if let Some(values) = &saved.values {
-                        shader::set_values(&mut defaults, values);
-                    }
+                    shader::set_values(&mut defaults, values);
                     defaults
                         .iter()
                         .map(|param| param.kind)
                         .eq(pass.params().iter().map(|param| param.kind))
+                        && shader::chosen_texture(&pass.source, values) == pass.texture()
                 }
             })
     }
@@ -1282,6 +1309,66 @@ impl Lab {
                     .xsmall()
                     .on_click(cx.listener(|this, _, window, cx| this.save_preset(window, cx))),
             )
+    }
+
+    /// The menu that picks the second picture of the shader on screen, if it reads one.
+    fn render_texture(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let current = self.chain.get(self.pass)?.texture()?;
+        let theme = cx.theme();
+        // An asset from outside the folder goes by its whole path.
+        let names = self
+            .assets()
+            .map(|path| {
+                path.strip_prefix(&self.library.assets_dir)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        let lab = cx.entity();
+        let picked = current.clone();
+        Some(
+            div()
+                .h(px(22.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(120.))
+                        .flex_none()
+                        .text_color(theme.muted_foreground)
+                        .child("second picture"),
+                )
+                .child(
+                    Button::new("texture")
+                        .label(format!("{current} ▾"))
+                        .outline()
+                        .xsmall()
+                        .tooltip("The picture or video this shader reads beside the asset")
+                        // The sliders are at the bottom of the window.
+                        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                            names.iter().fold(
+                                menu.max_h(px(320.)).scrollable(true),
+                                |menu, name| {
+                                    let (lab, name) = (lab.clone(), name.clone());
+                                    // An em space is about as wide as the mark.
+                                    let mark = if name == picked { "✓" } else { "\u{2003}" };
+                                    menu.item(
+                                        PopupMenuItem::new(format!("{mark} {name}")).on_click(
+                                            move |_, window, cx| {
+                                                lab.update(cx, |this, cx| {
+                                                    this.set_texture(name.clone(), window, cx);
+                                                });
+                                            },
+                                        ),
+                                    )
+                                },
+                            )
+                        }),
+                ),
+        )
     }
 
     /// Picks up what changed in `shaders/` and `assets/`, such as a shader an agent rewrote.
@@ -1682,6 +1769,8 @@ impl Lab {
             .position(|seconds| *seconds == self.still_seconds)
             .map_or(0, |index| (index + 1) % CHOICES.len());
         self.still_seconds = CHOICES[next];
+        self.renderer
+            .send(Command::StillSeconds(self.still_seconds));
         cx.notify();
     }
 
@@ -2184,6 +2273,7 @@ impl Lab {
 
     fn render_shader_side(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let texture = self.render_texture(cx);
         let rows = self
             .library
             .shaders
@@ -2349,7 +2439,7 @@ impl Lab {
                                 ),
                         )
                     })
-                    .when(!self.params.is_empty(), |this| {
+                    .when(!self.params.is_empty() || texture.is_some(), |this| {
                         this.child(
                             div()
                                 .id("params")
@@ -2364,7 +2454,9 @@ impl Lab {
                                 .border_t_1()
                                 .border_color(theme.border)
                                 .text_xs()
-                                .child(self.render_presets(cx))
+                                .when(!self.params.is_empty(), |this| {
+                                    this.child(self.render_presets(cx))
+                                })
                                 .when(self.pass_has_own_values(), |this| {
                                     this.child(
                                         div()
@@ -2374,6 +2466,7 @@ impl Lab {
                                             .child("These values are the look's. The shader's file keeps its own."),
                                     )
                                 })
+                                .children(texture)
                                 .children(self.params.iter().enumerate().map(
                                     |(index, (param, control))| {
                                         div()

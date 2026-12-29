@@ -21,6 +21,11 @@ struct Uniforms {
     // How loud the video's sound is at the frame being drawn: 0 for silence, 1 for the
     // loudest the video gets. 0 for an asset without sound.
     level: f32,
+    // Seconds from the start of the part of the video that is kept to the frame being drawn.
+    // Over a picture, the same in the video that an export makes of it.
+    position: f32,
+    // How many seconds that part is long.
+    length: f32,
 }
 
 // Binding 3 is `params`, generated from the shader's `// @param`, `// @color` and `// @toggle` lines.

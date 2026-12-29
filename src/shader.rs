@@ -219,6 +219,30 @@ pub fn set_values(params: &mut [Param], values: &[(String, String)]) {
     }
 }
 
+/// What the second picture goes by among a pass's own values. No parameter can have the name.
+const TEXTURE: &str = "@texture";
+
+/// The second picture of a pass with values of its own: the one they name, or else the
+/// shader's. `None` for a shader that reads no second picture.
+pub fn chosen_texture(source: &str, values: &[(String, String)]) -> Option<String> {
+    let declared = parse_texture(source).ok()??;
+    let own = values.iter().find(|(name, _)| name == TEXTURE);
+    Some(own.map_or(declared.name, |(_, name)| name.clone()))
+}
+
+/// Everything there is to set about a pass, as a look holds it.
+pub fn values_of(params: &[Param], texture: Option<String>) -> Vec<(String, String)> {
+    texture
+        .map(|name| (TEXTURE.to_string(), name))
+        .into_iter()
+        .chain(
+            params
+                .iter()
+                .map(|param| (param.name.clone(), param.kind.text())),
+        )
+        .collect()
+}
+
 pub struct Compiled {
     pub module: naga::Module,
     pub params: Vec<Param>,
@@ -232,6 +256,8 @@ pub struct Compiled {
     pub pointed: bool,
     /// Whether the shader reads how loud the asset's sound is.
     pub listens: bool,
+    /// Whether the shader reads where in the video the frame it draws is.
+    pub positioned: bool,
     /// The second picture the shader reads, with `tex`.
     pub texture: Option<TextureName>,
 }
@@ -242,6 +268,8 @@ pub struct Compiled {
 pub struct TextureName {
     /// The picture's path in `assets/`.
     pub name: String,
+    /// Byte range of that path in the shader file, which is where another is written.
+    pub name_range: std::ops::Range<usize>,
     /// 1-based line of the declaration in the shader file.
     pub line: u32,
     /// Byte range of the declaration in the shader file.
@@ -301,6 +329,8 @@ pub fn compile(source: &str) -> Result<Compiled, CompileError> {
         blurs: calls(source, "src_blur"),
         pointed: code_lines(source).any(|line| line.contains("u.mouse")),
         listens: code_lines(source).any(|line| line.contains("u.level")),
+        positioned: code_lines(source)
+            .any(|line| line.contains("u.position") || line.contains("u.length")),
         texture,
     })
 }
@@ -338,8 +368,11 @@ pub fn parse_texture(source: &str) -> Result<Option<TextureName>, CompileError> 
         if texture.is_some() {
             return Err(error("a shader reads one texture, and this is a second"));
         }
+        // `name` is a slice of `source`, so its address gives its position.
+        let name_start = name.as_ptr() as usize - source.as_ptr() as usize;
         texture = Some(TextureName {
             name: name.to_string(),
+            name_range: name_start..name_start + name.len(),
             line,
             range: range.clone(),
         });

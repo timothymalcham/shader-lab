@@ -23,6 +23,8 @@ use crate::looks;
 const FRAMES: u32 = 6;
 /// The time on the shaders' clock at the first frame, away from zero where much is still.
 const START: f32 = 1.0;
+/// How many seconds shaders are told that the asset is long.
+const LENGTH: f32 = 5.0;
 /// How far a channel may be off before a pixel counts as different. GPUs round differently.
 const CHANNEL_TOLERANCE: u8 = 8;
 /// The share of a picture's pixels that may be different.
@@ -94,6 +96,7 @@ fn render(
     let mut pixels = Vec::new();
     for frame in 0..FRAMES {
         let time = START + frame as f32 / STILL_FRAME_RATE;
+        state.place = [time, LENGTH];
         pixels = state
             .render_to(&target, &mut targets, time, 1.0 / STILL_FRAME_RATE, frame)
             .map_err(|error| format!("{error:#}"))?;
@@ -175,13 +178,10 @@ fn renders_match_the_saved_pictures() {
                     continue;
                 };
                 let mut params = shader::parse_params(&source).unwrap_or_default();
-                shader::set_values(&mut params, pass.values.as_deref().unwrap_or_default());
-                pass.values = Some(
-                    params
-                        .into_iter()
-                        .map(|param| (param.name, param.kind.text()))
-                        .collect(),
-                );
+                let values = pass.values.take().unwrap_or_default();
+                shader::set_values(&mut params, &values);
+                let texture = shader::chosen_texture(&source, &values);
+                pass.values = Some(shader::values_of(&params, texture));
             }
             looks::save(&dir, &case).unwrap();
         }
@@ -1341,4 +1341,140 @@ fn a_video_of_few_frames_plays_at_its_own_speed() {
         assert!(state.time - before < 0.11, "a stall is not made up for");
         std::fs::remove_file(&path).ok();
     }
+}
+
+/// Shows the position in the asset in red and its length in green, a hundredth of a second
+/// or a tenth to each step.
+const PLACE: &str = "fn shade(uv: vec2f) -> vec4f {
+    return vec4f(u.position * 100.0 / 255.0, u.length * 10.0 / 255.0, 0.0, 1.0);
+}";
+
+fn show_place(state: &mut State) {
+    state.handle(Command::Chain {
+        passes: vec![PassSource {
+            source: PLACE.to_string(),
+            values: Vec::new(),
+            off: false,
+        }],
+        id: 0,
+        restart: true,
+    });
+}
+
+/// The position and the length that [`PLACE`] shows in the preview, in seconds.
+fn place_shown(state: &mut State) -> (f32, f32) {
+    state.follow(state.place_in_time());
+    let target = state.create_export_target(64, 48);
+    let mut targets = state.create_targets(64, 48);
+    let pixels = state.render_to(&target, &mut targets, 0.0, 0.0, 0).unwrap();
+    let pixel = &pixels[(24 * 64 + 32) * 4..][..4];
+    let red = match state.config.format {
+        wgpu::TextureFormat::Bgra8Unorm => pixel[2],
+        _ => pixel[0],
+    };
+    (f32::from(red) / 100.0, f32::from(pixel[1]) / 10.0)
+}
+
+/// Shaders are told where in the part of the video that is kept a frame is, the same in the
+/// preview as in the file, and are drawn no more often for it.
+#[test]
+fn shaders_are_told_the_place_in_the_video() {
+    let near = |shown: (f32, f32), wanted: (f32, f32)| {
+        let off = (shown.0 - wanted.0).abs().max((shown.1 - wanted.1).abs());
+        assert!(off < 0.051, "{shown:?}, not {wanted:?}");
+    };
+    let (mut state, _events) = headless();
+    // Four seconds, at 30 frames a second.
+    state.handle(Command::Asset(Some(root().join("tests/fixtures/tone.mp4"))));
+    show_place(&mut state);
+    for time in [0.0, 2.0, 0.5] {
+        state.handle(Command::Seek(time));
+        state.seek();
+        near(place_shown(&mut state), (time as f32, 4.0));
+    }
+    assert!(!state.animates(), "the place changes only with the frame");
+
+    // Of a part, it is the place in the part. The picture changes with it, though the frame
+    // is the same.
+    state.dirty = false;
+    state.handle(Command::Trim(Trim::Set((Some(0.4), Some(2.4)))));
+    state.follow(state.place_in_time());
+    assert!(state.dirty);
+    near(place_shown(&mut state), (0.1, 2.0));
+    // Outside it, it is the nearer end.
+    state.handle(Command::Seek(0.0));
+    state.seek();
+    near(place_shown(&mut state), (0.0, 2.0));
+
+    let file = scratch("place.mp4");
+    std::fs::remove_file(&file).ok();
+    state.export_video(&file, 5.0, None).unwrap().unwrap();
+    let mut video = Video::open(&file).unwrap();
+    let red = |frame: Frame| {
+        frame
+            .with_bytes(|bytes, stride| bytes[(24 * stride + 32 * 4 + 2) as usize])
+            .unwrap()
+    };
+    // The red of the file's frames grows from nothing by the time that passes.
+    let reds = std::iter::from_fn(|| video.next_frame())
+        .map(red)
+        .collect::<Vec<_>>();
+    assert_eq!(reds.len(), 61);
+    for (index, red) in reds.iter().enumerate() {
+        let wanted = index as f32 / 30.0 * 100.0;
+        assert!((f32::from(*red) - wanted).abs() < 8.0, "{index}: {red}");
+    }
+    std::fs::remove_file(&file).ok();
+}
+
+/// Over a picture, the place is that in the video an export would make of it.
+#[test]
+fn shaders_are_told_the_place_over_a_picture() {
+    let (mut state, _events) = headless();
+    state.handle(Command::Asset(None));
+    show_place(&mut state);
+    state.handle(Command::StillSeconds(2));
+    assert!(state.animates());
+    for (time, position) in [(0.0, 0.0), (1.5, 1.5), (2.5, 0.5)] {
+        state.time = time;
+        let shown = place_shown(&mut state);
+        assert!(
+            (shown.0 - position).abs() < 0.02 && shown.1 == 2.0,
+            "{shown:?}"
+        );
+    }
+    state.paused = true;
+    assert!(!state.animates());
+}
+
+/// A pass can read another second picture than its shader names, each its own.
+#[test]
+fn a_pass_has_its_own_second_picture() {
+    let (mut state, events) = headless();
+    let mut size_read = |texture: Option<&str>| {
+        state.handle(Command::Chain {
+            passes: vec![PassSource {
+                source: "// @texture textures/noise.png\nfn shade(uv: vec2f) -> vec4f { return tex(uv); }"
+                    .to_string(),
+                values: shader::values_of(&[], texture.map(str::to_string)),
+                off: false,
+            }],
+            id: 0,
+            restart: false,
+        });
+        let error = events.try_iter().find_map(|event| match event {
+            Event::Chain { results, .. } => results.into_iter().next()?.err(),
+            _ => None,
+        });
+        let second = state.passes[0].second.as_ref().unwrap();
+        (second.texture.width(), error.map(|error| error.message))
+    };
+    assert_eq!(size_read(None), (256, None));
+    let (width, error) = size_read(Some("test-pattern.png"));
+    assert!(width != 256 && error.is_none());
+    // One that is not there is an error, and the last one stays.
+    let (kept, error) = size_read(Some("nothing.png"));
+    assert_eq!(kept, width);
+    assert!(error.unwrap().contains("assets/nothing.png"));
+    assert_eq!(size_read(None), (256, None));
 }

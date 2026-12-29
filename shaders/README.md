@@ -116,6 +116,10 @@ that says `off` keeps the pass in the chain without drawing it, and one that say
 makes the pass follow the shader's own values instead of holding its own. The app lists a
 look as soon as its file is written.
 
+The second picture a pass reads (see below) is in a look too, as
+`@texture = textures/noise.png`, so the same shader can read another in each look, and in each
+pass.
+
 ## Feedback
 
 `prev(uv)` returns what this shader itself drew at `uv` in the frame before, so an effect can
@@ -157,7 +161,9 @@ fn shade(uv: vec2f) -> vec4f {
 - `assets/textures/` holds pictures made for this: `noise.png`, 256 pixels square with
   different noise in each channel, and `teal-orange.png`, a color lookup table (see `lut`
   for how a table is read and how to make another).
-- Any image or video in `assets/` can be named, and changing the name swaps it. `blend`
+- Any image or video in `assets/` can be named. The app shows a menu of them above the
+  sliders, and picking one writes its name into the line, or into the look when the pass is
+  of one. `blend`
   lays it over the asset, `transition` goes from one to the other, `displace` bends the
   asset by it, and `mask` shows the asset where it is bright.
 - A video plays in step with the asset. Three seconds into the asset's video it is three
@@ -167,6 +173,29 @@ fn shade(uv: vec2f) -> vec4f {
 - The file is read when the shader is compiled. After changing it, edit the shader, or
   select another and come back.
 - A line that names no picture is an error on that line. A shader has at most one.
+
+## The place in the video
+
+`u.time` is a clock that runs on while a video starts over, is paused on a frame or is
+scrubbed through. For something that happens at a point of the video, use `u.position`, how
+many seconds into it the frame is, and `u.length`, how many seconds long it is:
+
+```wgsl
+fn shade(uv: vec2f) -> vec4f {
+    // Fades to black over the last second.
+    let left = u.length - u.position;
+    return vec4f(src(uv).rgb * saturate(left), 1.0);
+}
+```
+
+- Both are of the part between In and Out when there is one, so that they are the position
+  and the length in the file an export writes. Outside that part, `u.position` stays at its
+  nearer end.
+- Over an image they are of the video an export makes of it: `u.length` is the length set
+  beside the export buttons, and the preview goes through it over and over.
+- The last frame starts a frame's time before the end, so `u.position` never quite reaches
+  `u.length`.
+- Over a video, a shader that mentions these and not `u.time` is drawn once per frame.
 
 ## What a shader can use
 
@@ -184,6 +213,8 @@ every shader. Don't declare bindings, uniforms, or `@vertex` / `@fragment` entry
 | `u.resolution: vec2f` | Size in pixels of the picture being drawn, which is the asset's size, in the preview as in an export. |
 | `u.asset_size: vec2f` | Size in pixels of what `src` reads: the image or video frame, or in a chain the picture from the shader before. |
 | `u.time: f32` | Seconds since the shader was selected. Stops while paused. |
+| `u.position: f32` | Seconds from the start of the video to the frame being drawn, see The place in the video. |
+| `u.length: f32` | How many seconds long the video is, see The place in the video. |
 | `u.delta: f32` | Seconds since the previous frame. |
 | `u.frame: u32` | Frames drawn since the shader was selected. |
 | `u.mouse: vec2f` | Where the pointer is over the picture in the preview, in the coordinates of `uv`. It stays where the pointer left, and starts at the middle. |
